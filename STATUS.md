@@ -458,7 +458,7 @@ VM's call path, S7k measurement point 3.
   build does not compile `topwords` (P48, lyric#667). The two target programs of 02 are examples in CI
   (`examples/targets`). 382 tests. **S7k done.**
 - **S7 closed** — design 12's lines against the code (14, "S7, Abschluss"); the target programs in CI.
-- Next: **SC** — the script character (plan 14, "SC — Slices": SCa adapters at the collections, SCb
+- Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
   `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
   literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own
   scripts, SCk the close). Exit criterion: `topwords`, `rename` and `grep` run in CI in the text of 15 C7; no

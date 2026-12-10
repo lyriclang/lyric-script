@@ -75,13 +75,19 @@ Spec (Widersprüche zwischen Spec und Compiler bleiben unsichtbar).
 | **S6 Koroutinen und Tasks** | Tasks auf VM-Frames, Scheduler je Instanz, Generatoren, `spawn`/`await`/`TaskScope` (Top-Level), Channels, `select`, `sleep`, `Timer`, `Semaphore`, Abbruch, `withTimeout`, I/O über Lyric-5-Tasks (07, 11) | nebenläufiges Beispiel | L |
 | **S7 std-Kern** | native Kerntypen (`T[]`, `Map`/`Set` in Einfügereihenfolge, `string`, `BigInt`, `Bytes`); `core`, `iter`, `collections`, `string`, `fmt`, `math`, `io`, `fs` + `glob`, `path`, `process`, `os`, `time`, `random`, `test`, `cli`, `log`, `csv`; Rechtetabelle; Kostenregeln (12) | Zielprogramme Terminal-Werkzeug und Automatisierung (02) laufen; **Messpunkt 3**: Bench-Suite ≥ 5× 4.6 | XL |
 
+#### Phase 2b — Der Script-Charakter (eingefügt 2026-12-10, 15 C9)
+
+| M | Inhalt | Artefakt | Größe |
+|---|---|---|---|
+| **SC Script-Charakter** | Adapter an den Sammlungen, `sortedByKey`, `words()` (15 C6); `"""` ohne gemeinsame Einrückung (C5); Adapter `regex` und das Literal `re"…"` (C4); `json` mit dem `Json`-Enum, `parse`, `format` (aus S10 vorgezogen, ohne `Codable`); Befehlsliteral `` $`…` `` mit `ProcessError` (C2); Rechteklasse `clock`, Vertrauensliste, Verb `trust` (01 S4, C8); Signatur von `main` als Kommandozeile, Anweisungen vor `main` (C1, 07 Top); `-e`, `-n`, `-p`, `--begin`/`--end`, `-F`, `-` (C3) | die Zielprogramme in der Form von 15 C7 (`topwords`, `rename`, `grep`) in der CI auf allen Tier-1-Zielen; **die Skripte in `bench/` sind `.lyrs`** und werden so benutzt | L |
+
 #### Phase 3 — Die Rolle
 
 | M | Inhalt | Artefakt | Größe |
 |---|---|---|---|
 | **S8 Sicherheit und Einbettung** | Rechte grob + fein, Abfrage, `--allow`/`-A`; Budget (Fuel, Deadline, Anhalten, `abort`); Allokationsbudget; Determinismus; Eigentum je Instanz, tiefe Kopie; `call`/`start`/`step`; Lyric-5-API `lyric_script`; C-ABI; Host-API `.lyrs` + `@ScriptApi`; Threadwechsel im Ruhezustand (01, 11) | Beispiel-Hosts in C und Lyric 5 mit einem Mod unter Budget; **Messpunkt 4**: eingebettet ≤ 5 ms, ≤ 100 KiB | L |
 | **S9 Hot-Reload** | Typvergleich, Übernahmeplan, Umbau am Ort, `@Migrate`, Abbruch der Koroutinen, `Stale`, `var`/`let`/Anweisungs-Regel, Bericht, `run --watch` (01 S7) | Mod lädt neu und behält Zustand; Reload-Testsuite | L |
-| **S10 std-Rest** | Adapter `regex`, `compress`, `toml`, `json` (`Json`-Enum), `codec`/`Codable`, `http`, `net`, `uri`, `encoding`, `hash`, `crypto`, `term`; `reflect`-API (12, 09) | Zielprogramm „Daten" (JSON über HTTP) läuft | L |
+| **S10 std-Rest** | Adapter `compress`, `toml`, `codec`/`Codable` mit `json.decode`/`encode`, `http`, `net`, `uri`, `encoding`, `hash`, `crypto`, `term`; `reflect`-API (12, 09). *`regex` und `json` (`Json`-Enum) seit 2026-12-10 in SC.* | Zielprogramm „Daten" (JSON über HTTP) läuft in der Form von 15 C7 | L |
 
 #### Phase 4 — Werkzeuge
 
@@ -101,8 +107,8 @@ Spec (Widersprüche zwischen Spec und Compiler bleiben unsichtbar).
 ### Abhängigkeiten
 
 ```
-S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ─┬→ S8 → S9 ─┐
-                                        └→ S10 ──────┴→ S11 → S12 → S13 → S14 → S15
+S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 → SC ─┬→ S8 → S9 ─┐
+                                             └→ S10 ──────┴→ S11 → S12 → S13 → S14 → S15
 ```
 
 | Außerhalb | Wofür | Stand |
@@ -117,12 +123,12 @@ S0 → S1 → S2 → S3 → S4 → S5 → S6 → S7 ─┬→ S8 → S9 ─┐
 
 Compiler ~25–35k Zeilen (das 4.6-Frontend: 33k C#), VM ~8–12k, Kerntypen und Adapter der std
 ~8–10k, std in Script ~10–15k, Werkzeuge ~10k — **zusammen 60–80k Zeilen Lyric 5 und Script**,
-etwa so viel wie Lyric 5 selbst. Sechzehn Meilensteine, keine Termine.
+etwa so viel wie Lyric 5 selbst. Siebzehn Meilensteine (SC seit 2026-12-10), keine Termine.
 
 ### Türen ohne Meilenstein
 
 Hot-Reload Stufe 3 (Funktionstausch am Ort); Live-Speichergrenze je Instanz (A3);
-plattformübergreifender Determinismus (fdlibm); Vertrauensliste im Terminal; `dynamic`;
+plattformübergreifender Determinismus (fdlibm); `dynamic`;
 Unionen; optionale Parametertypen; `eval`; dynamischer Import; `reflect.construct`; Decorators;
 Worker-Instanzen; Sichten (`Slice`); JIT; .NET-Paket und weitere Bindings; Notebook-Kernel;
 Registry.
@@ -2938,13 +2944,56 @@ Lehren:
 
 382 Tests, 865 Fälle; Bytecode-Format 47.
 
-## Uhren aus der Runde „Script-Charakter" (2026-11-18)
+## Uhren aus der Runde „Script-Charakter" (2026-11-18, neu gestellt 2026-12-10)
 
-Bereich 15 entscheidet fünf Punkte. Ihre Plätze im Plan:
-- **S10:** C5 (gemeinsame Einrückung in `"""`), C4 (Regex-Literal `re"…"` als `Pattern`) und C2
-  (Befehlsliteral `` $`…` `` mit `ProcessError`).
-- **S11:** C1 (die Signatur von `main` als Kommandozeile, die Hilfe aus dem Doc-Kommentar).
-- **S12:** C3 (`-e`, `-n`, `-p` und die Ausgabe des letzten Ausdrucks, mit dem REPL).
+Bereich 15 entschied am 2026-11-18 fünf Punkte und stellte sie auf S10 (C5, C4, C2), S11 (C1) und
+S12 (C3). **Seit 2026-12-10 (15 C9) stehen C1–C8 im Meilenstein SC**, direkt nach S7; in S12 bleibt
+das REPL, das den Weg von `-e` teilt, in S10 bleibt `Codable`. Die Prüfung je Punkt sind
+Konformanzfälle und, für C1, C3 und C8, Fälle der Kommandozeile.
 
-Jeder Meilenstein schneidet sie in seine Slices, wenn er geplant wird; die Prüfung je Punkt sind
-Konformanzfälle und, für C1 und C3, Fälle der Kommandozeile.
+## SC — Slices (Plan, 2026-12-10)
+
+Anlass und Entscheidungen: 15 (erweitert 2026-12-10), 01 S1/S4, 07 Top, 12. Reihenfolge nach
+Abhängigkeit; jeder Slice schreibt seine Delta-Regel auf `lyric-spec` Branch `script` und die
+Konformanzfälle (rot und grün) mit, Commit und Push je Slice, ein PR für den Meilenstein.
+
+**Vorbedingungen (Stand 2026-12-10, nach der Freigabe durch den Maintainer).**
+- **Wartefrist aufgehoben.** Die sieben Tage aus CONTRIBUTING („How to add a language feature")
+  hat der Maintainer am 2026-12-10 für SC ausdrücklich außer Kraft gesetzt; die Regel selbst bleibt.
+- **Toolchain: Lyric 5.0.1, das stabile Release** (P49, erledigt). `lyric.toml` nennt
+  `toolchain = "5.0.1"`, `lyric5.pin` die Version statt eines Commits, die CI holt das Archiv des
+  Releases und prüft es gegen dessen `SHA256SUMS`, den C-Compiler holt `lyric toolchain install zig`
+  (Anforderung A2c ist damit erfüllt). Der Baum ist portiert: `:: [I, J]` → `:: I & J`
+  (`lyric fix`), `string.toBytes()` → `bytes()`, die geprüfte Arithmetik und die Bitfunktionen als
+  freie Funktionen aus `std.math`, `fstringFormatted`/`fstringPadded` (jetzt intern) → `Format.format`.
+  382 Tests grün im Debug-Build unter Windows; die Konformanz und die CI auf den vier Zielen
+  stehen in STATUS.
+- **Release-Build** (P31, P48): mit 5.0.1 neu zu messen (SC0b); bis dahin zählt der Debug-Build
+  nur für die Richtigkeit.
+
+| Slice | Inhalt | Wo | Prüfung |
+|---|---|---|---|
+| **SC0 Basis auf Lyric 5.0** | a die Spec: ihre Basis ist `lyric-spec` `main` bei `38ea610e`, das Release hat den Tag `v5.0.0` (17 Kapitel, +1358/−424 Zeilen; 5.0.1 ändert keine Regel). Je geänderter Regel: übernehmen (Vorgabe, 00 Z3) oder als Abweichung mit Grund in die Tabelle von 09 — darunter `:: I & J` statt `:: [I, J]`, das in 5.0 „eine davon" bedeutet und deshalb nicht still angenommen werden kann (09 Cmp). Was Script übernimmt, wandert durch Parser, `std/*.lyrs`, Tests und Konformanzfälle; `lyric-script fix` trägt die mechanischen Fälle. b der Release-Build mit 5.0.1: lyric#667/#668 (P31, P48) neu prüfen, Messpunkt 3 und der Kaltstart neu messen | `lyric-spec` (jede `Base.`-Zeile, `README`), Parser, `std/`, `tests/`, `bench/` | die Suite grün gegen die neue Basis; die Ratchets (11 Perf) gemessen |
+| **SCa Ketten an Sammlungen** | je ein `extend`-Block an `T[]`, `Range<T>`, `RangeInclusive<T>`, `Set<T>`, `Deque<T>` mit `map`, `filter`, `flatMap`, `mapNotNull`, `take`, `skip`, `takeWhile`, `skipWhile`, `enumerate`, `zip`, `chunks`, `windows`, `dedup` (Ergebnis `…[]`) und den Terminatoren (`any`, `all`, `none`, `count`, `find`, `position`, `fold`, `reduce`, `sum`, `product`, `min`, `max`, `minBy`, `maxBy`, `join`, `groupBy`, `toMap`, `toSet`, `sorted`, `sortedBy`); jeder Member ruft den Adapter des Iterators und sammelt. Namen, die `T[]` schon hat (`first`, `last`, `reversed` …), bleiben, wie sie sind. `(0..n).map(f)` ist nicht mehr `LYS-SEM0012` (P24) | `std/iter.lyrs` (geladen nur, wo ein Adapter genannt wird — P21, P38), `std/collections.lyrs` für `groupBy`/`toMap`/`toSet` | je Adapter ein Fall an Liste und Range, gleiches Ergebnis wie `.iter()…toList()`; Kaltstart von `hello` unverändert (kein Adapter genannt) |
+| **SCb `sortedByKey`, `words()`, `topwords`** | `sortedByKey<K :: [TotalOrder]>(key)` am Iterator und an den Sammlungen von SCa (stabil); `string.words(): WordsIter` — Stücke zwischen Unicode-Leerraum (`char.isWhitespace()`), keine leeren; `examples/targets/topwords.lyrs` durch die Fassung aus 15 C7 ersetzt | `std/iter.lyrs`, `std/prelude.lyrs` (bei `lines()`), `examples/targets` | Fälle; die CI läuft `topwords` in der neuen Form (Debug-Build, P48) |
+| **SCc `"""` ohne Einrückung** (C5) | Lexer: die Einrückung der Zeile mit dem schließenden `"""` fällt aus jeder Zeile weg, ebenso das Zeilenende nach dem öffnenden und vor dem schließenden; eine weniger eingerückte, nicht leere Zeile ist ein Fehler mit Stelle; `f"""` gleich, `r"""` unverändert | `src/compiler/lexer.lyr`, `literal.lyr`, `diagnostics.toml` | Fälle rot und grün; Tabs gegen Leerzeichen gemischt ist der Fehlerfall |
+| **SCd Regex** (C4) | d1 der Adapter: `std/regex.lyrs` über Lyric 5s `std.regex` (linear), `Regex.parse(text)` wirft `RegexError`, `Regex :: Pattern`, `captures(s): ?Captures` mit `c[i]`/`c["name"]` als `?string`, Kostenregel mit Test (01 S5c). d2 das Literal `re"…"`: zur Übersetzungszeit mit derselben Engine geprüft (Fehler mit Stelle im Muster), ohne Import benutzbar, lädt `std.regex` | `std/regex.lyrs`, `src/vm/native.lyr`, Lexer und Checker | Fälle; ein falsches Literal ist ein Diagnose-Code, kein Laufzeitfehler |
+| **SCe `json`** | `std/json.lyrs`: `enum Json { Null, Bool, Int, Float, String, Array, Object }` mit den Literal-Protokollen (03 Lit), `json.parse(text)` wirft `JsonError` mit Zeile und Spalte, `json.format(j, indent)`, Zugriffe `j[k]`/`j[i]` → `Json` (`Null`, wenn es fehlt), `.string`/`.int`/`.float`/`.bool`/`.array`/`.object` → `?T`; Parser als Adapter über Lyric 5 mit Kostenregel. `decode`/`encode` über `Codable` bleiben S10 | `std/json.lyrs`, `src/vm/native.lyr` | Fälle; Rundlauf `format(parse(t))` |
+| **SCf Befehlsliteral** (C2) | Lexer: `` $` `` … `` ` `` mit Wörtern, `"…"`/`'…'`, `{x}` allein und im Wort, den Escapes; Shell-Zeichen außerhalb von Anführungszeichen als Fehler mit Hinweis. Checker: `{x}` allein `string`, `string[]` oder `Display`, im Wort kein `string[]`; das Recht `process` am Modul; **Wert verwendet oder Anweisung** entscheidet die Ströme. Laufzeit über `Command`; `ProcessError { program, code, signal }` in `std.process`. Windows: `PATHEXT`, `.cmd`/`.bat` über `cmd.exe` mit sicherer Maskierung — fehlt es in Lyric 5, Issue dort. `rename.lyrs` in der Fassung aus 15 C7 | Lexer, Parser, Checker, `std/process.lyrs`, `src/rights.lyr` | Fälle je Regel (a)–(d) aus 15 C2; ein Kindskript als Programm (wie S7h3); ein Fall mit `.cmd` unter Windows |
+| **SCg Rechte im Terminal** (01 S4, C8) | Klasse `clock`: `std.time` und `std.random.system` von `os` dorthin (`src/rights.lyr`), *standalone* freigegeben, eingebettet gesperrt wie alle. Vertrauensliste: `trust.toml` im Konfigurationsverzeichnis des Benutzers, Antworten `j`/`i`/`N`, Eintrag = kanonischer Pfad (Datei oder Ordner) + Rechte, Nachfrage nur nach dem neuen Recht, ohne Terminal läuft ein vertrautes Skript; `lyric-script trust <pfad> [--allow …]`, `--list`, `--revoke` | `src/rights.lyr`, `src/cli.lyr`, neu `src/trust.lyr` | Fälle der Kommandozeile mit einem Konfigurationsverzeichnis aus der Umgebung des Tests; `import std.time` fragt nicht |
+| **SCh `main` als Kommandozeile** (C1, 07 Top) | Parser: `///`-Zeilen bleiben an der Deklaration (nur gelesen, wo `main` sie braucht; `doc` kommt in S11). Einstieg: Anweisungen, dann `main`, kein „zwei Einstiege" mehr. Aus der Signatur eine `Cli` (S7i4): Argumente, Flags, `--no-`, Optionen, `?T`, Enum-Wahl, Rest, Kurzformen `(-x)` aus dem Doc-Kommentar, Hilfe aus dessen Text; Werte über `Parse`. Reihenfolge: lesen → Hilfe/Fehler (Exit 0/2) → Rechte → Anweisungen → `main`. `examples/targets/grep.lyrs` aus 15 C7 | Parser, Checker, `src/cli.lyr`, `std/cli.lyrs` (typisierte Werte, wo sie fehlen) | Fälle der Kommandozeile: jede Parameterart, `--help` ohne Abfrage, ein unerlaubter Parametertyp als Diagnose |
+| **SCi Einzeiler** (C3) | `-e` (mehrfach erlaubt, in Reihenfolge), `-n`, `-p`, `--begin`/`-B`, `--end`/`-E`, `-F`, `-`; Bindungen `line`, `fields`, `lineNo`; `std`-Module ohne Import in diesen Texten; Ausgabe des letzten Ausdrucks in `Display`- oder `Debug`-Form; Rechte für eigenen Text ohne Abfrage; der Cache nimmt den Text wie eine Quelle | `src/cli.lyr`, `src/loader.lyr`, Checker (Namensauflösung nur für diese Einstiege) | Fälle der Kommandozeile: Summe einer Spalte, `-p` mit `re"…"`, ein Name eines `std`-Moduls, den ein eigener verdeckt |
+| **SCj Die eigenen Skripte** | `bench/derive.py`, `oracle.py`, `run.py`, `suite.py`, `startup/run.py`, `prepare.sh`, `prepare_suite.sh` (640 Zeilen) als `.lyrs`; CI und `bench/README.md` rufen diese; die alten Fassungen gehen. Was dabei fehlt oder sperrig ist, wird je Befund ein Slice hier oder ein offener Punkt mit Uhr — das ist der Zweck des Slices | `bench/` | gleiche Ergebnisdateien wie die Python-Fassung auf einem Lauf |
+| **SCk Abschluss** | Abgleich 15 gegen den Code; Kaltstart der drei Zielprogramme gemessen und in STATUS vermerkt; Tag `sc-complete` | STATUS, CHANGELOG | Austrittskriterium |
+
+**Abhängigkeiten in SC:** SC0 steht neben den anderen und schließt vor SCk (seine Entscheidungen
+je Abweichung trifft der Maintainer); SCa → SCb; SCd → (`-p`-Fall in SCi); SCe → SCj; SCf → SCg (das Recht vom
+Literal in der Abfrage) → SCh (Hilfe vor der Abfrage) → SCi; SCj zuletzt vor SCk. SCc steht frei.
+
+**Was SC für später ändert:** S8 baut seine Rechte auf SCg (Bereiche, Host-Tags, Budget bleiben
+dort); S10 verliert `regex` und das `Json`-Enum; S11 findet `///` schon im Parser vor; S12 baut
+das REPL auf dem Weg von SCi (Ausgabe des letzten Ausdrucks, `std` ohne Import).
+
+**Austrittskriterium:** `topwords`, `rename` und `grep` laufen in der Form von 15 C7 in der CI auf
+allen Tier-1-Zielen, jedes mit den Rechten, die es importiert; kein Skript in `bench/` ist Python
+oder Bash; ein vertrautes Skript läuft in einer Pipe ohne `--allow`.

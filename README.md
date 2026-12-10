@@ -4,7 +4,7 @@ A statically typed scripting language of the Lyric family: scripts for the termi
 for hosts with a sandbox, an instruction budget and hot reload, and embedding in Lyric 5 programs.
 
 > **In development.** The design is complete ([`design/v1/spec/`](design/v1/spec/)); the
-> implementation follows the plan to `lyric-script 1.0.0` (milestones S0–S15 in
+> implementation follows the plan to `lyric-script 1.0.0` (milestones S0–S15, with SC after S7, in
 > [`14-migration-und-umsetzungsplan.md`](design/v1/spec/14-migration-und-umsetzungsplan.md)).
 > The core of the language runs — functions, structs, classes, enums, loops, `int` and `float`,
 > strings and f-strings, `print`/`println` —; collections, generics, errors, modules and the
@@ -30,7 +30,8 @@ lyric-script check --json script.lyrs           # diagnostics as JSON lines
 
 ## What it will look like
 
-The target picture from the design (not yet runnable):
+The target picture from the design (not yet runnable; milestone SC makes it the acceptance test,
+[`15-script-charakter.md`](design/v1/spec/15-script-charakter.md) C7):
 
 ```
 #!/usr/bin/env lyric-script
@@ -39,11 +40,11 @@ import std.fs { readText }
 var counts: Map<string, int> = [:]
 for (path in args) {
     for (word in readText(path).words()) {
-        let w = word.lower()
+        let w = word.toLower()
         counts[w] = (counts[w] ?? 0) + 1
     }
 }
-for ((word, n) in counts.entries().sortedBy { -it.1 }.take(10)) {
+for ((word, n) in counts.entries().sortedByKey { -it.1 }.take(10)) {
     println(f"{n:>6} {word}")
 }
 ```

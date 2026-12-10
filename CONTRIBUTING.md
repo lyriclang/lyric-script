@@ -5,7 +5,7 @@ avoid the failure modes of a previous language project ("Oil"), where scope cree
 parallel-mechanism creep killed forward progress. They follow the Lyric 5 line's rules
 ([lyriclang/lyric](https://github.com/lyriclang/lyric/blob/main/CONTRIBUTING.md)), adapted to
 Lyric-Script; the decisions they refer to live in [`design/v1/spec/`](design/v1/spec/)
-(areas 00–14, the plan in 14).
+(areas 00–15, the plan in 14).
 
 ---
 

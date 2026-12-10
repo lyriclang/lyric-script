@@ -9,7 +9,8 @@ Python-Modell in Script selbst), 01 (Host und Sicherheit).
 ## Zielbild in Code
 
 Vier typische Programme in der entschiedenen Form. APIs der Standardbibliothek sind
-Veranschaulichung, nicht Entscheidung (Bereich 12).
+Veranschaulichung, nicht Entscheidung (Bereich 12). *Seit 2026-12-10 (15 C7) sind die Programme
+Abnahme: ihre Fassung mit den entschiedenen Namen steht in 15 und läuft in der CI.*
 
 **Terminal-Werkzeug** — die zehn häufigsten Wörter der übergebenen Dateien:
 

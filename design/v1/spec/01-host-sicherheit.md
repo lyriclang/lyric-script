@@ -19,10 +19,10 @@ sind Arbeitsnotation; die Syntax entscheidet Bereich 09.
 
 | # | Frage | Entscheidung |
 |---|---|---|
-| S1 | Feinheit der Rechte | **Grob + optional fein.** Rechteklassen je Modul, aus den Importen abgeleitet, im Bytecode vermerkt, **beim Laden** geprüft (fehlend = `LYR-CAP0001`, alle auf einmal mit Zeile). Eine Freigabe darf einen **Bereich** tragen (`--allow file=./data`, `net=host:port`); nur dann prüft die VM zusätzlich **beim Aufruf** (`PermissionError`, Bereich 06). |
+| S1 | Feinheit der Rechte | **Grob + optional fein.** Rechteklassen je Modul, aus den Importen abgeleitet, im Bytecode vermerkt, **beim Laden** geprüft (fehlend = `LYR-CAP0001`, alle auf einmal mit Zeile). Eine Freigabe darf einen **Bereich** tragen (`--allow file=./data`, `net=host:port`); nur dann prüft die VM zusätzlich **beim Aufruf** (`PermissionError`, Bereich 06). *Ergänzt 2026-12-10:* die Klassen sind `file`, `net`, `process`, `os`, `native` und **`clock`** — die Uhr (`std.time`, soweit es die Zeit liest) und der ungeseedete Zufall (`std.random.system`), bisher Teil von `os`. `os` behält Umgebung, Signale, Arbeitsverzeichnis und Rechnerdaten. |
 | S2 | Host-Funktionen | **Rechte-Tags, host-definiert.** Eine Host-Funktion oder ein ganzes Host-Modul darf ein Recht verlangen (`requires: .custom("saves")`); die Deklaration zeigt es dem Skriptautor; Prüfung beim Laden wie bei `std`. **Ein Mechanismus** für `std`, Host-API und native Module (00 Z5). Die Host-API ist immer ein typisiertes Modul (`import host.game`). |
 | S3 | Prüfort | Folgt aus S1: Bit beim Laden, Bereich beim Aufruf. |
-| S4 | Vorgabe *standalone* | **Nichts erlaubt, einmalige Abfrage vor dem Start**, wenn stdin und stderr ein Terminal sind: die VM listet alle verlangten Rechte mit Herkunft (Import, Zeile) und fragt einmal. Ohne Terminal: `LYR-CAP0001` mit `help: --allow …`. `--allow` und `-A` (alles) für nicht-interaktive Läufe. Keine Vertrauensliste in 1.0 (Tür). Kein Rechte-Kopf im Skript (ein Weg, Rechte anzugeben). |
+| S4 | Vorgabe *standalone* | **Nichts erlaubt, einmalige Abfrage vor dem Start**, wenn stdin und stderr ein Terminal sind: die VM listet alle verlangten Rechte mit Herkunft (Import, Zeile) und fragt einmal. Ohne Terminal: `LYR-CAP0001` mit `help: --allow …`. `--allow` und `-A` (alles) für nicht-interaktive Läufe. Kein Rechte-Kopf im Skript (ein Weg, Rechte anzugeben). *Geändert 2026-12-10 (Maintainer; 15 C8) — die Vertrauensliste ist keine Tür mehr:* **(a) Vertrauensliste.** Die Abfrage kennt drei Antworten, `[j]a` (dieser Lauf), `[i]mmer`, `[N]ein`. „Immer" trägt den **Pfad des Skripts mit den gefragten Rechten** in die Vertrauensliste der Benutzerkonfiguration ein (`trust.toml` neben der Konfiguration, 12 Optionen); ein vertrautes Skript läuft ohne Abfrage, **auch ohne Terminal** (Pipe, cron). Gefragt wird wieder, wenn das Skript ein Recht verlangt, das der Eintrag nicht hat — die Abfrage zeigt dann nur das neue. Der Eintrag gilt dem Pfad, nicht dem Inhalt: wer die Datei ändern kann, kann auch die Shell-Konfiguration des Nutzers ändern (wie `git safe.directory`, Workspace Trust). `lyric-script trust <pfad> [--allow …]` trägt ein (auch einen Ordner: alles darunter), `trust --list` zeigt, `trust --revoke <pfad>` nimmt zurück. **(b) Eigener Text.** Code aus `-e`, `--begin`, `--end` (15 C3) hat der Nutzer an der Kommandozeile geschrieben: er läuft mit den Rechten, die er importiert, ohne Abfrage. Ein Skript von der Standardeingabe (`lyric-script -`) gilt als fremd. **(c) Uhr und Zufall.** Die Klasse `clock` (S1, S8) ist im Profil *standalone* freigegeben und wird nicht gefragt. **(d) Hilfe vor der Abfrage.** Liest die Laufzeit die Kommandozeile aus der Signatur von `main` (15 C1), kommen `--help` und Fehler der Argumente vor der Abfrage. |
 | S5a | Messung | **Fuel und/oder Deadline**, pro Aufruf wählbar, an denselben Prüfstellen (Rückwärtssprünge, Aufrufe); Fuel pro Grundblock abgerechnet. Fuel ist deterministisch, Deadline nicht. Nichts gesetzt = ein Vergleich. |
 | S5b | Erschöpfung | **Anhalten, der Host entscheidet**: Ergebnis `.Suspended`, dann `resume(budget)` oder `abort()`. Eine angehaltene Instanz nimmt nur `resume`/`abort` an. **`abort()` wirkt immer**, auch auf geparkte Koroutinen; beim Abbruch läuft **kein** `defer`, die VM schließt die Ressourcen der Instanz. |
 | S5c | Kosten | **Bytecode + Natives nach Arbeit.** Jedes schwere Native (`sort`, Regex, Parser, `repeat`, `replace` …) rechnet proportional ab (`budget.charge(n)`) und prüft in langen Schleifen die Deadline. Pflicht: Kostenregel und Test je schwerem Native. |
@@ -31,7 +31,7 @@ sind Arbeitsnotation; die Syntax entscheidet Bereich 09.
 | S7b | Koroutinen beim Reload | **Abbruch mit `Cancelled`**, `defer` läuft (Lyric 5 06 X1/A5); der neue Top-Level-Code startet sie neu. |
 | S7c | Alte Funktionswerte | **Ungültig**: ein Aufruf liefert `.Stale`. Registrierungen über die Host-API **gehören der Instanz** und werden beim Reload verworfen. Alter Code läuft nie gegen neue Daten. |
 | S7d | Top-Level beim Reload | **`var` übernommen** (Initialisierer läuft nicht erneut), **`let` neu berechnet** (tief unveränderlich, Lyric 5 02 — also abgeleitet), **Anweisungen laufen erneut** (Registrierungen erneuern sich). |
-| S8 | Determinismus | **Aus den Rechten, auf gleicher Plattform**: eine Instanz ohne Zeit-, Zufalls- und I/O-Rechte ist deterministisch. Die Sprache garantiert dafür: **Map/Set iterieren immer in Einfügereihenfolge**, keine Adress-Hashes, Zufall nur geseedet oder per Recht, der Hasher-Schlüssel kommt aus dem Instanz-Seed, wenn einer gesetzt ist. Plattformübergreifend (eigene Mathe-Funktionen, fdlibm wie Java `StrictMath`) ist Tür. |
+| S8 | Determinismus | **Aus den Rechten, auf gleicher Plattform**: eine Instanz ohne Zeit-, Zufalls- und I/O-Rechte ist deterministisch (*2026-12-10:* Zeit und Zufall sind die Klasse `clock`; eingebettet ist sie wie jede gesperrt, *standalone* frei — S4c). Die Sprache garantiert dafür: **Map/Set iterieren immer in Einfügereihenfolge**, keine Adress-Hashes, Zufall nur geseedet oder per Recht, der Hasher-Schlüssel kommt aus dem Instanz-Seed, wenn einer gesetzt ist. Plattformübergreifend (eigene Mathe-Funktionen, fdlibm wie Java `StrictMath`) ist Tür. |
 | S9 | Isolation | **Eigentum je Instanz**: jedes Objekt gehört genau einer Instanz; zwischen Instanzen nur **tiefe Kopie** oder unveränderliche Werte (`string`). Kompilierter Code wird geteilt. |
 | S10 | Fremder Bytecode | **Die Quelle ist das Format** für alles Fremde (`vm.load(source)`, Cache-Schlüssel Hash(Quelle + Compilerversion), Verzeichnis wählt der Host). Bytecode nur über **`vm.loadTrusted(bytes)`** (eigene Artefakte, `pack`), ungeprüft; der Name sagt, dass Fremdes dort die Sandbox umgeht. Strukturprüfung der Compilerausgabe nur in Tests und im Debug-Profil. |
 | S11 | Fehler an der Grenze | Ergebnis eines Aufrufs: `.Ok(v)` · `.Error(e)` (Typname, Meldung, Ursachenkette, Backtrace) · `.Panic(p)` (Code, Meldung, Backtrace) · `.Suspended` · `.Aborted` · `.Stale`. **Nach einer Panik bleibt die Instanz benutzbar** (Frames verworfen, Globals unverändert; wie Lua, Godot, Lyric 5 11 H3). |
@@ -58,7 +58,16 @@ $ lyric-script tool.lyrs
 tool.lyrs möchte:
   file   (import std.fs, Zeile 1)
   net    (import std.net.http, Zeile 2)
-Erlauben? [j/N]
+Erlauben? [j]a / [i]mmer / [N]ein
+```
+
+Nach „immer" (S4a) läuft `tool.lyrs` ohne Frage, bis es ein weiteres Recht verlangt:
+
+```
+$ lyric-script tool.lyrs
+tool.lyrs möchte zusätzlich:
+  process   (Befehlsliteral, Zeile 9)
+Erlauben? [j]a / [i]mmer / [N]ein
 ```
 
 ## Abweichungen von Lyric 5 (Beitrag zur Tabelle aus 00 Z3)
@@ -78,7 +87,13 @@ nicht hat (Deno fragt mitten im Lauf). Feine Bereiche gibt es nur, wo jemand sie
 damit tragen nur diese Läufe die bekannten Pfadrisiken (Symlinks, `..`, Groß-/Kleinschreibung,
 Prüfen-dann-Öffnen). Objekt-Capabilities (WASI) wären die sauberste Sandbox, hätten aber die
 wichtigste Rolle (Terminal-Skripte, 00 Z1) mit einer ungewohnten `std`-API und ambienten
-Wurzelobjekten belastet. Ein Rechte-Mechanismus für `std`, Host und native Module verhindert,
+Wurzelobjekten belastet. **Vertrauensliste (S4, 2026-12-10):** eine Abfrage bei jedem Lauf wird
+nach dem dritten Mal mit `-A` beantwortet — der Einwand, mit dem „nur Flags" unten verworfen ist,
+trifft die Abfrage ohne Gedächtnis genauso. Schützen soll S4 vor fremden Skripten beim ersten
+Lauf; das eigene Werkzeug, die Pipe und cron müssen ohne Frage gehen, sonst ist die Sandbox im
+Terminal eine, die jeder abschaltet. Die Uhr zu lesen ist keine Reichweite, sondern eine Quelle
+von Nichtdeterminismus; als eigene Klasse bleibt S8 unverändert, und ein Skript, das die Zeit
+misst, fragt niemanden. Ein Rechte-Mechanismus für `std`, Host und native Module verhindert,
 dass Host-Funktionen wie in 4.6 an der Sandbox vorbeigehen.
 
 **Budget (S5).** Fuel und Deadline sind zwei Bedürfnisse (Determinismus, Zeitscheibe) an
@@ -122,6 +137,8 @@ Schaden eines Fehlers in `loadTrusted`-Bytecode.
 | Alles erlaubt im Terminal (S4 A, Python) | Erklärt die 4.6-Lücke zur Regel; Sandbox nur noch eingebettet. |
 | Nur Flags (S4 B, Deno streng) | Gewöhnung an `-A`. |
 | Selbstbeschränkung per Kopf (S4 D) | Schützt den Autor, nicht den Nutzer; zweiter Weg, Rechte anzugeben. |
+| Vertrauen an den Inhalt gebunden (Hash, `direnv allow`; S4a) | Jede Änderung am eigenen Skript fragt wieder — die Schleife Ändern → Laufen ist der Hauptfall. |
+| Uhr und Zufall *standalone* über `os` abfragen (S4c, Stand S7) | Eine Frage für `Instant.now()`; `os` gäbe dafür Umgebung und Signale mit frei. |
 | Panik bei Erschöpfung (S5b A, 4.6) | Lange Arbeit nie fertig; als `abort()` in B enthalten. |
 | Wählbares Erschöpfungsverhalten (S5b C) | Zwei Formen für ein Konzept. |
 | Natives kostenlos (S5c A) | Budget-Loch. |
@@ -169,4 +186,4 @@ Schaden eines Fehlers in `loadTrusted`-Bytecode.
 - Stufe 3 des Hot-Reload (Funktionstausch am Ort, vollständig atomarer Reload).
 - Live-Speichergrenze pro Instanz (A3).
 - Plattformübergreifender Determinismus (eigene Mathe-Funktionen).
-- Vertrauensliste für Skripte im Terminal (S4).
+- ~~Vertrauensliste für Skripte im Terminal~~ — entschieden 2026-12-10 (S4a), Meilenstein SC.

@@ -33,18 +33,18 @@ die natürliche „C-Schicht" des Python-Modells (00 Z6).
 | Namen | Lyric 5s Namensgesetz N1–N13 (keine Antwortform im Namen, `length()` mit Klammern, `sort()`/`sorted()` …); ohne `mut fn` (03) |
 | Antwortformen | eine werfende Funktion je Operation, `?T` für Abwesenheit, Panik „aus Daten nie" (Lyric 5 10 B3) |
 | Zahlen | `int`, `float`, `BigInt`; Typkonstanten am Typ (`int.max`, `float.epsilon`), Weltkonstanten in `math` (`math.pi`) |
-| Container | `T[]` wachsend; `+` und `xs * n` (Lyric 5 10 B7); `Map`, `Set`, `Deque`, `Heap` |
+| Container | `T[]` wachsend; `+` und `xs * n` (Lyric 5 10 B7); `Map`, `Set`, `Deque`, `Heap`; **die Adapter von `iter` an `T[]`, Ranges, `Set` und `Deque` mit einer Liste als Ergebnis, an Iteratoren faul; `sortedByKey`** (15 C6, 2026-12-10) |
 | I/O | Go-Form `Reader`/`Writer` über `Bytes`, ein `IoError { kind }`, `Command`-Struct für Prozesse |
-| Strings | wie Lyric 5 (Länge in Bytes, `s[i]`, `Pattern`-Interface, Regex in linearer Zeit) |
+| Strings | wie Lyric 5 (Länge in Bytes, `s[i]`, `Pattern`-Interface, Regex in linearer Zeit); dazu `words()` (15 C6), das Literal `re"…"` (15 C4) |
 | Natives | je schwerem Native eine **Kostenregel** mit Test (01 S5c); je Native mit Callback die Kennzeichnung „Callback darf nicht warten" (11 Co) |
-| Rechte | jedes Modul gehört zu einer Rechteklasse: `file` (`fs`, Datei-Teile von `io`), `net` (`net`, `http`), `process`, `os` (Umgebung, Signale, **Uhr** und **ungeseedeter Zufall** — Determinismus aus den Rechten, 01 S8), `native`; die genaue Tabelle legt der Plan fest |
+| Rechte | jedes Modul gehört zu einer Rechteklasse: `file` (`fs`, Datei-Teile von `io`), `net` (`net`, `http`), `process`, `os` (Umgebung, Signale), **`clock`** (Uhr und ungeseedeter Zufall — Determinismus aus den Rechten, 01 S8; *standalone* frei, 01 S4c; bis 2026-12-10 Teil von `os`), `native`; die genaue Tabelle legt der Plan fest |
 | Test | `assert`/`assertEq`/`assertThrows`, `@Test`, Subtests, `@Bench` |
 
 ## Werkzeuge — Einzelheiten (Liste bestätigt)
 
 | Thema | Regel |
 |---|---|
-| CLI | **ein Binary `lyric-script` mit Verben** (Lyric 5 11 W1; 4.6 hatte elf Binaries): `run` (Vorgabe für `lyric-script datei.lyrs`), `test`, `fmt`, `check`, `lock`, `fix` (`--from-lyric5`, `--from-4`), `doc`, `api`, `pack`, `repl`, `lsp`, `dap`, `new`, `init`, `explain`, `clean`, `toolchain`, `version`, `help`, `completions` |
+| CLI | **ein Binary `lyric-script` mit Verben** (Lyric 5 11 W1; 4.6 hatte elf Binaries): `run` (Vorgabe für `lyric-script datei.lyrs`), `test`, `fmt`, `check`, `lock`, `fix` (`--from-lyric5`, `--from-4`), `doc`, `api`, `pack`, `repl`, `lsp`, `dap`, `new`, `init`, `explain`, `clean`, `toolchain`, `version`, `help`, `completions`, **`trust`** (01 S4a); ohne Verb: `-e`/`-n`/`-p` mit `--begin`/`--end`/`-F` und `-` für die Standardeingabe (15 C3) |
 | Optionen | streng; Präzedenz CLI > `LYRIC_SCRIPT_*` > Manifest > Benutzerkonfiguration > Vorgabe; Exit-Codes 0/1/2/101, Programm-Exit durchgereicht; `--json` als NDJSON; Rechte über `--allow` und `-A` (01 S4); `run --watch` mit Reload-Bericht (01 S7) |
 | Diagnosen | Modell von Lyric 5 11 W6 (Record mit beschrifteten Spans, Notizen, Fixes; Ausgabe wie rustc; NDJSON; `explain`; Katalog `diagnostics.toml`; jede Warnung mit rotem und grünem Fall); **eigenes Präfix `LYS-`** (`LYS-SEM0001`), die 4.6-Codes werden umbenannt |
 | Lints | Gruppen aus Lyric 5 11 W7 plus Script-eigene (`unmarked-throw`, `explicit-api`, Operator am Zeilenanfang, Anweisungen in einem nur importierten Modul, …); `[lints]`, `--deny-warnings` |
@@ -64,6 +64,7 @@ die natürliche „C-Schicht" des Python-Modells (00 Z6).
 | Binary | `lyric` | `lyric-script` | 00 |
 | Diagnosecodes | `LYR-…` | `LYS-…` | Werkzeuge |
 | Artefakt | native Binary über `zig cc` | Bytecode an vorgebaute Runtime | Pk |
+| Adapter, `words()`, Rechteklasse `clock`, Verb `trust` | — | siehe 15 (Nachtrag 2026-12-10) | 15 C6, C8 |
 
 ## Begründung
 

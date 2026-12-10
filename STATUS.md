@@ -1,7 +1,7 @@
 # Status
 
 The one file that changes often. It says where Lyric-Script stands, which milestone is open, and
-how the work is done. The decisions live in [`design/v1/spec/`](design/v1/spec/) (areas 00–14);
+how the work is done. The decisions live in [`design/v1/spec/`](design/v1/spec/) (areas 00–15);
 the plan with sizes, artefacts and dependencies is
 [`14-migration-und-umsetzungsplan.md`](design/v1/spec/14-migration-und-umsetzungsplan.md). The
 Lyric 4.x status up to the 4.6 cut is archived at
@@ -11,6 +11,12 @@ Lyric 4.x status up to the 4.6 cut is archived at
 
 - **The design round is complete** (2026-10-28, lyric-script#1): areas 00–14, two probes.
 - **Script character** (2026-11-18): area 15 decides five things that make Script its own language for quick work — `main`'s signature as the command line, a process literal `` $`…` ``, `-e`/`-n`/`-p`, a checked regex literal `re"…"` as a `Pattern`, indentation dropped from `"""` strings; clocked to S10, S11, S12.
+- **Script usability** (2026-12-10): a review of the plan against the role "terminal scripts first" (00 Z1) —
+  area 15 extended (C1–C3 made precise, C6–C9 new), 01 S1/S4, 07 Top and 12 changed with their dates. The
+  adapters stand at the collections and answer lists (C6); the programs of 02 are the acceptance, in the text
+  15 writes (C7); a trust list, own `-e` text unasked, clock and random free at a terminal (01 S4, the right
+  class `clock`); statements run before `fn main`. All of it, with `regex` and the `Json` enum pulled from S10,
+  is a milestone of its own, **SC**, between S7 and S8 (14, "SC — Slices"). Nothing of it is built.
 - **The 4.x line ends**: tag `v4.6-final` and branch `archive/4.x` hold the C# toolchain and the
   .NET VM; `main` is Lyric-Script 1.0 in development, written in Lyric 5, version `1.0.0-dev`.
 - **S0 done** (2026-10-28, lyric-script#2, tag `s0-complete`): `lyric-script --version` built and run in CI on every Tier 1 target against Lyric 5 `c2e88a96`.
@@ -57,7 +63,13 @@ Lyric 4.x status up to the 4.6 cut is archived at
   the release build (≤ 50 ms). The target programs terminal tool and automation (02) run in CI on
   every Tier 1 target (`examples/targets`). 382 tests, 865 conformance cases, bytecode format 47.
   Blocking 1.0: the release build cannot compile `topwords` (P48, lyric#667).
-- **Open milestone: S8** — security and embedding.
+- **Open milestone: SC** — the script character (inserted 2026-12-10); S8, security and embedding, follows
+  it. The maintainer set CONTRIBUTING's seven days aside for SC (2026-12-10).
+- **Lyric 5.0.1** (2026-12-10): the tree builds against the stable release, not a pinned commit —
+  `lyric.toml` names `toolchain = "5.0.1"`, `lyric5.pin` the version, CI fetches the release's archive.
+  Ported: `:: [I, J]` to `:: I & J`, `toBytes()` to `bytes()`, checked arithmetic and bit functions from
+  `std.math`, the f-string helpers through `Format.format`. 382 tests pass (debug build, Windows). **Not
+  yet seen:** CI on the four targets with the new fetch step, and the release build.
 
 ## Milestones
 
@@ -71,6 +83,7 @@ Lyric 4.x status up to the 4.6 cut is archived at
 | S5 | Modules and packages | M | **done** 2026-10-29 |
 | S6 | Coroutines and tasks | L | **done** 2026-10-29 |
 | S7 | std core | XL | **done** 2026-11-09 |
+| SC | Script character (inserted 2026-12-10) | L | — |
 | S8 | Security and embedding | L | — |
 | S9 | Hot reload | L | — |
 | S10 | std rest | L | — |
@@ -445,7 +458,11 @@ VM's call path, S7k measurement point 3.
   build does not compile `topwords` (P48, lyric#667). The two target programs of 02 are examples in CI
   (`examples/targets`). 382 tests. **S7k done.**
 - **S7 closed** — design 12's lines against the code (14, "S7, Abschluss"); the target programs in CI.
-- Next: **S8** — security and embedding; plan its slices in 14 first.
+- Next: **SC** — the script character (plan 14, "SC — Slices": SCa adapters at the collections, SCb
+  `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
+  literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own
+  scripts, SCk the close). Exit criterion: `topwords`, `rename` and `grep` run in CI in the text of 15 C7; no
+  script in `bench/` is Python or Bash; a trusted script runs in a pipe without `--allow`. Then **S8**.
 
 ## Working mode
 
@@ -456,12 +473,11 @@ the understanding of the code keeps pace with its size.
 
 ## Environment
 
-- **Lyric 5 is pinned** in [`lyric5.pin`](lyric5.pin) (from S0d): CI builds `lyric5` from that
-  commit until Lyric 5's `lyric toolchain install` allows an exact pin (Lyric 5 M15; requirement
-  A2c).
-- Under WSL the pinned build lives in its own worktree (`~/dev/projects/lyric-worktrees/script-pin`),
-  never in the Lyric 5 session's checkout; no Lyric 5 test runs from here (shared `/tmp` caches);
-  no builds while a measurement probe runs.
+- **Lyric 5 is the stable release [`lyric5.pin`](lyric5.pin) names** (5.0.1 since 2026-12-10):
+  `lyric.toml`'s `toolchain` picks it on a developer's machine (`lyric toolchain install 5.0.1`), CI
+  fetches its archive and checks it against the release's `SHA256SUMS`. Raising it is one line in
+  each of the two files.
+- No builds while a measurement probe runs.
 - Findings in Lyric 5 go to `lyriclang/lyric` as issues, not as workarounds here.
 
 ## Requirements on Lyric 5
@@ -469,7 +485,7 @@ the understanding of the code keeps pace with its size.
 | # | Requirement | State |
 |---|---|---|
 | A1 | several Lyric 5 libraries in one process | door (dynamically loaded native modules) |
-| A2c | exact toolchain pin | worked around until Lyric 5 M15 |
+| A2c | exact toolchain pin | **met** (2026-12-10): `toolchain = "5.0.1"` in `lyric.toml`, the release's archive in CI |
 | A2d | unchecked element access on the hot path | not yet: measurement point 1 missed 5× (4.3×), the ratchet binds at measurement point 3 — open point |
 | A3 | instance attribution in the GC | door (live memory limit per instance) |
 | A4 | one card mark for a 16-byte store (interface values) | filed: lyric#610 (open); V3 decided without it at measurement point 1 |
@@ -529,3 +545,6 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P47 | **The dispatch loop's register allocation moves with single arms** (S7k1b): `jump.le.i`'s arm with its fuel path — own arm or folded into `jump.lt.i` — makes the C compiler spill more across the whole of `runTask` (dispatch head 20 → 24 machine instructions, `MoveR`'s card mark two reloads more): `words`, `map`, `strings` +3–6 % instructions though their bytecode got shorter, while an unused arm `pc += 1` moves nothing (variants M, E, C, R in 14). S7j saw the same (~60 instructions per VM op). Clocked to S7k: decide whether a cut restructures the loop so that its hot values do not depend on every arm (fewer live values across the `match`, the rare paths out of line), or whether S7 closes on the ratchet as it stands. **Decided in S7k (by recommendation): S7 closes on the ratchet as it stands.** `jump.le.i` went out again (decision G in 14): the VM is byte-equal to f20cd9d, the fused comparisons use `jump.lt.i` alone, and the ratchet holds (5.18×, 5.13×). What stays: the wall time moves with the binary's layout too — the hand-written `objects`, same VM source and same instructions, runs 17 % slower on G than on f20cd9d — and WSL has no hardware counters to show it. From now on every change to `runTask` is measured with the `.lyrsasm` control (14, method). Clocked to S15: the 1.0 measurement decides on the restructuring, on hardware with counters. | S7k1b |
 | P48 | **The release build cannot compile a target program** (S7k2): `topwords` (`examples/targets`, `import std.fs`) crashes cold in every run and every directory — SIGSEGV in `Checker.resolveNamed`, a string the collector freed; the debug build runs it. The lyric#667 family (a reference split on the stack under `-O2`), here independent of the path; the case is on #667. CI builds debug only, so it sees nothing. Clocked to S15: no 1.0 release while the release binary cannot compile its users' programs — either #667 is fixed and pinned, or 1.0 ships a build that does not split references (the profile to decide then). | S7k2 |
 | P9 | Script's own codes moved from 0100 to **0900** (spec 16 rule 1): from 0100 they took numbers Lyric 5 uses (its `SEM` reach 0232; `SEM0101`/`0102` are the label codes Script needs in S4), and the catalogue already mirrored Lyric 5's 0106–0226. Done in S3b; say if another range suits better. | S3b |
+| P49 | **The Lyric 5 on the maintainer's machine does not build this tree** (found 2026-12-10): `lyric 5.0.0` on Windows refuses it with 46 errors — `LYR-PAR0066` twelve times (`:: [I, J]` is `:: I & J` there), `LYR-SEM0012` 32 times, `LYR-RES0009` twice; `lyric5.pin` is still `c2e88a96`. The review behind SC therefore read the sources and ran nothing. **Built (2026-12-10):** the maintainer chose the newest stable release; the tree is ported to 5.0.1 and its 382 tests pass. | 2026-12-10 |
+| P51 | **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **For you:** the deviations, as SC0 lists them. | 2026-12-10 |
+| P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |

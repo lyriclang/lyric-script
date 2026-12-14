@@ -18,6 +18,7 @@
 import std.collections { List, Map };
 import std.core { StringBuilder, UnicodeCategory };
 import std.core { arrayOf };
+import std.regex { Regex, RegexError };
 import std.math {
     checkedAdd,
     checkedDiv,
@@ -99,6 +100,7 @@ import lyric_script.vm.heap {
     ScriptZone,
     ScriptFile,
     ScriptRandom,
+    ScriptRegex,
     ScriptBuilder,
     ErrorRecord,
     HeapRef,
@@ -1374,6 +1376,9 @@ fn callNative(
         .BytesCopy | .BytesFind | .BytesNew | .BytesOfText | .BytesOfLatin1 | .BytesOfList | .BytesToList | .BytesLen | .BytesGet | .BytesSet | .BytesPush | .BytesTruncate | .BytesSlice | .BytesAppend | .BytesCmp | .BytesMix | .BytesFill | .BytesBadUtf8 | .BytesText => {
             return bytesNative(which, s, r, x, y, shared);
         }
+        .RegexNew | .RegexCompile | .RegexFind | .RegexBefore => {
+            return regexNative(which, s, r, x, y, shared);
+        }
         .RandomSeeded => r[y] = ScriptRandom { gen = Random.seeded(s[x]) },
         .RandomFresh => r[y] = ScriptRandom { gen = Random.fresh() },
         .RandomInt | .RandomInRange | .RandomFloat | .RandomNormal => {
@@ -2101,6 +2106,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                         || recv is ScriptFile
                         || recv is ScriptDir
                         || recv is ScriptRandom
+                        || recv is ScriptRegex
                         || recv is ScriptBuilder
                         || recv is ScriptIndex) {
                         return panicOut(
@@ -4747,6 +4753,121 @@ fn failureDetail(e: IoError): string {
 /// What a native of `Bytes` costs for `n` bytes (12 rule 17): a unit for every 32 and one for the call.
 fn bytesCost(n: int): int {
     return 1 + n / 32;
+}
+
+/// The natives of patterns: Lyric 5's `std.regex`, which matches in time linear in the text. Each
+/// takes its units before it starts, a unit for every 32 bytes it may look at and one for the call,
+/// so that where the budget does not cover them the call is where the instance stops.
+fn regexNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.RegexNew) {
+        r[y] = ScriptRegex { };
+        return null;
+    }
+    let o = r[y];
+    if (!(o is ScriptRegex)) {
+        return bytesFault("LYS-RT0007", "a Regex's field holds no pattern");
+    }
+    if (which == NativeFn.RegexCompile) {
+        let source = textOf(r[y + 1]);
+        let holder = r[y + 2];
+        if (!charge(shared, bytesCost(source.length()))) {
+            return null;
+        }
+        if (!(holder is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "a pattern's holder is no list");
+        }
+        let re = try Regex.new(source) catch (e: RegexError) {
+            holder.r.clear();
+            holder.r.push(ScriptString { text = e.detail });
+            holder.n = 1;
+            holder.changes += 1;
+            s[x] = e.offset as uint64;
+            return null;
+        };
+        // the names of the groups, `null` for one that has none, the whole match first
+        let names = arrayOf(re.groupCount() + 1, (i) => nilRef());
+        for ((name, i) in re.groupNames()) {
+            names[i] = ScriptString { text = name };
+        }
+        holder.r.clear();
+        holder.n = 0;
+        for (name in names) {
+            holder.r.push(name);
+            holder.n += 1;
+        }
+        holder.changes += 1;
+        o.re = re;
+        o.tail = null;
+        s[x] = -1 as uint64;
+        return null;
+    }
+    let text = textOf(r[y + 1]);
+    let at = s[x] as int;
+    let tooFar = at < 0 || at > text.length() || !beginsChar(r[y + 1], at);
+    if (which == NativeFn.RegexFind) {
+        let holder = r[y + 2];
+        if (!(holder is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "a pattern's holder is no list");
+        }
+        let found = o.re;
+        if (found == null) {
+            return bytesFault("LYS-RT0007", "a Regex's field holds no pattern");
+        }
+        let re = found;
+        if (!charge(shared, bytesCost(if (tooFar) 0 else text.length() - at))) {
+            return null;
+        }
+        s[x] = -1 as uint64;
+        if (tooFar) {
+            return null;
+        }
+        if (let m = re.findFrom(text, at)) {
+            holder.r.clear();
+            holder.n = 0;
+            holder.changes += 1;
+            var g = 0;
+            while (g < m.groups()) {
+                if (let t = m.group(g)) {
+                    holder.r.push(ScriptString { text = t });
+                } else {
+                    holder.r.push(nil);
+                }
+                holder.n += 1;
+                g += 1;
+            }
+            s[x] = m.start as uint64;
+        }
+        return null;
+    }
+    // the start of the match that ends at `at`: the pattern anchored at the end of the text up to it
+    let found = o.re;
+    if (found == null) {
+        return bytesFault("LYS-RT0007", "a Regex's field holds no pattern");
+    }
+    let re = found;
+    if (!charge(shared, bytesCost(if (tooFar) 0 else at))) {
+        return null;
+    }
+    s[x] = -1 as uint64;
+    if (tooFar) {
+        return null;
+    }
+    if (o.tail == null) {
+        o.tail = try? Regex.new(f"(?:{re.pattern()})\\z");
+    }
+    if (let tail = o.tail) {
+        if (let m = tail.findFrom(text[0..at].toString(), 0)) {
+            s[x] = m.start as uint64;
+        }
+    }
+    return null;
 }
 
 fn bytesFault(code: string, message: string): NativeFault {

@@ -469,6 +469,13 @@ VM's call path, S7k measurement point 3.
   line and column, `format`, `j[key]`/`j[index]`, the accessors. Written in Script, not an adapter over
   Lyric 5's (plan 14 said adapter): no native, and the budget counts it as any script. 384 tests, 9 cases.
   CI is green on the four targets with the release archive of Lyric 5.0.1 (2026-12-14).
+- **SCc, SCd1 done** (2026-12-14) — `"""`: the reader already took the closing line's blanks off
+  (LEX0014, LEX0015 existed); now `r"""` keeps every character, LEX0015 points at the offending line, and a
+  line of too few blanks is refused. `std.regex`: `Regex.parse`, `captures`, `Regex :: Pattern` over Lyric 5's
+  Pike VM (RE2 syntax, linear), four natives that charge `1 + n/32` before they look. The literal `re"…"`
+  (SCd2) is open. 388 tests; 6 and 10 cases.
+- **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
+  to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
   `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
   literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own
@@ -484,8 +491,8 @@ the understanding of the code keeps pace with its size.
 
 ## Environment
 
-- **Lyric 5 is the stable release [`lyric5.pin`](lyric5.pin) names** (5.0.1 since 2026-12-10):
-  `lyric.toml`'s `toolchain` picks it on a developer's machine (`lyric toolchain install 5.0.1`), CI
+- **Lyric 5 is the stable release [`lyric5.pin`](lyric5.pin) names** (5.0.2 since 2026-12-14):
+  `lyric.toml`'s `toolchain` picks it on a developer's machine (`lyric toolchain install 5.0.2`), CI
   fetches its archive and checks it against the release's `SHA256SUMS`. Raising it is one line in
   each of the two files.
 - No builds while a measurement probe runs.
@@ -496,7 +503,7 @@ the understanding of the code keeps pace with its size.
 | # | Requirement | State |
 |---|---|---|
 | A1 | several Lyric 5 libraries in one process | door (dynamically loaded native modules) |
-| A2c | exact toolchain pin | **met** (2026-12-10): `toolchain = "5.0.1"` in `lyric.toml`, the release's archive in CI |
+| A2c | exact toolchain pin | **met** (2026-12-10): `toolchain = "5.0.2"` in `lyric.toml`, the release's archive in CI |
 | A2d | unchecked element access on the hot path | not yet: measurement point 1 missed 5× (4.3×), the ratchet binds at measurement point 3 — open point |
 | A3 | instance attribution in the GC | door (live memory limit per instance) |
 | A4 | one card mark for a 16-byte store (interface values) | filed: lyric#610 (open); V3 decided without it at measurement point 1 |
@@ -557,7 +564,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P48 | **The release build cannot compile a target program** (S7k2): `topwords` (`examples/targets`, `import std.fs`) crashes cold in every run and every directory — SIGSEGV in `Checker.resolveNamed`, a string the collector freed; the debug build runs it. The lyric#667 family (a reference split on the stack under `-O2`), here independent of the path; the case is on #667. CI builds debug only, so it sees nothing. Clocked to S15: no 1.0 release while the release binary cannot compile its users' programs — either #667 is fixed and pinned, or 1.0 ships a build that does not split references (the profile to decide then). | S7k2 |
 | P9 | Script's own codes moved from 0100 to **0900** (spec 16 rule 1): from 0100 they took numbers Lyric 5 uses (its `SEM` reach 0232; `SEM0101`/`0102` are the label codes Script needs in S4), and the catalogue already mirrored Lyric 5's 0106–0226. Done in S3b; say if another range suits better. | S3b |
 | P49 | **The Lyric 5 on the maintainer's machine does not build this tree** (found 2026-12-10): `lyric 5.0.0` on Windows refuses it with 46 errors — `LYR-PAR0066` twelve times (`:: [I, J]` is `:: I & J` there), `LYR-SEM0012` 32 times, `LYR-RES0009` twice; `lyric5.pin` is still `c2e88a96`. The review behind SC therefore read the sources and ran nothing. **Built (2026-12-10):** the maintainer chose the newest stable release; the tree is ported to 5.0.1 and its 382 tests pass. | 2026-12-10 |
-| P52 | **A `Json`'s accessors are methods** (SCe, 2026-12-14): design 02's ETL program writes `data["total"].int ?? 0`, and Script has no computed member — a method read without `()` is a function value. Built as `j.int()`. Clocked to **SCk**: the design's text takes the `()`, or Script gets a member that is computed (a language feature, CONTRIBUTING). **For you:** which. | 2026-12-14 |
+| P52 | **A `Json`'s accessors are methods** (SCe, 2026-12-14): design 02's ETL program writes `data["total"].int ?? 0`, and Script has no computed member — a method read without `()` is a function value. Built as `j.int()`. **Decided (2026-12-14, the maintainer): methods stay**; design 02 writes the `()`. | 2026-12-14 |
 | P53 | **The checker overflows its stack** on `enum R :: [Equatable] { Leaf, Many(Map<string, R>) }` compared with `==` (`Checker.notEquatable`/`conformsDirect`, found in SCe): deriving `Equatable` for an enum that holds itself through a `Map`; through `R[]` alone it is fine. `std.json` writes `equals` by hand. Clocked to **SCk**: a fix with its test. | 2026-12-14 |
 | P51 | **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **For you:** the deviations, as SC0 lists them. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |

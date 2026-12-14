@@ -57,9 +57,9 @@ import std.json
 struct Repo :: Codable { name: string, stars: int }
 
 let data = json.parse(get("https://api.example.com/repos").text())
-let total = data["total"].int ?? 0
+let total = data["total"].int() ?? 0
 let repos = json.decode<Repo[]>(data["items"])
-for (r in repos.sortedBy { -it.stars }.take(5)) {
+for (r in repos.sortedByKey { -it.stars }.take(5)) {
     println(f"{r.stars:>6}  {r.name}")
 }
 println(f"{repos.length()} von {total}")

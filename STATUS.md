@@ -464,7 +464,7 @@ VM's call path, S7k measurement point 3.
   serves the five collections: they conform to an internal `__Collection` (an iterator never does), since
   a block over every `Iterable` would reach the iterators too. A list keeps its own `dedup()` (in place)
   and `join`. 383 tests; 8 conformance cases, on the spec's branch `sc/script-character` — `spec.pin`
-  moves when that branch is in `script`.
+  names its commit until it is merged into `script`.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
   `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
   literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own

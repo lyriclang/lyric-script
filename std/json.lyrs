@@ -1,0 +1,600 @@
+//! JSON of a shape the script does not know (12 rule 41; RFC 8259): `parse` reads a text into a `Json`, `format`
+//! writes one as a text. A `Json` is an ordinary enum, so a `match` takes it apart, the accessors read it as the
+//! kind a script expects, and a literal at a place of type `Json` builds one: `let body: Json = ["a": 1, "b": null]`.
+//! A module of no right: a script reads its text (`fs.readText`, an HTTP body) and hands it over.
+
+/// A JSON value. An object keeps its members in the order they were written.
+enum Json :: [Equatable, FromIntLiteral, FromFloatLiteral, FromStringLiteral, FromBoolLiteral, FromNullLiteral, FromArrayLiteral<Json>, FromMapLiteral<string, Json>] {
+    Null,
+    Bool(bool),
+    Int(int),
+    Float(float),
+    String(string),
+    Array(Json[]),
+    Object(Map<string, Json>),
+
+    static fn fromIntLiteral(v: int): Json = Json.Int(v)
+    static fn fromFloatLiteral(v: float): Json = Json.Float(v)
+    static fn fromStringLiteral(v: string): Json = Json.String(v)
+    static fn fromBoolLiteral(v: bool): Json = Json.Bool(v)
+    static fn fromNullLiteral(): Json = Json.Null
+    static fn fromArrayLiteral(items: Json[]): Json = Json.Array(items)
+    static fn fromMapLiteral(entries: (string, Json)[]): Json = Json.Object(Map<string, Json>.from(entries))
+
+    /// Whether the two are the same value: an `Int` is no `Float` of its value, objects are equal where they hold
+    /// the same members, whatever their order.
+    fn equals(o: Json): bool {
+        return match (this) {
+            .Null => match (o) { .Null => true, _ => false },
+            .Bool(a) => match (o) { .Bool(b) => a == b, _ => false },
+            .Int(a) => match (o) { .Int(b) => a == b, _ => false },
+            .Float(a) => match (o) { .Float(b) => a == b, _ => false },
+            .String(a) => match (o) { .String(b) => a == b, _ => false },
+            .Array(a) => match (o) { .Array(b) => sameItems(a, b), _ => false },
+            .Object(a) => match (o) { .Object(b) => sameMembers(a, b), _ => false },
+        }
+    }
+}
+
+private fn sameItems(a: Json[], b: Json[]): bool {
+    if (a.length() != b.length()) {
+        return false
+    }
+    var i = 0
+    while (i < a.length()) {
+        if (!a[i].equals(b[i])) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+private fn sameMembers(a: Map<string, Json>, b: Map<string, Json>): bool {
+    if (a.length() != b.length()) {
+        return false
+    }
+    for ((k, v) in a) {
+        let w = b.get(k)
+        if (w == null || !v.equals(w)) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The error for a text that is no JSON, where it stops being one: `expected ',' or ']' at 2:7`. Lines and columns
+/// count from 1, columns in characters.
+struct JsonError :: Error {
+    line: int
+    column: int
+    detail: string
+
+    fn message(): string = f"{this.detail} at {this.line}:{this.column}"
+}
+
+/// How deep arrays and objects may nest in a text `parse` reads; deeper is a `JsonError`, not a crash.
+let maxDepth: int = 256
+
+extend Json {
+    /// The string of a `String`, `null` for another kind.
+    fn string(): ?string = match (this) {
+        .String(s) => s,
+        _ => null,
+    }
+
+    /// The integer of an `Int`, `null` for another kind.
+    fn int(): ?int = match (this) {
+        .Int(n) => n,
+        _ => null,
+    }
+
+    /// The float of a `Float` or of an `Int`, `null` for another kind.
+    fn float(): ?float = match (this) {
+        .Float(x) => x,
+        .Int(n) => n as float,
+        _ => null,
+    }
+
+    /// The bool of a `Bool`, `null` for another kind.
+    fn bool(): ?bool = match (this) {
+        .Bool(b) => b,
+        _ => null,
+    }
+
+    /// The elements of an `Array`, `null` for another kind.
+    fn array(): ?Json[] = match (this) {
+        .Array(items) => items,
+        _ => null,
+    }
+
+    /// The members of an `Object`, `null` for another kind.
+    fn object(): ?Map<string, Json> = match (this) {
+        .Object(members) => members,
+        _ => null,
+    }
+}
+
+/// `j[key]`: the member of an object, `Null` where there is none or `j` is no object.
+extend Json :: Index<string> {
+    type Output = Json
+
+    fn index(k: string): Json {
+        return match (this) {
+            .Object(members) => members.get(k) ?? Json.Null,
+            _ => Json.Null,
+        }
+    }
+}
+
+/// `j[i]`: the element of an array, `Null` where there is none or `j` is no array.
+extend Json :: Index<int> {
+    type Output = Json
+
+    fn index(k: int): Json {
+        return match (this) {
+            .Array(items) => if (k >= 0 && k < items.length()) items[k] else Json.Null,
+            _ => Json.Null,
+        }
+    }
+}
+
+/// The value `text` holds. Whitespace around it and between its tokens is free; anything else after it, a
+/// comma before a closing bracket, a single-quoted string, a number with a leading zero or a control character in a
+/// string is a `JsonError`. A number without fraction or exponent that fits in an `int` is an `Int`, any other
+/// number a `Float`. A string's `\u` escapes are read as UTF-16, a pair of them as one character; a lone half of a
+/// pair is an error. A member name that comes twice keeps the last value, at the place of the first.
+fn parse(text: string): Json throws JsonError {
+    let r = JsonReader { cs = charsOf(text) }
+    r.skipSpace()
+    let value = r.value(0)
+    r.skipSpace()
+    if (!r.atEnd()) {
+        r.fail("unexpected text after the value")
+    }
+    return value
+}
+
+/// `j` as a text. With `indent` of 0 on one line without spaces, else one member or element to a line, indented
+/// by `indent` spaces a level, a space after each colon; an empty array or object is `[]` or `{}`. An object's
+/// members stay in their order, a string is written with the escapes JSON asks for and any other character as it is.
+/// A float that is no number JSON has — NaN, an infinity — is written `null`. A negative `indent` is read as 0.
+/// `parse` reads the text back as a value equal to `j`.
+fn format(j: Json, indent: int = 0): string {
+    let out = StringBuilder.new()
+    writeValue(out, j, if (indent < 0) 0 else indent, 0)
+    return out.toString()
+}
+
+private fn writeValue(out: StringBuilder, j: Json, indent: int, level: int) {
+    match (j) {
+        .Null => out.appendStr("null"),
+        .Bool(b) => out.appendStr(if (b) "true" else "false"),
+        .Int(n) => out.appendStr(n.show()),
+        .Float(x) => out.appendStr(floatText(x)),
+        .String(s) => writeString(out, s),
+        .Array(items) => {
+            if (items.length() == 0) {
+                out.appendStr("[]")
+                return
+            }
+            out.appendChar('[')
+            var first = true
+            for (item in items) {
+                if (!first) {
+                    out.appendChar(',')
+                }
+                first = false
+                lineBreak(out, indent, level + 1)
+                writeValue(out, item, indent, level + 1)
+            }
+            lineBreak(out, indent, level)
+            out.appendChar(']')
+        },
+        .Object(members) => {
+            if (members.length() == 0) {
+                out.appendStr("{}")
+                return
+            }
+            out.appendChar('{')
+            var first = true
+            for ((k, v) in members) {
+                if (!first) {
+                    out.appendChar(',')
+                }
+                first = false
+                lineBreak(out, indent, level + 1)
+                writeString(out, k)
+                out.appendChar(':')
+                if (indent > 0) {
+                    out.appendChar(' ')
+                }
+                writeValue(out, v, indent, level + 1)
+            }
+            lineBreak(out, indent, level)
+            out.appendChar('}')
+        },
+    }
+}
+
+/// A line break and the indentation of `level`, where the text is indented at all.
+private fn lineBreak(out: StringBuilder, indent: int, level: int) {
+    if (indent == 0) {
+        return
+    }
+    out.appendChar('\n')
+    var n = indent * level
+    while (n > 0) {
+        out.appendChar(' ')
+        n -= 1
+    }
+}
+
+/// A float as a JSON number that reads back as a float: its shortest text, with a `.0` where that is all digits.
+private fn floatText(x: float): string {
+    if (x.isNan() || x.isInfinite()) {
+        return "null"
+    }
+    let s = x.show()
+    for (c in s.chars()) {
+        if (c == '.' || c == 'e' || c == 'E') {
+            return s
+        }
+    }
+    return s + ".0"
+}
+
+private fn writeString(out: StringBuilder, s: string) {
+    out.appendChar('"')
+    for (c in s.chars()) {
+        if (c == '"') {
+            out.appendStr("\\\"")
+        } else if (c == '\\') {
+            out.appendStr("\\\\")
+        } else if (c == '\n') {
+            out.appendStr("\\n")
+        } else if (c == '\r') {
+            out.appendStr("\\r")
+        } else if (c == '\t') {
+            out.appendStr("\\t")
+        } else if (c == '\u{8}') {
+            out.appendStr("\\b")
+        } else if (c == '\u{C}') {
+            out.appendStr("\\f")
+        } else if ((c as int) < 32) {
+            out.appendStr("\\u00")
+            out.appendChar(hexDigit((c as int) / 16))
+            out.appendChar(hexDigit((c as int) % 16))
+        } else {
+            out.appendChar(c)
+        }
+    }
+    out.appendChar('"')
+}
+
+private fn hexDigit(n: int): char = (if (n < 10) 48 + n else 87 + n) as char
+
+/// Reads a text's values, keeping where it is for the errors.
+private class JsonReader {
+    cs: List<char>
+    var at: int = 0
+    var line: int = 1
+    var lineStart: int = 0
+
+    fn atEnd(): bool = this.at >= this.cs.length()
+
+    fn column(): int = this.at - this.lineStart + 1
+
+    fn fail(detail: string) {
+        throw JsonError { line = this.line, column = this.column(), detail = detail }
+    }
+
+    /// Skips the white space JSON allows: space, tab, CR and LF.
+    fn skipSpace() {
+        while (!this.atEnd()) {
+            let c = this.cs[this.at]
+            if (c == '\n') {
+                this.at += 1
+                this.line += 1
+                this.lineStart = this.at
+            } else if (c == ' ' || c == '\t' || c == '\r') {
+                this.at += 1
+            } else {
+                return
+            }
+        }
+    }
+
+    /// The value starting here, `depth` arrays and objects deep.
+    fn value(depth: int): Json {
+        if (this.atEnd()) {
+            this.fail("unexpected end of input")
+        }
+        let c = this.cs[this.at]
+        if (c == '{') {
+            return this.object(depth)
+        }
+        if (c == '[') {
+            return this.array(depth)
+        }
+        if (c == '"') {
+            return Json.String(this.string())
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return this.number()
+        }
+        if (this.word("true")) {
+            return Json.Bool(true)
+        }
+        if (this.word("false")) {
+            return Json.Bool(false)
+        }
+        if (this.word("null")) {
+            return Json.Null
+        }
+        this.fail(f"unexpected {c.debug()}")
+        return Json.Null
+    }
+
+    /// Takes `w` where it stands here, else nothing.
+    fn word(w: string): bool {
+        let n = w.length()
+        if (this.at + n > this.cs.length()) {
+            return false
+        }
+        var i = 0
+        for (c in w.chars()) {
+            if (this.cs[this.at + i] != c) {
+                return false
+            }
+            i += 1
+        }
+        this.at += n
+        return true
+    }
+
+    fn deeper(depth: int) {
+        if (depth >= maxDepth) {
+            this.fail(f"nesting deeper than {maxDepth}")
+        }
+    }
+
+    fn array(depth: int): Json {
+        this.deeper(depth)
+        this.at += 1
+        let items: Json[] = []
+        this.skipSpace()
+        if (!this.atEnd() && this.cs[this.at] == ']') {
+            this.at += 1
+            return Json.Array(items)
+        }
+        while (true) {
+            this.skipSpace()
+            items.push(this.value(depth + 1))
+            this.skipSpace()
+            if (this.atEnd()) {
+                this.fail("unexpected end of input, expected ',' or ']'")
+            }
+            let c = this.cs[this.at]
+            this.at += 1
+            if (c == ']') {
+                break
+            }
+            if (c != ',') {
+                this.at -= 1
+                this.fail("expected ',' or ']'")
+            }
+        }
+        return Json.Array(items)
+    }
+
+    fn object(depth: int): Json {
+        this.deeper(depth)
+        this.at += 1
+        let members: Map<string, Json> = Map { }
+        this.skipSpace()
+        if (!this.atEnd() && this.cs[this.at] == '}') {
+            this.at += 1
+            return Json.Object(members)
+        }
+        while (true) {
+            this.skipSpace()
+            if (this.atEnd()) {
+                this.fail("unexpected end of input, expected a member name")
+            }
+            if (this.cs[this.at] != '"') {
+                this.fail("expected a member name")
+            }
+            let key = this.string()
+            this.skipSpace()
+            if (this.atEnd()) {
+                this.fail("unexpected end of input, expected ':'")
+            }
+            if (this.cs[this.at] != ':') {
+                this.fail("expected ':'")
+            }
+            this.at += 1
+            this.skipSpace()
+            members.insert(key, this.value(depth + 1))
+            this.skipSpace()
+            if (this.atEnd()) {
+                this.fail("unexpected end of input, expected ',' or '}'")
+            }
+            let c = this.cs[this.at]
+            this.at += 1
+            if (c == '}') {
+                break
+            }
+            if (c != ',') {
+                this.at -= 1
+                this.fail("expected ',' or '}'")
+            }
+        }
+        return Json.Object(members)
+    }
+
+    /// The string starting at its opening quote, escapes resolved.
+    fn string(): string {
+        let line = this.line
+        let column = this.column()
+        this.at += 1
+        let out = StringBuilder.new()
+        while (true) {
+            if (this.atEnd()) {
+                throw JsonError { line = line, column = column, detail = "an unterminated string" }
+            }
+            let c = this.cs[this.at]
+            if (c == '"') {
+                this.at += 1
+                return out.toString()
+            }
+            if ((c as int) < 32) {
+                this.fail("a control character in a string")
+            }
+            if (c != '\\') {
+                out.appendChar(c)
+                this.at += 1
+                continue
+            }
+            this.at += 1
+            if (this.atEnd()) {
+                throw JsonError { line = line, column = column, detail = "an unterminated string" }
+            }
+            let e = this.cs[this.at]
+            if (e == 'u') {
+                out.appendChar(this.unicode())
+                continue
+            }
+            let plain = escaped(e)
+            if (plain == null) {
+                this.fail(f"an unknown escape {e.debug()}")
+            }
+            out.appendChar(plain ?? ' ')
+            this.at += 1
+        }
+        return ""
+    }
+
+    /// The character of a `\uXXXX` escape, the `u` under `at`; a high half takes the `\uXXXX` that follows.
+    fn unicode(): char {
+        let first = this.hex4()
+        if (first >= 55296 && first < 56320) {
+            if (this.at + 1 < this.cs.length() && this.cs[this.at] == '\\' && this.cs[this.at + 1] == 'u') {
+                this.at += 1
+                let second = this.hex4()
+                if (second >= 56320 && second < 57344) {
+                    return (65536 + (first - 55296) * 1024 + (second - 56320)) as char
+                }
+            }
+            this.fail("a high surrogate without its low half")
+        }
+        if (first >= 56320 && first < 57344) {
+            this.fail("a low surrogate without its high half")
+        }
+        return first as char
+    }
+
+    /// The four hex digits after the `u` under `at`; leaves `at` after them.
+    fn hex4(): int {
+        this.at += 1
+        var v = 0
+        var i = 0
+        while (i < 4) {
+            if (this.atEnd()) {
+                this.fail("an incomplete \\u escape")
+            }
+            let d = this.cs[this.at].toDigit(16) ?? -1
+            if (d < 0) {
+                this.fail("an incomplete \\u escape")
+            }
+            v = v * 16 + d
+            this.at += 1
+            i += 1
+        }
+        return v
+    }
+
+    /// The number starting here: `-`, an integer part without a leading zero, a fraction, an exponent.
+    fn number(): Json {
+        let start = this.at
+        var isInt = true
+        if (this.cs[this.at] == '-') {
+            this.at += 1
+        }
+        this.digits(true)
+        if (!this.atEnd() && this.cs[this.at] == '.') {
+            isInt = false
+            this.at += 1
+            this.digits(false)
+        }
+        if (!this.atEnd() && (this.cs[this.at] == 'e' || this.cs[this.at] == 'E')) {
+            isInt = false
+            this.at += 1
+            if (!this.atEnd() && (this.cs[this.at] == '+' || this.cs[this.at] == '-')) {
+                this.at += 1
+            }
+            this.digits(false)
+        }
+        let text = StringBuilder.new()
+        var i = start
+        while (i < this.at) {
+            text.appendChar(this.cs[i])
+            i += 1
+        }
+        let s = text.toString()
+        if (isInt) {
+            try {
+                return Json.Int(int.parse(s))
+            } catch (e: ParseError) {
+                // beyond the range of an int: a float
+            }
+        }
+        try {
+            return Json.Float(float.parse(s))
+        } catch (e: ParseError) {
+            this.at = start
+            this.fail("a number that is no float")
+        }
+        return Json.Null
+    }
+
+    /// One or more digits; a leading zero stands alone in an integer part.
+    fn digits(integerPart: bool) {
+        if (this.atEnd() || this.cs[this.at] < '0' || this.cs[this.at] > '9') {
+            this.fail("expected a digit")
+        }
+        if (integerPart && this.cs[this.at] == '0') {
+            this.at += 1
+            if (!this.atEnd() && this.cs[this.at] >= '0' && this.cs[this.at] <= '9') {
+                this.fail("a number with a leading zero")
+            }
+            return
+        }
+        while (!this.atEnd() && this.cs[this.at] >= '0' && this.cs[this.at] <= '9') {
+            this.at += 1
+        }
+    }
+}
+
+/// What the single character after a backslash stands for, `null` where it is no escape.
+private fn escaped(e: char): ?char {
+    return match (e) {
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        'b' => '\u{8}',
+        'f' => '\u{C}',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        _ => null,
+    }
+}
+
+private fn charsOf(s: string): List<char> {
+    let cs = List<char>.new()
+    for (c in s.chars()) {
+        cs.push(c)
+    }
+    return cs
+}

@@ -507,6 +507,9 @@ VM's call path, S7k measurement point 3.
   (no Linux at hand). What was missing or awkward: P58–P66. `oracle` takes 47 s on the debug build where
   Python takes 1.3 s — the release build is the number that counts, and it does not compile a script
   (P58). P53 (the checker's overflow) and P56 (the initializer's message) are fixed. 441 tests; 992 cases.
+- **SC0a done** (2026-12-15) — `:: I & J` at every place after `::`; a list, `:: [I, J]` or `:: I, J`, is
+  `LYS-PAR0066` with the hint; `:: [I]` stays. 81 places in `std/`, 33 in 24 conformance cases rewritten.
+  Found on the way: `<T :: From<string>>` did not parse (the `>>`), fixed. 447 tests; 999 cases.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb

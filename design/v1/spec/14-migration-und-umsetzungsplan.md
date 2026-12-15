@@ -3002,11 +3002,17 @@ SCd1 ist der Adapter über Lyric 5s Pike-VM mit der Kostenregel `1 + n/32`; SCd2
 hätten; das Recht des Literals trägt SCf nach. Die Abfrage mit ihren drei Antworten ist nur über die
 Entscheidungsfunktion geprüft, nicht an einem echten Terminal — von Hand nachzuholen vor SCk.
 
-**SCk2 — was SCj gefunden hat und SC noch baut (STATUS P59–P63):** `Zone.local()` unter Windows; `name: T[]`
-als mehrfach gegebene Option von `main`; die leere Liste an einer indizierten Stelle; die drei
-irreführenden Diagnosen; `round(x, digits)`, `median`/`geomean`/Perzentil, `json.of`, `Output.text()`,
-`tempDir(prefix)`. Danach sind `bench/startup/run.lyrs` und `bench/measure.lyrs` um ihre Umwege gekürzt —
-das ist die Prüfung. SCk2 steht vor SCk.
+**SCk2 — was SCj gefunden hat und SC noch baut (STATUS P60–P63), in zwei Teilen:**
+
+- **SCk2a Bibliothek und `main`** (neben SC0c, berührt den Parser nicht): `name: T[]`, das nicht der letzte
+  Parameter von `main` ist, als mehrfach gegebene Option; `round(x, digits)`, `median`, `percentile`,
+  `geomean` in `std.math`; `json.of(v)`; `Output.text()`; `fs.tempDir(prefix)`. Danach sind
+  `bench/startup/run.lyrs` und `bench/measure.lyrs` um ihre Umwege gekürzt — das ist die Prüfung.
+- **SCk2b Checker und Parser** (nach SC0c): die leere Liste an einer indizierten Stelle (P61), die drei
+  irreführenden Diagnosen (P62).
+
+`Zone.local()` unter Windows (P59) ist kein Teil davon: UTC ist dort Lyric 5s eigene Regel (12 §Zeit:
+`TZ`, sonst `/etc/localtime`, sonst UTC). SCk2 steht vor SCk.
 
 **SC0 — entschieden (2026-12-15, der Maintainer): Script folgt Lyric 5.0 (`v5.0.0`; bis 5.0.2 ändert
 sich keine Regel), mit einer Ausnahme.** Grundlage ist der Abgleich der 17 Kapitel zwischen `38ea610e`

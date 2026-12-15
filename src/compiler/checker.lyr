@@ -405,6 +405,8 @@ class Checker {
     globalIndex: Map<string, int>,
     var ctx: FnCtx,
     var mainIndex: int = -1,
+    // the command literal that stands as a statement, whose value nothing takes
+    var statementCommand: ?Span = null,
     // the interface methods' slots given so far
     var slotCount: int = 0,
     // `Any`'s entry, and `Identity`'s
@@ -9265,14 +9267,18 @@ class Checker {
     /// An expression as a statement: a call, an assignment or a loop; anything else would be
     /// computed only to be thrown away (`LYS-SEM0022`).
     mut fn exprStmt(e: Expr, at: Span): TStmt {
+        // a command literal whose value nothing takes: all three streams are the script's
+        this.statementCommand = commandUnder(e);
         let checked = match (e) {
             .Match(x, arms, matchAt) => this.matchOf(x.value, arms, null, true, matchAt),
             .TryOpt(x, tryAt) => this.tryOpt(x.value, true, tryAt),
             .TryCatch(x, clauses, tryAt) => this.tryCatch(x.value, clauses, null, true, tryAt),
             _ => this.expr(e, null),
         };
+        this.statementCommand = null;
         let effect = match (unmarked(e)) {
             .Call(_, _, _) | .Assign(_, _, _, _) | .Loop(_, _, _) | .Match(_, _, _) => true,
+            .Command(_, _) => true,
             .Step(_, _, _, _) => true,
             .TryOpt(_, _) | .TryBang(_, _) | .TryCatch(_, _, _) => true,
             _ => false,
@@ -11510,6 +11516,7 @@ class Checker {
                 );
             }
             .Pattern(text, at) => this.patternLiteral(text, at),
+            .Command(words, at) => this.commandLiteral(words, at),
             .Interpolated(segments, _) => this.interpolated(segments),
             .Null(_) => {
                 let t = expected ?? Ty.NullLit;
@@ -14232,6 +14239,113 @@ class Checker {
             return TExpr.Unknown;
         }
         return TExpr.Call(fs[0], [TExpr.Str(text)], Ty.Named(regex));
+    }
+
+    /// `` $`…` ``: a call of a function of std.process, which starts the program with the arguments the words
+    /// make and waits for it. Where the literal stands as a statement the call leaves all three streams to the
+    /// script and gives nothing; elsewhere it takes the output and gives it as a string (08 rule 7). Each word is
+    /// a list of arguments: its text, or the elements of a list that stands alone in it.
+    mut fn commandLiteral(words: Segment[][], at: Span): TExpr {
+        var statement = false;
+        if (let s = this.statementCommand) {
+            statement = s == at;
+        }
+        let fs = this.fnByName.get(
+            if (statement) "std.process::__commandStatement" else "std.process::__commandOutput"
+        );
+        if (fs == null || fs.length() == 0) {
+            this.error(
+                "LYS-ICE0001",
+                "the module std.process is not loaded for a command literal",
+                at
+            );
+            return TExpr.Unknown;
+        }
+        if (words.length() == 0) {
+            // reported by the parser
+            return TExpr.Unknown;
+        }
+        let items = List<TExpr>.new();
+        var k = 0;
+        for (word in words) {
+            items.push(this.commandWord(word, k == 0));
+            k += 1;
+        }
+        let list = Ty.List(boxTy(Ty.List(boxTy(Ty.Str))));
+        return TExpr.Call(
+            fs[0],
+            [TExpr.ListOp(ListOp.Lit, items.toArray(), list)],
+            if (statement) Ty.Void else Ty.Str
+        );
+    }
+
+    /// A word of a command literal as a `string[]`: the elements of a list hole that stands alone in it, else the
+    /// one argument its text and holes make.
+    mut fn commandWord(word: Segment[], first: bool): TExpr {
+        let strings = Ty.List(boxTy(Ty.Str));
+        if (word.length() == 1) {
+            match (word[0]) {
+                .Hole(x, _) => {
+                    let v = this.expr(x, null);
+                    if (isStrings(typeOf(v))) {
+                        if (first) {
+                            this.error(
+                                "LYS-SEM0909",
+                                "the first word of a command literal names the program: a list is no one name",
+                                spanOf(x)
+                            );
+                        }
+                        return v;
+                    }
+                    return TExpr.ListOp(ListOp.Lit, [this.commandText(v, spanOf(x))], strings);
+                }
+                _ => { }
+            }
+        }
+        let parts = List<TExpr>.new();
+        for (seg in word) {
+            match (seg) {
+                .Text(s) => {
+                    if (s.length() > 0) {
+                        parts.push(TExpr.Str(s));
+                    }
+                }
+                .Hole(x, _) => {
+                    let v = this.expr(x, null);
+                    if (isStrings(typeOf(v))) {
+                        this.error(
+                            "LYS-SEM0908",
+                            "a list stands alone in its word of a command literal: inside a word a hole is a string",
+                            spanOf(x)
+                        );
+                    } else {
+                        parts.push(this.commandText(v, spanOf(x)));
+                    }
+                }
+            }
+        }
+        let text = if (parts.length() == 0) TExpr.Str("")
+            else if (parts.length() == 1 && typeOf(parts[0]) == .Str) parts[0]
+                else TExpr.Native(Native.Concat, parts.toArray(), Ty.Str);
+        return TExpr.ListOp(ListOp.Lit, [text], strings);
+    }
+
+    /// A hole of a command literal as the text of one argument: a `string`, or a value whose type is a `Display`.
+    mut fn commandText(v: TExpr, at: Span): TExpr {
+        let t = typeOf(v);
+        let taken = match (t) {
+            .Str | .Int | .Float | .Bool | .Char | .Unknown | .Never => true,
+            _ => this.shownBy(v, t) != null,
+        };
+        if (!taken) {
+            this.error(
+                "LYS-SEM0907",
+                f"a hole of a command literal takes a string, a Display value or, alone in its word, a string[]: this is {this.tyName(t)}",
+                at
+            );
+            return TExpr.Str("");
+        }
+        return this.stringOf(v, at);
     }
 
     /// An index of a list: an `int`, or `^n`, the list's length less `n` — the list in hidden
@@ -20134,6 +20248,18 @@ fn exprAny(e: Expr, onStmt: fn(Stmt) -> bool, onExpr: fn(Expr) -> bool, deep: bo
             }
             found
         }
+        .Command(words, _) => {
+            var found = false;
+            for (word in words) {
+                for (seg in word) {
+                    match (seg) {
+                        .Hole(x, _) => found = found || exprAny(x, onStmt, onExpr, deep),
+                        .Text(_) => { }
+                    }
+                }
+            }
+            found
+        }
         .If(c, a, b, _) => exprAny(c.value, onStmt, onExpr, deep)
             || exprAny(a.value, onStmt, onExpr, deep)
             || exprAny(b.value, onStmt, onExpr, deep),
@@ -20181,6 +20307,25 @@ fn exprAny(e: Expr, onStmt: fn(Stmt) -> bool, onExpr: fn(Expr) -> bool, deep: bo
 }
 
 /// Where an expression stands.
+/// Where the command literal stands that `e` is, under its `try` forms; `null` where `e` is none.
+fn commandUnder(e: Expr): ?Span {
+    return match (e) {
+        .Command(_, at) => at,
+        .TryMark(x, _) | .TryOpt(x, _) | .TryBang(x, _) | .TryCatch(x, _, _) => commandUnder(
+            x.value
+        ),
+        _ => null,
+    };
+}
+
+/// Whether `t` is `string[]`.
+fn isStrings(t: Ty): bool {
+    return match (t) {
+        .List(element) => element.value == Ty.Str,
+        _ => false,
+    };
+}
+
 /// `e` without its `try` marks.
 fn unmarked(e: Expr): Expr {
     return match (e) {
@@ -20200,6 +20345,7 @@ fn spanOf(e: Expr): Span {
         .Str(_, at) => at,
         .Bytes(_, at) => at,
         .Pattern(_, at) => at,
+        .Command(_, at) => at,
         .Interpolated(_, at) => at,
         .Null(at) => at,
         .Name(_, at) => at,

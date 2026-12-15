@@ -6,6 +6,8 @@ import lyric_script.compiler.checker { Checked, ProgramUnit, checkModule };
 import lyric_script.compiler.codegen { generate };
 import lyric_script.compiler.parser { parse };
 import lyric_script.loader { loadProgram };
+import lyric_script.rights { commandLiteralUse };
+import lyric_script.vm.module { RightUse };
 import lyric_script.stdsrc { stdBelow, stdModules, stdPackage, stdSource };
 
 /// The codes of a program whose entry is `entry` and which imports the module `name`, `text`, of
@@ -228,6 +230,168 @@ fn aPatternLiteralLoadsTheRegexModule(): void {
     assertTrue(!loads(loadProgram("t.lyrs", "println(1)").names, "std.regex"));
     assertTrue(!loads(loadProgram("t.lyrs", "let re = 1\nprintln(re)").names, "std.regex"));
     assertTrue(!loads(loadProgram("t.lyrs", "println(\"hare\")").names, "std.regex"));
+}
+
+@Test
+fn aCommandLiteralLoadsTheProcessModuleAndAsksForItsRight(): void {
+    // the module comes with the literal, once, with no import; a program without one does not pay for it
+    assertTrue(loads(loadProgram("t.lyrs", "let r = $`git status`").names, "std.process"));
+    assertTrue(!loads(loadProgram("t.lyrs", "println(1)").names, "std.process"));
+    let both = loadProgram("t.lyrs", "import std.process { Command }\nlet r = $`git status`");
+    var count = 0;
+    for (n in both.names) {
+        if (n == "std.process") {
+            count += 1;
+        }
+    }
+    assertEq(count, 1);
+    // the right is the class of std.process at the line of the literal, a literal in a hole's too; the module
+    // that comes with it asks for nothing
+    let uses = loadProgram(
+        "t.lyrs",
+        "println(1)\nprintln(2)\nlet r = $`git status`\nlet s = $`git log`"
+    ).rights;
+    assertEq(uses.length(), 1);
+    assertEq(
+        uses[0],
+        RightUse { right = "process", module = commandLiteralUse, path = "t.lyrs", line = 3 }
+    );
+    let held = loadProgram("t.lyrs", "println(f\"{$`a`}\")").rights;
+    assertEq(held.length(), 1);
+    assertEq(held[0].line, 1);
+    // an import asks as before, and the literal asks beside it, each at its own line
+    let twice = both.rights;
+    assertEq(twice.length(), 2);
+    assertEq(twice[0].module, "std.process");
+    assertEq(twice[0].line, 1);
+    assertEq(twice[1].module, commandLiteralUse);
+    assertEq(twice[1].line, 2);
+    assertEq(loadProgram("t.lyrs", "println(1)").rights.length(), 0);
+}
+
+/// The codes of a program's parse and check, its modules loaded as a run loads them.
+fn checkedCodes(source: string): string[] {
+    let l = loadProgram("t.lyrs", source);
+    let out = List<string>.new();
+    for (e in l.errors) {
+        out.push(e.code);
+    }
+    for (e in l.parses[0].errors) {
+        out.push(e.code);
+    }
+    let units = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            units.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                }
+            );
+        }
+    }
+    let c = checkModule(l.parses[0].module, units.toArray(), l.collections, l.numbers, l.bytes);
+    for (e in c.errors) {
+        out.push(e.code);
+    }
+    return out.toArray();
+}
+
+/// What the entry's statements call of the two functions a command literal stands for: `output` for one that
+/// takes the output, `statement` for one that leaves the streams to the script, in the order of the source.
+fn commandForms(source: string): string[] {
+    let l = loadProgram("t.lyrs", source);
+    let units = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            units.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                }
+            );
+        }
+    }
+    let c = checkModule(l.parses[0].module, units.toArray(), l.collections, l.numbers, l.bytes);
+    var output = -1;
+    var statement = -1;
+    var k = 0;
+    for (f in c.program.functions) {
+        if (f.name.endsWith("__commandOutput")) {
+            output = k;
+        }
+        if (f.name.endsWith("__commandStatement")) {
+            statement = k;
+        }
+        k += 1;
+    }
+    let out = List<string>.new();
+    for (f in c.program.functions) {
+        if (f.file == "") {
+            // the calls marked in the text of the body, which names a function by its index
+            let marked = f"{f.body}"
+                .replace(f"Call({output}, ", "\u{1}O")
+                .replace(f"Call({statement}, ", "\u{1}S");
+            let cs = marked.chars().toArray();
+            var at = 0;
+            while (at + 1 < cs.length()) {
+                if (cs[at] == '\u{1}') {
+                    out.push(if (cs[at + 1] == 'O') "output" else "statement");
+                }
+                at += 1;
+            }
+        }
+    }
+    return out.toArray();
+}
+
+@Test
+fn theHolesOfACommandLiteralTakeStringsDisplayValuesAndAloneAList(): void {
+    let head = "struct P {\n    x: int\n}\nstruct Q :: Display {\n    x: int\n    fn show(): string = \"q\"\n}\nlet s = \"a b\"\nlet n = 3\nlet xs = [\"a\", \"b c\"]\nlet q = Q { x = 1 }\nlet p = P { x = 1 }\n";
+    assertEq(checkedCodes(head + "let a = $`tool {s} {n} {q} {xs} --o={s}{n}{q} 'x {s}'`"), []);
+    assertEq(checkedCodes(head + "let a = $`tool {1.5} {true} {'c'}`"), []);
+    // a list inside a word, a list as the program, a value that is no text
+    assertEq(checkedCodes(head + "let a = $`tool --o={xs}`"), ["LYS-SEM0908"]);
+    assertEq(checkedCodes(head + "let a = $`tool {s}{xs}`"), ["LYS-SEM0908"]);
+    assertEq(checkedCodes(head + "let a = $`tool '{xs}'`"), ["LYS-SEM0908"]);
+    assertEq(checkedCodes(head + "let a = $`{xs} x`"), ["LYS-SEM0909"]);
+    assertEq(checkedCodes(head + "let a = $`tool {p}`"), ["LYS-SEM0907"]);
+    assertEq(checkedCodes(head + "let a = $`tool x{p}`"), ["LYS-SEM0907"]);
+    assertEq(checkedCodes(head + "let a = $`tool {[1, 2]}`"), ["LYS-SEM0907"]);
+    assertEq(checkedCodes(head + "let a = $`tool {null}`"), ["LYS-SEM0907"]);
+    // the first word may be a hole of a string, and the value is a string
+    assertEq(checkedCodes(head + "let a: string = $`{s} x`"), []);
+    assertEq(checkedCodes(head + "let a: int = $`x`"), ["LYS-SEM0001"]);
+}
+
+@Test
+fn aCommandLiteralTakesItsStreamsFromWhereItStands(): void {
+    // a statement leaves the three streams to the script, whatever marks it; every other place takes the output
+    assertEq(commandForms("$`a`"), ["statement"]);
+    assertEq(commandForms("try $`a`"), ["statement"]);
+    assertEq(commandForms("try? $`a`"), ["statement"]);
+    assertEq(commandForms("try! $`a`"), ["statement"]);
+    assertEq(commandForms("try {\n    $`a`\n} catch (e) {\n}"), ["statement"]);
+    assertEq(commandForms("if (true) {\n    $`a`\n}"), ["statement"]);
+    assertEq(commandForms("fn f() {\n    $`a`\n}"), ["statement"]);
+    assertEq(commandForms("let x = $`a`"), ["output"]);
+    assertEq(commandForms("let x = try? $`a`"), ["output"]);
+    assertEq(commandForms("let x = try! $`a`"), ["output"]);
+    assertEq(commandForms("let _ = $`a`"), ["output"]);
+    assertEq(commandForms("println($`a`)"), ["output"]);
+    assertEq(commandForms("println(try? $`a`)"), ["output"]);
+    assertEq(commandForms("let x = ($`a`).length()"), ["output"]);
+    assertEq(commandForms("let x = $`a` + $`b`"), ["output", "output"]);
+    assertEq(commandForms("let f = () => $`a`"), ["output"]);
+    assertEq(commandForms("let f = () => {\n    $`a`\n}"), ["output"]);
+    assertEq(commandForms("let x = {\n    $`a`\n    $`b`\n}"), ["statement", "output"]);
+    assertEq(commandForms("$`a`\nlet x = $`b`\n$`c`"), ["statement", "output", "statement"]);
 }
 
 fn loads(names: List<string>, name: string): bool {

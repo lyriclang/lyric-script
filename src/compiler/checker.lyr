@@ -89,6 +89,25 @@ struct Checked {
     warnings: Diagnostic[],
 }
 
+/// How the entry is read where it is a text of the command line: the standard library's modules
+/// by their last segment without an import, and the value of its last statement written out.
+struct EntryForm {
+    stdNames: bool = false,
+    shown: bool = false,
+}
+
+/// The offset of the entry's last item where it is an expression statement, else -1.
+fn lastExprStart(parsed: Module): int {
+    let n = parsed.items.length();
+    if (n == 0) {
+        return -1;
+    }
+    return match (parsed.items[n - 1]) {
+        .Stmt(.Expr(_, at)) => at.start,
+        _ => -1,
+    };
+}
+
 /// A file of a program (S5a): its module's dotted path below the root, what it parsed to, and its
 /// place among the program's files — 0 the entry.
 struct ProgramUnit {
@@ -108,7 +127,8 @@ fn checkModule(
     imported: ProgramUnit[] = [],
     collections: bool = false,
     numbers: bool = false,
-    bytes: bool = false
+    bytes: bool = false,
+    entry: EntryForm = EntryForm { }
 ): Checked {
     let c = Checker.new();
     // the prelude's declarations before the program's, parsed as no file of it; the entry's last
@@ -169,6 +189,12 @@ fn checkModule(
     };
     c.source = parsed.text;
     c.declare(module);
+    if (entry.shown) {
+        c.showAt = lastExprStart(parsed);
+    }
+    if (entry.stdNames) {
+        c.bindStdNames(imported);
+    }
     c.checkMain(module);
     c.checkImports();
     c.checkBodies();
@@ -409,6 +435,8 @@ class Checker {
     var mainIndex: int = -1,
     // the command literal that stands as a statement, whose value nothing takes
     var statementCommand: ?Span = null,
+    // the entry's last statement, by its offset, when its value is written out; -1 for none
+    var showAt: int = -1,
     // the interface methods' slots given so far
     var slotCount: int = 0,
     // `Any`'s entry, and `Identity`'s
@@ -9618,9 +9646,55 @@ class Checker {
         return TStmt.While(TExpr.Bool(true), turn.toArray(), at.line);
     }
 
+    /// The entry's `std` modules by the last segment of their names, as `import std.…` binds them,
+    /// where the entry binds and declares nothing of that name.
+    mut fn bindStdNames(imported: ProgramUnit[]): void {
+        for (u in imported) {
+            if (!u.name.startsWith("std.")) {
+                continue;
+            }
+            let last = u.name[(u.name.rfind('.') ?? -1) + 1..u.name.length()].toString();
+            let known = this.modAliases.get(0);
+            let aliases = if (known != null) known
+                else ModuleNames { modules = Map<string, int>.new() };
+            if (!aliases.modules.containsKey(last) && !this.declaresOwn(0, last)) {
+                aliases.modules.insert(last, u.file);
+            }
+            this.modAliases.insert(0, aliases);
+        }
+    }
+
+    /// The entry's last statement, an expression: its value, where it has one, is written out as
+    /// `println` writes it — its text where it is a `Display`, else its Debug form.
+    mut fn shownStmt(e: Expr, at: Span): TStmt {
+        let checked = this.expr(e, null);
+        let t = typeOf(checked);
+        if (t == .Void || t == .Unknown || t == .Never) {
+            return TStmt.Expr(checked, at.line);
+        }
+        return TStmt.Expr(
+            TExpr.Native(Native.Println, [this.stringOf(checked, at)], Ty.Void),
+            at.line
+        );
+    }
+
     /// An expression as a statement: a call, an assignment or a loop; anything else would be
     /// computed only to be thrown away (`LYS-SEM0022`).
     mut fn exprStmt(e: Expr, at: Span): TStmt {
+        if (this.showAt >= 0
+            && at.file == 0
+            && at.start == this.showAt
+            && commandUnder(e) == null) {
+            // a match is checked as a statement, and an assignment is one: neither writes a value
+            let plain = match (e) {
+                .Match(_, _, _) => true,
+                .Assign(_, _, _, _) => true,
+                _ => false,
+            };
+            if (!plain) {
+                return this.shownStmt(e, at);
+            }
+        }
         // a command literal whose value nothing takes: all three streams are the script's
         this.statementCommand = commandUnder(e);
         let checked = match (e) {

@@ -1,0 +1,327 @@
+#!/usr/bin/env lyric-script
+// Messpunkt 3 (S7k): the bench suite. Every program runs in every VM, round-robin, and the wall
+// time of the whole process (start to end) and its CPU time (children's user + sys) are recorded.
+//
+//     lyric-script run --allow file,process,os bench/suite.lyrs --script <lyric-script> \
+//         --lyrvm <lyrvm> --dir <copy of bench/ with bc/> --runs 9 --out results/suite1.json
+//
+// VMs: `script` runs the source (src/*.lyrs) with a warm cache — the warm-up round fills it, as
+// 4.6 runs bytecode `lyrc` made beforehand; `script-asm` runs the hand-written bytecode of
+// Messpunkt 1 where there is one; `v46` runs `lyrvm` on the release-profile bytecode.
+// Before each round the script waits (at most --idle-wait seconds) for the 1-minute load average
+// to fall below --idle-load and records it. Every run's output is compared with the oracle
+// (oracle.lyrs, computed independently); a mismatch marks the run INVALID and keeps it out of the
+// medians.
+//
+// `--prefill <lyric-script>` compiles every source once with another binary of the same commit
+// before the warm-up round (the cache key is source, version and format, not the profile): while
+// lyric#667 lets a release-profile compiler corrupt its own compile, a debug binary fills the cache
+// and the release binary only runs the bytecode — which is what the suite measures.
+import std.fmt { format as formatText }
+import std.fs { tempDir, writeText }
+import std.json { Json, format }
+import std.os { exit }
+import std.time { Monotonic }
+import measure { Run, geomean, head, host, jb, jf, ji, jl, jo, js, loadavg, median, runOnce }
+import oracle { ORACLE }
+
+let PROGRAMS = ["empty", "fib", "loop", "objects", "words", "sort", "sortby", "map", "strings"]
+let ASM = ["empty", "fib", "loop", "objects"]
+let VMS = ["script", "script-asm", "v46"]
+// The ratchet's mean runs over every program but `empty`; the second mean only over those whose
+// work stays in the VM in both languages (no native sort, map or string building on one side).
+let SUITE = ["fib", "loop", "objects", "words", "sort", "sortby", "map", "strings"]
+let VM_ONLY = ["fib", "loop", "objects", "sortby"]
+let KINDS = ["gross", "net", "cpu"]
+
+class Sample {
+    run: Run
+    ok: bool
+}
+
+fn noSamples(): Sample[] = []
+
+class Summary {
+    medianWall: float
+    minWall: float
+    maxWall: float
+    medianCpu: float
+    valid: int
+    of: int
+}
+
+/// The command of a program in a VM, `null` where the VM has none for it.
+fn command(vm: string, p: string, script: string, lyrvm: string, dir: string): ?string[] = match (vm) {
+    "script" => [script, "run", f"{dir}/src/{p}.lyrs"],
+    "script-asm" => if (ASM.contains(p)) [script, "asm", f"{dir}/{p}.lyrsasm"] else null,
+    _ => [lyrvm, "run", f"{dir}/bc/{p}.release.lyrbc"],
+}
+
+/// `x` rounded to `digits` places, as Python's `round` gives it.
+fn round(x: float, digits: int): float = float.parse(formatText("{:." + f"{digits}" + "f}", x))
+
+/// A string as Python's `repr` writes it.
+fn pyRepr(s: string): string {
+    let q = if (s.contains("'") && !s.contains("\"")) "\"" else "'"
+    var out = q
+    for (c in s.chars()) {
+        out += match (c) {
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            _ => if (f"{c}" == q) "\\" + q else f"{c}",
+        }
+    }
+    return out + q
+}
+
+fn optional(x: ?float): Json = if (x != null) jf(x) else Json.Null
+
+/// Waits until the 1-minute load average is below `limit`, at most `seconds`; the load and how long it waited.
+fn waitIdle(limit: float, seconds: int): (float[], float) {
+    let started = Monotonic.now()
+    while (loadavg()[0] >= limit && started.elapsed().asSecsFloat() < (seconds as float)) {
+        sleep(Duration.ofSecs(15))
+    }
+    return (loadavg(), started.elapsed().asSecsFloat())
+}
+
+fn usage(missing: string[]): never {
+    eprintln("usage: suite.lyrs [-h] --script SCRIPT --lyrvm LYRVM --dir DIR [--runs RUNS] --out OUT [--idle-load IDLE_LOAD] [--idle-wait IDLE_WAIT] [--prefill PREFILL]")
+    eprintln(f"suite.lyrs: error: the following arguments are required: {missing.join(", ")}")
+    exit(2)
+}
+
+/// Runs every program in every VM, round-robin, and writes the times as JSON.
+/// script: the lyric-script binary (it runs `src/*.lyrs` and, with `asm`, the hand-written bytecode)
+/// lyrvm: the VM of 4.x
+/// dir: a copy of bench/ with bc/
+/// runs: the recorded rounds, after one of warm-up
+/// out: where the results go
+/// idleLoad: wait before a round until the 1-minute load average is below this
+/// idleWait: wait at most this many seconds
+/// prefill: compile every source once with this other binary before the warm-up round
+fn main(script: ?string, lyrvm: ?string, dir: ?string, out: ?string, runs: int = 9, idleLoad: float = 1.0,
+        idleWait: int = 600, prefill: ?string) {
+    var missing: string[] = []
+    for ((name, value) in [("--script", script), ("--lyrvm", lyrvm), ("--dir", dir), ("--out", out)]) {
+        if (value == null) {
+            missing.push(name)
+        }
+    }
+    if (!missing.isEmpty()) {
+        usage(missing)
+    }
+    go(script!, lyrvm!, dir!, out!, runs, idleLoad, idleWait, prefill)
+}
+
+fn go(script: string, lyrvm: string, dir: string, out: string, runs: int, idleLoad: float, idleWait: int,
+      prefill: ?string) {
+    var oracle: Map<string, string> = [:]
+    for ((name, f) in ORACLE) {
+        oracle[name] = f()
+    }
+    let cache = tempDir()
+    let env = [("LYRIC_SCRIPT_CACHE", cache)]
+    var samples: Map<string, Map<string, Sample[]>> = [:]
+    for (vm in VMS) {
+        samples[vm] = [:]
+        for (p in PROGRAMS) {
+            samples[vm]![p] = noSamples()
+        }
+    }
+    var invalid: Json[] = []
+    var rounds: Json[] = []
+    var prefilled: Json[] = []
+
+    if (let other = prefill) {
+        var good = 0
+        for (p in PROGRAMS) {
+            let run = runOnce([other, "run", f"{dir}/src/{p}.lyrs"], env)
+            let ok = run.code == 0 && run.out == oracle[p]!
+            prefilled.push(jo([("program", js(p)), ("ok", jb(ok))]))
+            if (ok) {
+                good += 1
+            } else {
+                invalid.push(jo([("round", js("prefill")), ("vm", js("prefill")), ("program", js(p)),
+                    ("exit", ji(run.code)), ("stdout", js(head(run.out, 200))), ("stderr", js(head(run.err, 500)))]))
+            }
+        }
+        println(f"prefill with {other}: {good}/{PROGRAMS.length()}")
+    }
+
+    for (r in 0..=runs) {
+        let warm = r == 0
+        let (load, waited) = waitIdle(idleLoad, idleWait)
+        let n = VMS.length()
+        let order = VMS[(r % n)..] + VMS[..(r % n)]
+        for (p in PROGRAMS) {
+            for (vm in order) {
+                let cmd = command(vm, p, script, lyrvm, dir)
+                if (cmd == null) {
+                    continue
+                }
+                let run = runOnce(cmd, env)
+                let ok = run.code == 0 && run.out == oracle[p]!
+                if (!ok) {
+                    invalid.push(jo([("round", ji(r)), ("vm", js(vm)), ("program", js(p)), ("exit", ji(run.code)),
+                        ("stdout", js(head(run.out, 200))), ("stderr", js(head(run.err, 500)))]))
+                }
+                if (!warm) {
+                    samples[vm]![p]!.push(Sample { run = run, ok = ok })
+                }
+            }
+        }
+        rounds.push(jo([("round", ji(r)), ("warmup", jb(warm)), ("loadavg_before", jl(load)), ("waited", jf(waited))]))
+        println(f"round {r}{if (warm) " (warm-up)" else ""}: loadavg {load[0]:.2f} " +
+            f"(waited {waited:.0f} s), invalid so far {invalid.length()}")
+    }
+
+    var summary: Map<string, Map<string, Summary>> = [:]
+    for (vm in VMS) {
+        summary[vm] = [:]
+        for (p in PROGRAMS) {
+            let good = samples[vm]![p]!.filter { it.ok }
+            if (good.isEmpty()) {
+                continue
+            }
+            let walls = good.map { it.run.wall }
+            summary[vm]![p] = Summary {
+                medianWall = median(walls),
+                minWall = walls.min()!,
+                maxWall = walls.max()!,
+                medianCpu = median(good.map { it.run.cpu }),
+                valid = good.length(),
+                of = samples[vm]![p]!.length(),
+            }
+        }
+    }
+
+    /// v46's number against the VM's, `null` where one of them is missing.
+    fn ratio(vm: string, p: string, kind: string): ?float {
+        let a = summary["v46"]![p]
+        let b = summary[vm]![p]
+        if (a == null || b == null) {
+            return null
+        }
+        if (kind == "gross") {
+            return a!.medianWall / b!.medianWall
+        }
+        if (kind == "cpu") {
+            return a!.medianCpu / b!.medianCpu
+        }
+        let netA = a!.medianWall - summary["v46"]!["empty"]!.medianWall
+        let netB = b!.medianWall - summary[vm]!["empty"]!.medianWall
+        return if (netB > 0) netA / netB else null
+    }
+
+    // ratios[vm]: the per-program entries, then the geomeans, in the order they are made
+    var ratioEntries: Map<string, (string, Json)[]> = [:]
+    var ratioValues: Map<string, Map<string, float>> = [:]
+    var ratioGross: Map<string, Map<string, (float, ?float, ?float)>> = [:]
+    for (vm in ["script", "script-asm"]) {
+        var entries: (string, Json)[] = []
+        var table: Map<string, (float, ?float, ?float)> = [:]
+        var geo: Map<string, float> = [:]
+        for (p in SUITE) {
+            let gross = ratio(vm, p, "gross")
+            if (gross == null || gross == 0.0) {
+                continue
+            }
+            let q = (gross, ratio(vm, p, "net"), ratio(vm, p, "cpu"))
+            table[p] = q
+            entries.push((p, jo([("gross", jf(q.0)), ("net", optional(q.1)), ("cpu", optional(q.2))])))
+        }
+        for ((group, members) in [("suite", SUITE), ("vm_only", VM_ONLY)]) {
+            for (kind in KINDS) {
+                var values: float[] = []
+                var present = 0
+                for (p in members) {
+                    if (let q = table[p]) {
+                        present += 1
+                        let v: ?float = match (kind) { "gross" => q.0, "net" => q.1, _ => q.2 }
+                        if (let x = v) {
+                            if (x != 0.0) {
+                                values.push(x)
+                            }
+                        }
+                    }
+                }
+                if (values.length() == present && !values.isEmpty()) {
+                    geo[f"geomean_{group}_{kind}"] = geomean(values)
+                    entries.push((f"geomean_{group}_{kind}", jf(geomean(values))))
+                }
+            }
+        }
+        ratioEntries[vm] = entries
+        ratioValues[vm] = geo
+        ratioGross[vm] = table
+    }
+
+    let samplesJson = jo(VMS.map { vm =>
+        (vm, jo(PROGRAMS.map { p =>
+            (p, Json.Array(samples[vm]![p]!.map { s =>
+                jo([("wall", jf(s.run.wall)), ("cpu", jf(s.run.cpu)), ("ok", jb(s.ok))])
+            }))
+        }))
+    })
+    let summaryJson = jo(VMS.map { vm =>
+        (vm, jo(PROGRAMS.filter { summary[vm]![it] != null }.map { p =>
+            let s = summary[vm]![p]!
+            (p, jo([("median_wall", jf(s.medianWall)), ("min_wall", jf(s.minWall)), ("max_wall", jf(s.maxWall)),
+                ("median_cpu", jf(s.medianCpu)), ("valid", ji(s.valid)), ("of", ji(s.of))]))
+        }))
+    })
+    let ratiosJson = jo(["script", "script-asm"].map { vm => (vm, jo(ratioEntries[vm]!)) })
+    let result = jo([
+        ("host", host()),
+        ("runs", ji(runs)),
+        ("prefill", if (prefill != null) js(prefill) else Json.Null),
+        ("prefilled", Json.Array(prefilled)),
+        ("rounds", Json.Array(rounds)),
+        ("loadavg_after", jl(loadavg())),
+        ("samples", samplesJson),
+        ("summary", summaryJson),
+        ("ratios", ratiosJson),
+        ("invalid", Json.Array(invalid)),
+    ])
+    writeText(out, format(result, 1))
+
+    println()
+    println("| program | VM | median wall s | min | max | median CPU s | valid |")
+    println("|---|---|---:|---:|---:|---:|---|")
+    for (p in PROGRAMS) {
+        for (vm in VMS) {
+            if (let s = summary[vm]![p]) {
+                println(f"| {p} | {vm} | {s.medianWall:.4f} | {s.minWall:.4f} | {s.maxWall:.4f} | {s.medianCpu:.4f} | {s.valid}/{s.of} |")
+            }
+        }
+    }
+    println()
+    for (vm in ["script", "script-asm"]) {
+        println(f"v46 / {vm}:")
+        for (p in SUITE) {
+            if (let q = ratioGross[vm]![p]) {
+                let net = if (q.1 != null) f"{round(q.1!, 2)}" else "None"
+                println(f"  {p:8} gross {q.0:6.2f}  net {net}  cpu {q.2!:6.2f}")
+            }
+        }
+        for ((k, v) in ratioValues[vm]!) {
+            println(f"  {k} {v:.2f}")
+        }
+    }
+    println(f"invalid runs: {invalid.length()}")
+    for (i in invalid.take(20)) {
+        let m = i.object()!
+        let parts = m.entries().map { f"'{it.0}': {pyReprJson(it.1)}" }.join(", ")
+        println(f"  INVALID {{{parts}}}")
+    }
+}
+
+/// A JSON value as Python's `repr` writes a str or an int.
+fn pyReprJson(j: Json): string = match (j) {
+    .String(s) => pyRepr(s),
+    .Int(n) => f"{n}",
+    _ => f"{j}",
+}

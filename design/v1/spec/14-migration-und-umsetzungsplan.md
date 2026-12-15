@@ -2983,7 +2983,7 @@ Konformanzfälle (rot und grün) mit, Commit und Push je Slice, ein PR für den 
 | **SCg Rechte im Terminal** (01 S4, C8) ✔ | Klasse `clock`: `std.time` und `std.random.system` von `os` dorthin (`src/rights.lyr`), *standalone* freigegeben, eingebettet gesperrt wie alle. Vertrauensliste: `trust.toml` im Konfigurationsverzeichnis des Benutzers, Antworten `j`/`i`/`N`, Eintrag = kanonischer Pfad (Datei oder Ordner) + Rechte, Nachfrage nur nach dem neuen Recht, ohne Terminal läuft ein vertrautes Skript; `lyric-script trust <pfad> [--allow …]`, `--list`, `--revoke` | `src/rights.lyr`, `src/cli.lyr`, neu `src/trust.lyr` | Fälle der Kommandozeile mit einem Konfigurationsverzeichnis aus der Umgebung des Tests; `import std.time` fragt nicht |
 | **SCh `main` als Kommandozeile** (C1, 07 Top) ✔ | Parser: `///`-Zeilen bleiben an der Deklaration (nur gelesen, wo `main` sie braucht; `doc` kommt in S11). Einstieg: Anweisungen, dann `main`, kein „zwei Einstiege" mehr. Aus der Signatur eine `Cli` (S7i4): Argumente, Flags, `--no-`, Optionen, `?T`, Enum-Wahl, Rest, Kurzformen `(-x)` aus dem Doc-Kommentar, Hilfe aus dessen Text; Werte über `Parse`. Reihenfolge: lesen → Hilfe/Fehler (Exit 0/2) → Rechte → Anweisungen → `main`. `examples/targets/grep.lyrs` aus 15 C7 | Parser, Checker, `src/cli.lyr`, `std/cli.lyrs` (typisierte Werte, wo sie fehlen) | Fälle der Kommandozeile: jede Parameterart, `--help` ohne Abfrage, ein unerlaubter Parametertyp als Diagnose |
 | **SCi Einzeiler** (C3) ✔ | `-e` (mehrfach erlaubt, in Reihenfolge), `-n`, `-p`, `--begin`/`-B`, `--end`/`-E`, `-F`, `-`; Bindungen `line`, `fields`, `lineNo`; `std`-Module ohne Import in diesen Texten; Ausgabe des letzten Ausdrucks in `Display`- oder `Debug`-Form; Rechte für eigenen Text ohne Abfrage; der Cache nimmt den Text wie eine Quelle | `src/cli.lyr`, `src/loader.lyr`, Checker (Namensauflösung nur für diese Einstiege) | Fälle der Kommandozeile: Summe einer Spalte, `-p` mit `re"…"`, ein Name eines `std`-Moduls, den ein eigener verdeckt |
-| **SCj Die eigenen Skripte** | `bench/derive.py`, `oracle.py`, `run.py`, `suite.py`, `startup/run.py`, `prepare.sh`, `prepare_suite.sh` (640 Zeilen) als `.lyrs`; CI und `bench/README.md` rufen diese; die alten Fassungen gehen. Was dabei fehlt oder sperrig ist, wird je Befund ein Slice hier oder ein offener Punkt mit Uhr — das ist der Zweck des Slices | `bench/` | gleiche Ergebnisdateien wie die Python-Fassung auf einem Lauf |
+| **SCj Die eigenen Skripte** ✔ | `bench/derive.py`, `oracle.py`, `run.py`, `suite.py`, `startup/run.py`, `prepare.sh`, `prepare_suite.sh` (640 Zeilen) als `.lyrs`; CI und `bench/README.md` rufen diese; die alten Fassungen gehen. Was dabei fehlt oder sperrig ist, wird je Befund ein Slice hier oder ein offener Punkt mit Uhr — das ist der Zweck des Slices | `bench/` | gleiche Ergebnisdateien wie die Python-Fassung auf einem Lauf |
 | **SCk Abschluss** | Abgleich 15 gegen den Code; Kaltstart der drei Zielprogramme gemessen und in STATUS vermerkt; Tag `sc-complete` | STATUS, CHANGELOG | Austrittskriterium |
 
 **Gebaut (2026-12-10): SCa, SCb.** Statt fünf Blöcken einer: die fünf Sammlungen sind ein internes
@@ -3001,6 +3001,12 @@ SCd1 ist der Adapter über Lyric 5s Pike-VM mit der Kostenregel `1 + n/32`; SCd2
 **Gebaut (2026-12-15): SCd2, SCg.** SCg vor SCf, weil beide Agenten sonst dieselbe Datei geschrieben
 hätten; das Recht des Literals trägt SCf nach. Die Abfrage mit ihren drei Antworten ist nur über die
 Entscheidungsfunktion geprüft, nicht an einem echten Terminal — von Hand nachzuholen vor SCk.
+
+**SCk2 — was SCj gefunden hat und SC noch baut (STATUS P59–P63):** `Zone.local()` unter Windows; `name: T[]`
+als mehrfach gegebene Option von `main`; die leere Liste an einer indizierten Stelle; die drei
+irreführenden Diagnosen; `round(x, digits)`, `median`/`geomean`/Perzentil, `json.of`, `Output.text()`,
+`tempDir(prefix)`. Danach sind `bench/startup/run.lyrs` und `bench/measure.lyrs` um ihre Umwege gekürzt —
+das ist die Prüfung. SCk2 steht vor SCk.
 
 **SC0 — entschieden (2026-12-15, der Maintainer): Script folgt Lyric 5.0 (`v5.0.0`; bis 5.0.2 ändert
 sich keine Regel), mit einer Ausnahme.** Grundlage ist der Abgleich der 17 Kapitel zwischen `38ea610e`

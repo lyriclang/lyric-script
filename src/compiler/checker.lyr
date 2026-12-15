@@ -33,6 +33,7 @@ import lyric_script.compiler.ast {
     MapEntry,
     MatchArm,
     Module,
+    Param,
     Pattern,
     Segment,
     Span,
@@ -48,6 +49,7 @@ import lyric_script.compiler.ast {
     unaryText,
 };
 import lyric_script.compiler.diagnostic { Diagnostic };
+import lyric_script.compiler.mainform { MainParam, commandLineEntry, kebab, readDoc };
 import lyric_script.compiler.parser { Parsed, parse };
 import lyric_script.compiler.throws { ThrowSets, Thrown };
 import lyric_script.stdsrc { bytesText, collectionsText, numbersText, preludeText, stdPackage };
@@ -6525,7 +6527,7 @@ class Checker {
         }
         let info = this.functions[index];
         // `fn main` of an entry without statements is its entry, after its bindings (07 Top)
-        let start = this.entryMain(stmts.toArray());
+        let start = this.entryMain(body);
         // the top level ends once every task it spawned ended (07 End): its join, the code made
         // for it where a task is spawned at all
         let last = if (body.length() > 0) stmtLine(body[body.length() - 1]) else info.line;
@@ -6551,9 +6553,10 @@ class Checker {
     }
 
     /// The call of the entry's `fn main` where it is the entry, and the line it stands on; `null`
-    /// where the entry declares none, or runs statements beside it (`LYS-SEM0906`), or its form
-    /// is not an entry's (`LYS-SEM0021`).
-    mut fn entryMain(stmts: Stmt[]): ?(TExpr, int) {
+    /// where the entry declares none, or its form is not an entry's (`LYS-SEM0021`). A `main` with
+    /// parameters is called with the values of the command line it declares: the statements that
+    /// read them are put on `body`, before the call.
+    mut fn entryMain(body: List<TStmt>): ?(TExpr, int) {
         let mains = this.fnByName.get(keyIn("", 0, "main"));
         if (mains == null || mains.length() == 0) {
             return null;
@@ -6563,32 +6566,383 @@ class Checker {
         if (decl == null) {
             return null;
         }
-        for (st in stmts) {
-            if (fileModule(stmtSpan(st).file) == 0 && !bindsGlobals(st)) {
-                this.error(
-                    "LYS-SEM0906",
-                    "two entries: the script's statements and 'fn main' — keep one",
-                    decl.span
-                );
-                return null;
-            }
-        }
         let saved = this.mod;
         this.mod = 0;
         let rt = this.returnsOf(fi, decl.span);
         this.mod = saved;
         if (mains.length() > 1
-            || this.functions[fi].params.length() > 0
             || this.functions[fi].typeParams.length() > 0
             || (rt != .Void && rt != .Int && rt != .Unknown)) {
             this.error(
                 "LYS-SEM0021",
-                "the entry's 'main' takes no parameters and returns void or int",
+                "the entry's 'main' is declared once, is not generic and returns void or int",
                 decl.span
             );
             return null;
         }
-        return (TExpr.Call(fi, [], rt), decl.span.line);
+        if (this.functions[fi].params.length() == 0) {
+            return (TExpr.Call(fi, [], rt), decl.span.line);
+        }
+        let args = this.commandLineOf(fi, decl, body);
+        if (args == null) {
+            return null;
+        }
+        return (TExpr.Call(fi, args, rt), decl.span.line);
+    }
+
+    /// The function `name` of std.cli, -1 where the module is not loaded.
+    mut fn stdCli(name: string): int {
+        let fs = this.fnByName.get(f"std.cli::{name}");
+        if (fs == null || fs.length() == 0) {
+            return -1;
+        }
+        return fs[0];
+    }
+
+    /// What the command line makes of a parameter of the entry's `main`: the `Cli` of std.cli it is
+    /// declared as, and the value read for it. `null` where its type is none a command line reads.
+    mut fn mainParam(pi: ParamInfo, last: bool, p: Param): ?MainParam {
+        var base = pi.ty;
+        var isOpt = false;
+        match (pi.ty) {
+            .Optional(inner) => {
+                base = inner.value;
+                isOpt = true;
+            }
+            _ => { }
+        }
+        var rest = false;
+        match (pi.ty) {
+            .List(e) => rest = e.value == Ty.Str,
+            _ => { }
+        }
+        let unfit = f"the parameter '{p.name}' is of a type a command line does not read: a string, int, float, bool or char, an enum without values, ?T of these, or string[] for the rest";
+        if (rest) {
+            if (!last) {
+                this.error(
+                    "LYS-SEM0912",
+                    f"the rest '{p.name}', a string[], is the last parameter of 'main': what it takes is what follows the others",
+                    p.span
+                );
+                return null;
+            }
+            if (pi.default != null) {
+                this.error(
+                    "LYS-SEM0021",
+                    f"the rest '{p.name}' takes no default: it is every argument the others leave",
+                    p.span
+                );
+                return null;
+            }
+            return MainParam {
+                name = p.name,
+                declared = kebab(p.name),
+                role = "rest",
+                kind = "text",
+                ty = pi.ty,
+                base = base,
+                isOpt = false,
+            };
+        }
+        var kind = "";
+        var enumType = -1;
+        var choices: string[] = [];
+        match (base) {
+            .Str => kind = "text",
+            .Int => kind = "int",
+            .Float => kind = "float",
+            .Bool => kind = "bool",
+            .Char => kind = "char",
+            .Named(i) => {
+                let t = this.types[i];
+                if (t.kind == .Enum && !t.payload && t.variants.length() > 0) {
+                    kind = "choice";
+                    enumType = i;
+                    let names = List<string>.new();
+                    for (v in t.variants) {
+                        names.push(kebab(v));
+                    }
+                    choices = names.toArray();
+                }
+            }
+            _ => { }
+        }
+        if (kind == "") {
+            this.error("LYS-SEM0021", unfit, p.span);
+            return null;
+        }
+        var role = "arg";
+        var negated = false;
+        if (base == Ty.Bool && !isOpt) {
+            role = "flag";
+            if (let d = pi.default) {
+                match (d) {
+                    .Bool(b) => negated = b,
+                    _ => {
+                        this.error(
+                            "LYS-SEM0021",
+                            f"the default of the flag '{p.name}' is true or false",
+                            p.span
+                        );
+                        return null;
+                    }
+                }
+            }
+        } else if (isOpt || pi.default != null) {
+            role = "option";
+        }
+        let name = kebab(p.name);
+        let shown: ?string = if (role == "flag" || pi.default == null) null
+            else this.defaultText(pi.default);
+        return MainParam {
+            name = p.name,
+            declared = if (negated) f"no-{name}" else name,
+            role = role,
+            kind = kind,
+            ty = pi.ty,
+            base = base,
+            isOpt = isOpt,
+            negated = negated,
+            enumType = enumType,
+            choices = choices,
+            defaultText = shown,
+        };
+    }
+
+    /// The text a command line's help shows for a default written as a literal; `null` for what is
+    /// computed.
+    mut fn defaultText(e: ?TExpr): ?string {
+        if (e == null) {
+            return null;
+        }
+        return match (e) {
+            .Wrap(x, _) => this.defaultText(x.value),
+            .Int(n) => f"{n}",
+            .Float(x) => f"{x}",
+            .Str(s) => if (s == "") null else s,
+            .Char(c) => f"{c}",
+            .Variant(t, k) => kebab(this.types[t].variants[k]),
+            .Unary(op, x, _) => {
+                match (x.value) {
+                    .Int(n) => if (op == .Neg) f"-{n}" else null,
+                    .Float(v) => if (op == .Neg) f"-{v}" else null,
+                    _ => null,
+                }
+            }
+            _ => null,
+        };
+    }
+
+    /// The values `main`'s parameters take from the command line it declares, or `null` where the
+    /// declaration is faulty. The documentation comment above `main` gives the help; the command
+    /// line is read by `std.cli`, before anything of the script runs, in a function of its own, and
+    /// again where `main` is called, whose arguments are the statements put on `body`.
+    mut fn commandLineOf(fi: int, decl: FnDecl, body: List<TStmt>): ?TExpr[] {
+        let infos = this.functions[fi].params;
+        let params = List<MainParam>.new();
+        var sound = true;
+        var k = 0;
+        for (p in decl.params) {
+            let one = this.mainParam(infos[k], k == infos.length() - 1, p);
+            if (one == null) {
+                sound = false;
+            } else {
+                if (one.declared == "help" || one.declared == "version") {
+                    this.error(
+                        "LYS-SEM0914",
+                        f"the parameter '{p.name}' would be '--{one.declared}', which the command line has of its own",
+                        p.span
+                    );
+                    sound = false;
+                }
+                params.push(one with { help = "" });
+            }
+            k += 1;
+        }
+        if (!sound) {
+            return null;
+        }
+        // the names a command line is told apart by: a flag's and an option's, an argument's too
+        let seen = Map<string, int>.new();
+        k = 0;
+        for (one in params) {
+            if (seen.containsKey(one.declared)) {
+                this.error(
+                    "LYS-SEM0913",
+                    f"the parameters '{decl.params[seen.get(one.declared) ?? 0].name}' and '{one.name}' are both '{one.declared}' on the command line",
+                    decl.params[k].span
+                );
+                sound = false;
+            }
+            seen.insert(one.declared, k);
+            k += 1;
+        }
+        // the documentation comment: the description, each parameter's text and short form
+        let doc = readDoc(decl.doc);
+        let taken = Map<char, string>.new();
+        let told = Set<string>.new();
+        for (item in doc.items) {
+            var at = -1;
+            k = 0;
+            for (one in params) {
+                if (at < 0 && one.name == item.name) {
+                    at = k;
+                }
+                k += 1;
+            }
+            if (at < 0) {
+                this.warn(
+                    "LYS-SEM0911",
+                    f"this line is about '{item.name}', which 'main' has no parameter of",
+                    item.span
+                );
+                continue;
+            }
+            if (told.contains(item.name)) {
+                continue;
+            }
+            told.insert(item.name);
+            let one = params[at];
+            params[at] = one with { help = item.text };
+            let c = item.short;
+            if (c == null) {
+                continue;
+            }
+            if (one.role != "flag" && one.role != "option") {
+                this.warn(
+                    "LYS-SEM0911",
+                    f"'{item.name}' is an argument and takes no short form: only a flag or an option has one",
+                    item.span
+                );
+            } else if (c == 'h') {
+                this.error(
+                    "LYS-SEM0914",
+                    "'-h' is the command line's own: it asks for the help",
+                    item.span
+                );
+                sound = false;
+            } else if (taken.containsKey(c)) {
+                this.error(
+                    "LYS-SEM0910",
+                    f"the short form '-{c}' is given to '{taken.get(c) ?? ""}' already",
+                    item.span
+                );
+                sound = false;
+            } else {
+                taken.insert(c, item.name);
+                params[at] = params[at] with { short = c };
+            }
+        }
+        if (!sound) {
+            return null;
+        }
+        let read = this.stdCli("__cliRead");
+        let argsType = this.typeIndex.get("std.cli::Args");
+        if (read < 0 || argsType == null) {
+            this.error(
+                "LYS-ICE0001",
+                "the module std.cli is not loaded for the entry's main",
+                decl.span
+            );
+            return null;
+        }
+        // what `std.cli` reads: one list of words for each parameter
+        let strings = Ty.List(boxTy(Ty.Str));
+        let lists = Ty.List(boxTy(strings));
+        let declared = List<TExpr>.new();
+        for (one in params) {
+            let words = List<TExpr>.new();
+            words.push(TExpr.Str(one.role));
+            words.push(TExpr.Str(one.kind));
+            words.push(TExpr.Str(one.declared));
+            words.push(TExpr.Str(if (let c = one.short) f"{c}" else ""));
+            words.push(TExpr.Str(one.help));
+            let shown = one.defaultText;
+            words.push(TExpr.Str(if (shown != null) "1" else "0"));
+            words.push(TExpr.Str(shown ?? ""));
+            for (c in one.choices) {
+                words.push(TExpr.Str(c));
+            }
+            declared.push(TExpr.ListOp(ListOp.Lit, words.toArray(), strings));
+        }
+        let readCall = TExpr.Call(
+            read,
+            [TExpr.Str(doc.about), TExpr.ListOp(ListOp.Lit, declared.toArray(), lists)],
+            Ty.Named(argsType)
+        );
+        let line = decl.span.line;
+        // the run that reads the command line before the rights are asked for
+        let ahead = FnInfo { name = commandLineEntry, owner = -1, isStatic = true, line = line };
+        ahead.body = [TStmt.Expr(readCall, line)];
+        this.functions.push(ahead);
+        this.fnDecls.push(null);
+        this.fnStates.push(FnState.Done);
+        // and the values, where `main` is called
+        let cl = this.hidden(Ty.Named(argsType), nowhereSpan);
+        body.push(TStmt.SetLocal(cl, readCall, line));
+        let at = TExpr.Local(cl, Ty.Named(argsType));
+        let out = List<TExpr>.new();
+        k = 0;
+        for (one in params) {
+            out.push(this.valueOf(one, infos[k], at, body, line));
+            k += 1;
+        }
+        return out.toArray();
+    }
+
+    /// The value of `main`'s parameter `one` in the arguments `cl` read.
+    mut fn valueOf(
+        one: MainParam,
+        info: ParamInfo,
+        cl: TExpr,
+        body: List<TStmt>,
+        line: int
+    ): TExpr {
+        let name = TExpr.Str(one.declared);
+        if (one.role == "rest") {
+            return TExpr.Call(this.stdCli("__cliRest"), [cl], one.ty);
+        }
+        if (one.role == "flag") {
+            let on = TExpr.Call(this.stdCli("__cliFlag"), [cl, name], Ty.Bool);
+            return if (one.negated) TExpr.Unary(UnaryOp.Not, boxE(on), Ty.Bool) else on;
+        }
+        let optional = Ty.Optional(boxTy(one.base));
+        var got = TExpr.Unknown;
+        if (one.kind == "choice") {
+            let index = Ty.Optional(boxTy(Ty.Int));
+            let tmp = this.hidden(index, nowhereSpan);
+            body.push(
+                TStmt.SetLocal(tmp, TExpr.Call(this.stdCli("__cliChoice"), [cl, name], index), line)
+            );
+            let t = TExpr.Local(tmp, index);
+            got = TExpr.If(
+                boxE(TExpr.IsNull(boxE(t))),
+                boxE(TExpr.Null(optional)),
+                boxE(
+                    TExpr.Wrap(
+                        boxE(TExpr.Cast(boxE(TExpr.Unwrap(boxE(t), Ty.Int)), one.base)),
+                        optional
+                    )
+                ),
+                optional
+            );
+        } else {
+            let getter = match (one.kind) {
+                "int" => "__cliInt",
+                "float" => "__cliFloat",
+                "bool" => "__cliBool",
+                "char" => "__cliChar",
+                _ => "__cliText",
+            };
+            got = TExpr.Call(this.stdCli(getter), [cl, name], optional);
+        }
+        if (one.role == "arg") {
+            return TExpr.Unwrap(boxE(got), one.base);
+        }
+        if (let d = info.default) {
+            return TExpr.Coalesce(boxE(got), boxE(d), one.ty);
+        }
+        return got;
     }
 
     mut fn checkBodies(): void {

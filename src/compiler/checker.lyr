@@ -12087,6 +12087,14 @@ class Checker {
                 expected,
                 at
             ),
+            .IfLet(pattern, value, then, otherwise, at) => this.ifLetExpr(
+                pattern.value,
+                value.value,
+                then.value,
+                otherwise.value,
+                expected,
+                at
+            ),
             .Block(b, _) => this.valueBlock(b, expected),
             .Loop(body, label, at) => {
                 this.unnarrowWritten([Stmt.Expr(e, at)]);
@@ -16094,6 +16102,65 @@ class Checker {
         this.ctx.unassigned = afterThen.union(this.reached(b));
         let t = this.unify(typeOf(a), typeOf(b), at);
         return TExpr.If(boxE(c), boxE(this.coerce(a, t, at)), boxE(this.coerce(b, t, at)), t);
+    }
+
+    /// `if (let P = e) a else b` where a value stands (Lyric 5 08 §2 rule 1): `e` once, the names of
+    /// `P` in scope in `a` alone; a bare name takes an optional's value as the statement's does.
+    /// The branches unify as an `if`'s do.
+    mut fn ifLetExpr(
+        pattern: Pattern,
+        value: Expr,
+        then: Expr,
+        otherwise: Expr,
+        expected: ?Ty,
+        at: Span
+    ): TExpr {
+        let v = this.expr(value, null);
+        let ot = typeOf(v);
+        let tmp = this.hidden(ot, at);
+        let src = TExpr.Local(tmp, ot);
+        let before = this.ctx.unassigned;
+        this.pushScope();
+        let binds = List<TStmt>.new();
+        var test: ?TExpr = null;
+        match (pattern) {
+            .Name(name, _) => {
+                let inner = this.optionalOf(v, "if let", spanOf(value));
+                test = TExpr.Unary(UnaryOp.Not, boxE(TExpr.IsNull(boxE(src))), Ty.Bool);
+                let x = this.declareLocal(name, inner, false, at);
+                binds.push(TStmt.SetLocal(x, TExpr.Narrow(boxE(src), inner), at.line));
+            }
+            _ => {
+                let bound = List<Bound>.new();
+                test = this.patternTest(pattern, src, bound, Map<string, bool>.new());
+                if (test == null) {
+                    this.warn(
+                        "LYS-SEM0104",
+                        "this pattern matches every value: the 'if' always takes its first branch",
+                        at
+                    );
+                }
+                for (b in bound) {
+                    let id = this.declareLocal(b.name, typeOf(b.value), false, b.at);
+                    binds.push(TStmt.SetLocal(id, b.value, at.line));
+                }
+            }
+        }
+        let a = this.expr(then, expected);
+        this.popScope();
+        let afterThen = this.reached(a);
+        this.ctx.unassigned = before;
+        this.pushScope();
+        let b = this.expr(otherwise, expected);
+        this.popScope();
+        this.ctx.unassigned = afterThen.union(this.reached(b));
+        let t = this.unify(typeOf(a), typeOf(b), at);
+        let first = TExpr.Block(binds.toArray(), boxE(this.coerce(a, t, at)), t);
+        return TExpr.Block(
+            [TStmt.SetLocal(tmp, v, at.line)],
+            boxE(TExpr.If(boxE(test ?? TExpr.Bool(true)), boxE(first), boxE(this.coerce(b, t, at)), t)),
+            t
+        );
     }
 
     /// What a branch that gave `e` leaves unassigned: nothing where it never comes out.
@@ -20882,6 +20949,9 @@ fn exprAny(e: Expr, onStmt: fn(Stmt) -> bool, onExpr: fn(Expr) -> bool, deep: bo
         .If(c, a, b, _) => exprAny(c.value, onStmt, onExpr, deep)
             || exprAny(a.value, onStmt, onExpr, deep)
             || exprAny(b.value, onStmt, onExpr, deep),
+        .IfLet(_, v, a, b, _) => exprAny(v.value, onStmt, onExpr, deep)
+            || exprAny(a.value, onStmt, onExpr, deep)
+            || exprAny(b.value, onStmt, onExpr, deep),
         .Block(b, _) => blockAny(b, onStmt, onExpr, deep),
         .Loop(b, _, _) => blockAny(b, onStmt, onExpr, deep),
         .Unwrap(x, _) => exprAny(x.value, onStmt, onExpr, deep),
@@ -20983,6 +21053,7 @@ fn spanOf(e: Expr): Span {
         .StructInit(_, _, _, at) => at,
         .With(_, _, at) => at,
         .If(_, _, _, at) => at,
+        .IfLet(_, _, _, _, at) => at,
         .Block(_, at) => at,
         .Loop(_, _, at) => at,
         .Unwrap(_, at) => at,

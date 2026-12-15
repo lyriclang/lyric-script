@@ -1,0 +1,298 @@
+// The texts of the command line as one entry (`-e`, `-n`, `-p`, `--begin`, `--end`, `-F`): the source
+// assembled around them and the map back to the user's text, the names of the standard library
+// without an import, and the value of the last expression written out.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { EntryForm, ProgramUnit, checkModule };
+import lyric_script.compiler.diagnostic { Diagnostic };
+import lyric_script.loader { LoadOptions, loadProgram };
+import lyric_script.oneliner { Shape, assemble, locate };
+
+fn shape(texts: string[], loop: bool = false, print: bool = false): Shape {
+    return Shape { texts = texts, loop = loop, print = print };
+}
+
+@Test
+fn aTextThatRunsOnceIsItsOwnSource(): void {
+    let a = assemble(shape(["println(1)"]));
+    assertEq(a.source, "println(1)\n");
+    assertTrue(a.shown);
+    // several -e are the lines of one text
+    let two = assemble(shape(["let a = 1", "a + 1"]));
+    assertEq(two.source, "let a = 1\na + 1\n");
+    assertEq(two.pieces.length(), 1);
+}
+
+@Test
+fn beginAndEndStandAroundTheText(): void {
+    let a = assemble(
+        Shape { texts = ["x()"], loop = false, print = false, begin = "b()", end = "e()" }
+    );
+    assertEq(a.source, "b()\nx()\ne()\n");
+    assertEq(a.pieces.length(), 3);
+    assertEq(a.pieces[0].label, "<--begin>");
+    assertEq(a.pieces[1].label, "<-e>");
+    assertEq(a.pieces[2].label, "<--end>");
+    assertTrue(a.shown);
+}
+
+@Test
+fn aLoopBindsLineAndTheOthersOnlyWhereTheTextNamesThem(): void {
+    let plain = assemble(shape(["println(line)"], true));
+    assertEq(
+        plain.source,
+        "var __lineNo = 0\nwhile (let __raw = readLine()) {\n    __lineNo += 1\n    let line = __raw\nprintln(line)\n}\n"
+    );
+    assertTrue(!plain.shown);
+    let all = assemble(shape(["println(lineNo, fields)"], true));
+    assertTrue(all.source.contains("    let lineNo = __lineNo\n"));
+    assertTrue(all.source.contains("    let fields: string[] = line.words().toArray()\n"));
+    // a longer name is not the binding's
+    let other = assemble(shape(["println(lineNos, fieldsOf)"], true));
+    assertTrue(!other.source.contains("let lineNo"));
+    assertTrue(!other.source.contains("let fields"));
+}
+
+@Test
+fn pPrintsLineAfterTheTurnAndLineIsAVar(): void {
+    let a = assemble(shape(["line = line.toUpper()"], true, true));
+    assertTrue(a.source.contains("    var line = __raw\n"));
+    assertTrue(a.source.endsWith("line = line.toUpper()\n    println(line)\n}\n"));
+}
+
+@Test
+fn aSeparatorSplitsFieldsAsAStringLiteral(): void {
+    let a = Shape { texts = ["fields"], loop = true, print = false, sep = ",\"\\" };
+    assertTrue(assemble(a).source.contains("line.split(\",\\\"\\\\\").toArray()"));
+}
+
+@Test
+fn theValueIsShownAfterTheLoopInEndAlone(): void {
+    let a = Shape { texts = ["t"], loop = true, print = false, begin = "var s = 0", end = "s" };
+    let made = assemble(a);
+    assertTrue(made.shown);
+    assertTrue(made.source.startsWith("var s = 0\nvar __lineNo = 0\n"));
+    assertTrue(made.source.endsWith("t\n}\ns\n"));
+    assertTrue(!assemble(Shape { texts = ["t"], loop = true, print = false, begin = "b" }).shown);
+}
+
+@Test
+fn aFindingIsNamedByTheTextItLiesIn(): void {
+    let a = Shape { texts = ["let a = 1", "a +"], loop = true, print = false, begin = "bad" };
+    let made = assemble(a);
+    // the offset of `a +` in the source: its second line
+    let at = made.source.find("a +") ?? -1;
+    let d = Diagnostic {
+        code = "LYS-X",
+        message = "m",
+        start = at,
+        end = at + 3,
+        line = 0,
+        column = 1,
+        help = null,
+    };
+    let place = locate(made, d);
+    assertEq(place.label, "<-e>");
+    assertEq(place.diagnostic.line, 2);
+    assertEq(place.diagnostic.start, 10);
+    assertEq(place.lines.lineText(2), "a +");
+    // the begin text has lines of its own too
+    let first = locate(
+        made,
+        Diagnostic {
+            code = "X",
+            message = "",
+            start = 1,
+            end = 2,
+            line = 1,
+            column = 2,
+            help = null,
+        }
+    );
+    assertEq(first.label, "<--begin>");
+    assertEq(first.diagnostic.line, 1);
+    // a line the toolchain wrote is named by the option that made it
+    let wrapper = made.source.find("__lineNo") ?? -1;
+    let w = locate(
+        made,
+        Diagnostic {
+            code = "X",
+            message = "",
+            start = wrapper,
+            end = wrapper + 1,
+            line = 3,
+            column = 5,
+            help = null,
+        }
+    );
+    assertEq(w.label, "<-n>");
+    assertEq(w.diagnostic.line, 3);
+}
+
+/// What the entry's last statements are made of: the source as the one-liners read it.
+struct Built {
+    errors: string[],
+    last: string,
+}
+
+fn built(source: string, oneLiner: bool, shown: bool): Built {
+    let l = loadProgram("<-e>", source, LoadOptions { detached = true, oneLiner = oneLiner });
+    let units = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            units.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                }
+            );
+        }
+    }
+    let c = checkModule(
+        l.parses[0].module,
+        units.toArray(),
+        l.collections,
+        l.numbers,
+        l.bytes,
+        EntryForm { stdNames = oneLiner, shown = shown }
+    );
+    let codes = List<string>.new();
+    for (e in l.errors) {
+        codes.push(e.code);
+    }
+    for (e in c.errors) {
+        codes.push(e.code);
+    }
+    let body = c.program.functions[c.program.main].body;
+    // the top level ends with the join of its tasks
+    var last = "";
+    for (st in body) {
+        let shown = f"{st:?}";
+        if (!shown.startsWith("TStmt.Join")) {
+            last = shown;
+        }
+    }
+    return Built { errors = codes.toArray(), last = last };
+}
+
+/// How the last statement of `source` is written out: `none` for one that writes nothing the text
+/// did not, else what the text of the value is made of: `string` itself, an `int`'s text, a `call`
+/// of a function — a `show` or a Debug form.
+fn shownAs(source: string): string {
+    let on = built(source, true, true);
+    assertEq(on.errors, []);
+    if (on.last == built(source, true, false).last) {
+        return "none";
+    }
+    if (on.last.contains("Println, [TExpr.Str(")
+        || on.last.contains("Println, [TExpr.Native(Native.Concat")) {
+        return "string";
+    }
+    if (on.last.contains("Println, [TExpr.Native(Native.IntToStr")) {
+        return "int";
+    }
+    if (on.last.contains("Println, [TExpr.Call")) {
+        return "call";
+    }
+    return "other";
+}
+
+@Test
+fn aStringIsWrittenAsItIs(): void {
+    assertEq(shownAs("\"a\" + \"b\""), "string");
+    assertEq(shownAs("\"abc\""), "string");
+}
+
+@Test
+fn anIntAndADisplayAreWrittenByTheirText(): void {
+    assertEq(shownAs("1 + 1"), "int");
+    let display = "struct P :: Display {\n    x: int,\n    fn show(): string = \"p\"\n}\n";
+    let plain = "struct Q {\n    x: int,\n}\n";
+    let a = built(display + "P { x = 1 }", true, true);
+    let b = built(plain + "Q { x = 1 }", true, true);
+    assertEq(a.errors, []);
+    assertEq(b.errors, []);
+    assertTrue(a.last.contains("Println"));
+    assertTrue(b.last.contains("Println"));
+    // a Display's text is its `show`, another struct's is its Debug form: not the same call
+    assertTrue(a.last != b.last);
+}
+
+@Test
+fn aListIsWrittenInItsDebugForm(): void {
+    assertEq(shownAs("[1, 2]"), "call");
+    assertEq(shownAs("[\"a\"]"), "call");
+}
+
+@Test
+fn aVoidValueAndAStatementWriteNothing(): void {
+    assertEq(shownAs("println(1)"), "none");
+    assertEq(shownAs("let x = 1"), "none");
+    assertEq(shownAs("var x = 1\nx = 2"), "none");
+    assertEq(shownAs("if (true) {\n    println(2)\n}"), "none");
+    assertEq(shownAs("fn f(): int = 1"), "none");
+}
+
+@Test
+fn onlyTheLastStatementIsWrittenOut(): void {
+    let b = built("1\n2", true, true);
+    // `1` alone computes a value and throws it away
+    assertEq(b.errors, ["LYS-SEM0022"]);
+    assertEq(built("println(1)\n2", true, true).errors, []);
+}
+
+@Test
+fn aValueIsNotWrittenWhereTheEntryIsNoOneLiner(): void {
+    assertEq(built("1 + 1", false, false).errors, ["LYS-SEM0022"]);
+    assertEq(built("1 + 1", true, false).errors, ["LYS-SEM0022"]);
+}
+
+@Test
+fn aModuleNameWithoutAnImportOnlyInAOneLiner(): void {
+    assertEq(built("let x = path.join(\"a\", \"b\")\nprintln(x)", true, false).errors, []);
+    assertEq(
+        built("let x = path.join(\"a\", \"b\")\nprintln(x)", false, false).errors,
+        ["LYS-SEM0002"]
+    );
+    // the module's types too, as the import binds the module
+    assertEq(built("let t: json.Json = json.parse(\"1\")\nprintln(t)", true, false).errors, []);
+}
+
+@Test
+fn aNameTheTextDeclaresWins(): void {
+    // a binding, a function and a parameter hide the module
+    assertEq(built("let path = \"a/b\"\nprintln(path.length())", true, false).errors, []);
+    assertEq(built("fn path(): int = 1\nprintln(path() + 1)", true, false).errors, []);
+    assertEq(built("fn f(os: int): int = os + 1\nprintln(f(1))", true, false).errors, []);
+    assertEq(built("var json = [1]\njson.push(2)\nprintln(json)", true, false).errors, []);
+    // and an import of the text's own is the text's
+    assertEq(built("import std.path\nprintln(path.join(\"a\", \"b\"))", true, false).errors, []);
+}
+
+@Test
+fn theRightsFollowTheNamesAsTheyDoTheImport(): void {
+    let one = LoadOptions { detached = true, oneLiner = true };
+    let asked = loadProgram("<-e>", "println(fs.exists(\".\"))", one).rights;
+    assertEq(asked.length(), 1);
+    assertEq(asked[0].right, "file");
+    assertEq(asked[0].module, "std.fs");
+    // a name the text does not mention asks for nothing
+    assertEq(loadProgram("<-e>", "println(1)", one).rights.length(), 0);
+    // the same text read as a script loads no module and asks for none
+    assertEq(
+        loadProgram(
+            "<-e>",
+            "println(fs.exists(\".\"))",
+            LoadOptions { detached = true }
+        ).rights.length(),
+        0
+    );
+    // an import of the text's own is asked for once
+    assertEq(
+        loadProgram("<-e>", "import std.fs\nprintln(fs.exists(\".\"))", one).rights.length(),
+        1
+    );
+}

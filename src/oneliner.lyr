@@ -1,0 +1,190 @@
+//! Texts of the command line as one entry (`lyric-script -e TEXT`, `-n`, `-p`, `--begin`, `--end`):
+//! the source the toolchain assembles around the user's texts, and the map from a place in it back to
+//! the text the user wrote. The assembled source is compiled like any script; no loop runs in the
+//! toolchain, the loop is the source's own.
+import std.collections { List };
+import std.core { StringBuilder };
+import lyric_script.compiler.diagnostic { Diagnostic };
+import lyric_script.compiler.render { SourceLines };
+
+/// What the command line asked for.
+struct Shape {
+    /// The `-e` texts, in order: the lines of one text.
+    texts: string[],
+    /// `-n` or `-p`: the text runs for each line of the standard input.
+    loop: bool,
+    /// `-p`: `line` is written after each turn.
+    print: bool,
+    begin: ?string = null,
+    end: ?string = null,
+    /// `-F`: the separator `fields` splits `line` at; `null` for the words of `line`.
+    sep: ?string = null,
+}
+
+/// One user text inside the assembled source: its label, where it starts and ends as byte offsets,
+/// and its text.
+struct Piece {
+    label: string,
+    start: int,
+    end: int,
+    text: string,
+}
+
+/// The assembled source with where each text of the user's lies in it, and whether the value of
+/// its last statement is written out.
+struct Assembled {
+    source: string,
+    pieces: Piece[],
+    shown: bool,
+    /// What the lines the toolchain wrote are named: the option that made them.
+    wrapper: string,
+}
+
+/// A place in the assembled source as the user's text names it.
+struct Place {
+    label: string,
+    diagnostic: Diagnostic,
+    lines: SourceLines,
+}
+
+/// The names of the label each text carries in a message.
+let textLabel: string = "<-e>";
+
+let beginLabel: string = "<--begin>";
+
+let endLabel: string = "<--end>";
+
+/// The source of the texts, in the order they run: `--begin`; the text, in the loop over the lines of
+/// the standard input where one is asked for; `--end`. The value of the last statement is written
+/// out for the text that runs once, and for `--end` alone where a loop runs.
+fn assemble(s: Shape): Assembled {
+    let out = StringBuilder.new();
+    let pieces = List<Piece>.new();
+    var at = 0;
+    let text = s.texts.join("\n");
+    let begin = s.begin;
+    if (begin != null) {
+        at = put(out, pieces, at, beginLabel, begin);
+    }
+    if (s.loop) {
+        at = raw(
+            out,
+            at,
+            "var __lineNo = 0\nwhile (let __raw = readLine()) {\n    __lineNo += 1\n"
+        );
+        at = raw(out, at, if (s.print) "    var line = __raw\n" else "    let line = __raw\n");
+        if (mentions(text, "lineNo")) {
+            at = raw(out, at, "    let lineNo = __lineNo\n");
+        }
+        if (mentions(text, "fields")) {
+            let split = s.sep;
+            let cut = if (split == null) "line.words()" else f"line.split({literal(split)})";
+            at = raw(out, at, f"    let fields: string[] = {cut}.toArray()\n");
+        }
+        at = put(out, pieces, at, textLabel, text);
+        if (s.print) {
+            at = raw(out, at, "    println(line)\n");
+        }
+        at = raw(out, at, "}\n");
+    } else {
+        at = put(out, pieces, at, textLabel, text);
+    }
+    let end = s.end;
+    if (end != null) {
+        at = put(out, pieces, at, endLabel, end);
+    }
+    return Assembled {
+        source = out.toString(),
+        pieces = pieces.toArray(),
+        shown = !s.loop || end != null,
+        wrapper = if (!s.loop) textLabel else if (s.print) "<-p>" else "<-n>",
+    };
+}
+
+/// Appends `s` as it is and answers where the source ends then.
+fn raw(out: StringBuilder, at: int, s: string): int {
+    out.appendStr(s);
+    return at + s.length();
+}
+
+/// Appends a text of the user's on lines of its own, recording where it lies.
+fn put(out: StringBuilder, pieces: List<Piece>, at: int, label: string, text: string): int {
+    pieces.push(Piece { label = label, start = at, end = at + text.length(), text = text });
+    return raw(out, at, text + "\n");
+}
+
+/// A string as a literal of the language: in quotes, with what a quote or a line could break escaped.
+fn literal(s: string): string {
+    let out = StringBuilder.new();
+    out.appendChar('"');
+    for (c in s.chars()) {
+        if (c == '"') {
+            out.appendStr("\\\"");
+        } else if (c == '\\') {
+            out.appendStr("\\\\");
+        } else if (c == '\n') {
+            out.appendStr("\\n");
+        } else if (c == '\r') {
+            out.appendStr("\\r");
+        } else if (c == '\t') {
+            out.appendStr("\\t");
+        } else {
+            out.appendChar(c);
+        }
+    }
+    out.appendChar('"');
+    return out.toString();
+}
+
+/// Whether `text` holds `word` as a name of its own.
+fn mentions(text: string, word: string): bool {
+    if (!text.contains(word)) {
+        return false;
+    }
+    let b = text.bytes();
+    let w = word.bytes();
+    var from = 0;
+    while (from + w.length() <= b.length()) {
+        var k = 0;
+        while (k < w.length() && b[from + k] == w[k]) {
+            k += 1;
+        }
+        if (k == w.length()
+            && (from == 0 || !wordByte(b[from - 1]))
+            && (from + k == b.length() || !wordByte(b[from + k]))) {
+            return true;
+        }
+        from += 1;
+    }
+    return false;
+}
+
+fn wordByte(b: uint8): bool {
+    return (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95;
+}
+
+/// A finding of the entry as the user's text names it: the label of the text it lies in, its line
+/// and column in that text. A finding in the lines the toolchain wrote is named by the option that
+/// made them and shown in the assembled source.
+fn locate(a: Assembled, d: Diagnostic): Place {
+    for (p in a.pieces) {
+        if (d.start >= p.start && d.start <= p.end) {
+            let lines = SourceLines.of(p.text);
+            let from = d.start - p.start;
+            let to = if (d.end > d.start) d.end - p.start else from;
+            let within = if (to > p.text.length()) p.text.length() else to;
+            let mapped = Diagnostic {
+                code = d.code,
+                message = d.message,
+                start = from,
+                end = within,
+                line = lines.lineOf(from),
+                column = d.column,
+                help = d.help,
+                file = d.file,
+            };
+            return Place { label = p.label, diagnostic = mapped, lines = lines };
+        }
+    }
+    return Place { label = a.wrapper, diagnostic = d, lines = SourceLines.of(a.source) };
+}

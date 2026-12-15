@@ -2,6 +2,7 @@
 //! `check`, `--version`, `help`, and, until the debugging tools come, `asm`, which runs bytecode in
 //! its text form.
 import std.collections { List };
+import std.core { StringBuilder };
 import std.fs { exists, readText };
 import std.io { eprintln, flush, println, stdin };
 import std.os { args };
@@ -10,10 +11,11 @@ import lyric_script { version };
 import lyric_script.cache { clean, load, store };
 import lyric_script.compiler.diagnostic { Diagnostic };
 import lyric_script.compiler.mainform { commandLineEntry };
-import lyric_script.compiler.checker { ProgramUnit, checkModule };
+import lyric_script.compiler.checker { EntryForm, ProgramUnit, checkModule };
 import lyric_script.compiler.codegen { generate, scriptEntry };
 import lyric_script.compiler.render { SourceLines, renderJson, renderSummary, renderText };
 import lyric_script.loader { LoadOptions, Loaded, loadProgram, packageRoot };
+import lyric_script.oneliner { Assembled, Shape, assemble, locate };
 import lyric_script.package { manifestName };
 import lyric_script.rights {
     allowed,
@@ -42,7 +44,9 @@ import lyric_script.vm.interp { Outcome, execute };
 import lyric_script.vm.module { Module, check };
 
 fn usage(): void {
-    println("usage: lyric-script <command> | lyric-script SCRIPT.lyrs");
+    println(
+        "usage: lyric-script <command> | lyric-script SCRIPT.lyrs | lyric-script [OPTION…] -e TEXT"
+    );
     println("");
     println("commands:");
     println(
@@ -67,6 +71,20 @@ fn usage(): void {
     println("  version    print the version (also --version)");
     println("  help       print this text (also --help)");
     println("  asm FILE   run a .lyrsasm file's 'main' (bytecode in its text form)");
+    println("");
+    println("one-liners: lyric-script [OPTION…] -e TEXT [ARG…]    lyric-script [OPTION…] - [ARG…]");
+    println("  -e TEXT    run the text as a script; several -e are its lines, in order; the value");
+    println("             of its last expression is written out unless it is void");
+    println("  -n         run the text for each line of standard input: line, fields, lineNo");
+    println("  -p         as -n, and write line after each turn (line is a var)");
+    println("  -F SEP     with -n or -p, fields is line.split(SEP), else line.words()");
+    println(
+        "  -B TEXT    run the text before the loop (also --begin); the loop and -E see its names"
+    );
+    println("  -E TEXT    run the text after the loop (also --end)");
+    println("  -          read the script from standard input: it has the rights --allow gives it");
+    println("  the texts run with the rights they ask for; a name of a standard module (fs, path,");
+    println("  json …) is that module without an import");
 }
 
 fn main(): int {
@@ -83,6 +101,9 @@ fn main(): int {
     if (command == "--help" || command == "help") {
         usage();
         return 0;
+    }
+    if (command.startsWith("-")) {
+        return oneLiner(given);
     }
     if (command == "update") {
         return update(given);
@@ -155,6 +176,196 @@ fn grantOf(o: Options, file: string): Grant {
         argv.push(a);
     }
     return Grant { allow = o.allow, all = o.all, argv = argv.toArray(), script = file };
+}
+
+/// The words of `given` from `from` on.
+fn tail(given: string[], from: int): string[] {
+    let out = List<string>.new();
+    var k = from;
+    while (k < given.length()) {
+        out.push(given[k]);
+        k += 1;
+    }
+    return out.toArray();
+}
+
+/// A command line of the one-liners that does not fit: said with its code and the usage, exit 2.
+fn oneLinerFault(code: string, message: string): int {
+    eprintln(f"error[{code}]: {message}");
+    eprintln(
+        "usage: lyric-script [--allow R | -A] [-n | -p] [-F SEP] [-B TEXT] [-E TEXT] -e TEXT [ARG…]"
+    );
+    eprintln("       lyric-script [--allow R | -A] - [ARG…]");
+    return 2;
+}
+
+/// `lyric-script -e TEXT`, `-n`, `-p`, `-B`/`--begin`, `-E`/`--end`, `-F SEP` and `-`: the texts of
+/// the command line run as one entry; what follows the options is the script's arguments. A short
+/// option may stand in a cluster (`-ne`), and a value that follows its letter is the value (`-F,`).
+fn oneLiner(given: string[]): int {
+    let texts = List<string>.new();
+    let allow = List<string>.new();
+    var loop = false;
+    var print = false;
+    var all = false;
+    var fromStdin = false;
+    var begin: ?string = null;
+    var end: ?string = null;
+    var sep: ?string = null;
+    var rest: string[] = [];
+    var k = 1;
+    while (k < given.length()) {
+        let a = given[k];
+        if (a == "--") {
+            rest = tail(given, k + 1);
+            break;
+        }
+        if (a == "-") {
+            fromStdin = true;
+            rest = tail(given, k + 1);
+            break;
+        }
+        if (!a.startsWith("-")) {
+            rest = tail(given, k);
+            break;
+        }
+        if (a == "--allow" || a.startsWith("--allow=")) {
+            var list = "";
+            if (a == "--allow") {
+                k += 1;
+                list = if (k < given.length()) given[k] else "";
+            } else {
+                list = a[8..a.length()].toString();
+            }
+            let named = allowed(list);
+            if (named == null) {
+                eprintln(
+                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native, clock"
+                );
+                eprintln("  = help: lyric-script --allow file,net -e TEXT");
+                return 2;
+            }
+            for (n in named) {
+                allow.push(n);
+            }
+            k += 1;
+            continue;
+        }
+        if (a == "--begin" || a == "--end") {
+            k += 1;
+            if (k >= given.length()) {
+                return oneLinerFault("LYS-CLI0011", f"'{a}' takes a text");
+            }
+            if (a == "--begin") {
+                begin = given[k];
+            } else {
+                end = given[k];
+            }
+            k += 1;
+            continue;
+        }
+        if (a.startsWith("--")) {
+            eprintln(f"error[LYS-CLI0004]: unknown option '{a}'");
+            eprintln("  = help: lyric-script help lists the options");
+            return 2;
+        }
+        // the letters of a cluster; one that takes a value takes what stands after it, else the next word
+        let letters = a.chars().toArray();
+        var c = 1;
+        while (c < letters.length()) {
+            let f = letters[c];
+            if (f == 'n') {
+                loop = true;
+            } else if (f == 'p') {
+                print = true;
+            } else if (f == 'A') {
+                all = true;
+            } else if (f == 'e' || f == 'B' || f == 'E' || f == 'F') {
+                let attached = StringBuilder.new();
+                var r = c + 1;
+                while (r < letters.length()) {
+                    attached.appendChar(letters[r]);
+                    r += 1;
+                }
+                var value = attached.toString();
+                if (c + 1 >= letters.length()) {
+                    k += 1;
+                    if (k >= given.length()) {
+                        return oneLinerFault("LYS-CLI0011", f"'-{f}' takes a text");
+                    }
+                    value = given[k];
+                }
+                if (f == 'e') {
+                    texts.push(value);
+                } else if (f == 'B') {
+                    begin = value;
+                } else if (f == 'E') {
+                    end = value;
+                } else {
+                    sep = value;
+                }
+                break;
+            } else {
+                eprintln(f"error[LYS-CLI0004]: unknown option '{a}'");
+                eprintln("  = help: lyric-script help lists the options");
+                return 2;
+            }
+            c += 1;
+        }
+        k += 1;
+    }
+    let looping = loop || print;
+    if (fromStdin) {
+        if (texts.length() > 0 || looping || begin != null || end != null || sep != null) {
+            return oneLinerFault(
+                "LYS-CLI0012",
+                "'-' reads the script from standard input: it takes no -e, -n, -p, --begin, --end or -F"
+            );
+        }
+    } else if (texts.length() == 0) {
+        return oneLinerFault(
+            "LYS-CLI0011",
+            "there is no script: -e TEXT gives one, - reads it from standard input; -n, -p, --begin, --end and -F need an -e"
+        );
+    } else if (loop && print) {
+        return oneLinerFault("LYS-CLI0012", "-n and -p are one or the other");
+    } else if (sep != null && !looping) {
+        return oneLinerFault("LYS-CLI0011", "-F needs -n or -p: it says where `line` is split");
+    }
+    let argv = List<string>.new();
+    argv.push(if (fromStdin) "-" else "-e");
+    for (r in rest) {
+        argv.push(r);
+    }
+    let grant = Grant {
+        allow = allow.toArray(),
+        all = all,
+        argv = argv.toArray(),
+        script = "",
+        own = !fromStdin,
+        fromStdin = fromStdin,
+    };
+    if (fromStdin) {
+        let text = try stdin().readToString() catch (e) {
+            eprintln(f"error[LYS-CLI0003]: cannot read standard input: {e.message()}");
+            return 2;
+        };
+        let how = LoadOptions { detached = true };
+        return runSource("<stdin>", text, false, how, grant, "stdin", null);
+    }
+    let assembled = assemble(
+        Shape {
+            texts = texts.toArray(),
+            loop = looping,
+            print = print,
+            begin = begin,
+            end = end,
+            sep = sep,
+        }
+    );
+    let how = LoadOptions { detached = true, oneLiner = true };
+    let form = if (assembled.shown) "one-liner shown" else "one-liner";
+    return runSource("<-e>", assembled.source, false, how, grant, form, assembled);
 }
 
 /// How the options read a program.
@@ -334,32 +545,54 @@ fn runScript(path: string, json: bool, how: LoadOptions, grant: Grant): int {
     if (text == null) {
         return 2;
     }
+    return runSource(path, text, json, how, grant, "", null);
+}
+
+/// What the cache keys a source by: the text itself for a script of a file, else the text with the
+/// form of entry it is read as — the same text is another module as a script, a one-liner or a
+/// script from standard input.
+fn keyOf(form: string, text: string): string {
+    return if (form == "") text else f"{form}\u{0}{text}";
+}
+
+/// Runs a source whose entry is `path`: a file's text, a script read from standard input, or the
+/// source assembled from the texts of the command line (`assembled`).
+fn runSource(
+    path: string,
+    text: string,
+    json: bool,
+    how: LoadOptions,
+    grant: Grant,
+    form: string,
+    assembled: ?Assembled
+): int {
     // a script compiled before, without a warning, runs from its bytecode (11 Fmt); a program of
     // modules is keyed by all of its files' texts, a script without an import and outside a
     // package by its own before it is parsed; a program whose reading found a fault never runs
     // from the cache
-    let alone = !text.contains("import") && packageRoot(path) == null;
+    let alone = !text.contains("import") && (how.detached || packageRoot(path) == null);
     if (alone) {
-        let done = runCached(text, json, grant);
+        let done = runCached(keyOf(form, text), json, grant);
         if (done != null) {
             return done;
         }
     }
     let loaded = loadProgram(path, text, how);
-    let key = loaded.cacheText();
+    let key = keyOf(form, loaded.cacheText());
     if (!alone && loaded.errors.length() == 0 && loaded.exit == 0) {
         let done = runCached(key, json, grant);
         if (done != null) {
             return done;
         }
     }
-    let compiled = compile(loaded, json);
+    let compiled = compile(loaded, json, assembled);
     let module = compiled.module;
     if (module == null) {
         return if (loaded.exit != 0) loaded.exit else 1;
     }
     if (compiled.warnings == 0) {
-        store(key, module);
+        // a source that stands alone is found by its own text, whatever its modules
+        store(if (alone) keyOf(form, text) else key, module);
     }
     return runModule(module, grant);
 }
@@ -372,6 +605,11 @@ struct Grant {
     argv: string[],
     /// The script's path, which the trust list is read for.
     script: string,
+    /// The script is the user's own text of the command line: it runs with the rights it asks for.
+    own: bool = false,
+    /// The script was read from standard input: it is from elsewhere, so no trust list and no
+    /// question, only what `--allow` and `-A` give.
+    fromStdin: bool = false,
 }
 
 /// Runs a module once the command line its `main` declares is read and the rights its imports ask for
@@ -394,7 +632,8 @@ fn runModule(module: Module, grant: Grant): int {
             break;
         }
     }
-    if (missing(module.rights, grant.allow, grant.all, commandLineHolds).length() > 0) {
+    if (!grant.own
+        && missing(module.rights, grant.allow, grant.all, commandLineHolds).length() > 0) {
         let code = settleRights(module, grant);
         if (code != 0) {
             return code;
@@ -405,6 +644,16 @@ fn runModule(module: Module, grant: Grant): int {
 
 /// Decides on the rights a run lacks: 0 where it may start, else the exit code that ends it.
 fn settleRights(module: Module, grant: Grant): int {
+    if (grant.fromStdin) {
+        let lacking = missing(module.rights, grant.allow, grant.all, commandLineHolds);
+        for (u in lacking) {
+            eprintln(f"error[LYS-CAP0001]: the right '{u.right}' was not given: {askedBy(u)}");
+        }
+        eprintln(
+            f"  = help: lyric-script --allow {classesOf(lacking).join(",")} - …, or -A for every right"
+        );
+        return 2;
+    }
     let listed = load();
     let unusable = listed.fault;
     if (unusable != null) {
@@ -502,7 +751,7 @@ struct Compiled {
 
 /// The module of a script, its diagnostics reported — as text on standard error, or as JSON
 /// lines on standard output that a summary closes.
-fn compile(l: Loaded, json: bool): Compiled {
+fn compile(l: Loaded, json: bool, assembled: ?Assembled = null): Compiled {
     let lines = List<SourceLines>.new();
     for (t in l.texts) {
         lines.push(SourceLines.of(t));
@@ -518,6 +767,7 @@ fn compile(l: Loaded, json: bool): Compiled {
         docPaths = l.docPaths.toArray(),
         docLines = docLines.toArray(),
         json = json,
+        assembled = assembled,
     };
     var broken = l.errors.length();
     for (parsed in l.parses) {
@@ -549,7 +799,8 @@ fn compile(l: Loaded, json: bool): Compiled {
         imported.toArray(),
         l.collections,
         l.numbers,
-        l.bytes
+        l.bytes,
+        EntryForm { stdNames = l.how.oneLiner, shown = assembled != null && assembled.shown }
     );
     r.all(checked.errors, checked.warnings);
     r.summary();
@@ -581,6 +832,8 @@ class Reporter {
     docPaths: string[],
     docLines: SourceLines[],
     json: bool,
+    // the source assembled from the texts of the command line, whose findings name those texts
+    assembled: ?Assembled = null,
     var errors: int = 0,
     var warnings: int = 0,
 
@@ -595,12 +848,20 @@ class Reporter {
         }
     }
 
-    mut fn say(severity: string, d: Diagnostic): void {
+    mut fn say(severity: string, found: Diagnostic): void {
         // the file it is about; the prelude's, which is no file of the program, as the entry's
+        var d = found;
         var path = this.paths[0];
         var lines = this.lines[0];
         let doc = -2 - d.file;
-        if (d.file >= 0 && d.file < this.paths.length()) {
+        let a = this.assembled;
+        if (a != null && d.file == 0) {
+            // a finding in the entry of the command line names the text it lies in
+            let place = locate(a, d);
+            d = place.diagnostic;
+            path = place.label;
+            lines = place.lines;
+        } else if (d.file >= 0 && d.file < this.paths.length()) {
             path = this.paths[d.file];
             lines = this.lines[d.file];
         } else if (doc >= 0 && doc < this.docPaths.length()) {

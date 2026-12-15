@@ -3002,6 +3002,24 @@ SCd1 ist der Adapter über Lyric 5s Pike-VM mit der Kostenregel `1 + n/32`; SCd2
 hätten; das Recht des Literals trägt SCf nach. Die Abfrage mit ihren drei Antworten ist nur über die
 Entscheidungsfunktion geprüft, nicht an einem echten Terminal — von Hand nachzuholen vor SCk.
 
+**SC0 — entschieden (2026-12-15, der Maintainer): Script folgt Lyric 5.0 (`v5.0.0`; bis 5.0.2 ändert
+sich keine Regel), mit einer Ausnahme.** Grundlage ist der Abgleich der 17 Kapitel zwischen `38ea610e`
+und `v5.0.0`. Die Slices:
+
+| Slice | Inhalt | Prüfung |
+|---|---|---|
+| **SC0a `&`** | `:: I & J` an jeder Stelle nach `::` (Typparameter, `extend`, `struct`, `class`, `enum`, `interface`, zugeordneter Typ, `by` je Element); `:: [I, J]` und `:: I, J` abgelehnt (`LYS-PAR0066`, Hinweis auf `&`), `:: [I]` bleibt; `throws [A, B]`, `catch (e in [A, B])`, `@[A, B]` unberührt. 81 Stellen in `std/`, 32 in den Konformanzfällen, die Spec (05 Regel 1, 21) umgeschrieben | Suite grün; je Stelle ein Fall rot und grün |
+| **SC0b Namen der Bibliothek** | `s.toBytes()` → `s.bytes()`; `s.matches(p)` → `s.findAll(p)`; Iterator und Sammlungen: `find(p)` → `firstWhere(p)` (der Wert), dann `position(p)` → `find(p)` (der Index), in dieser Reihenfolge; die geprüfte, sättigende, umlaufende Arithmetik und die Bitfunktionen als freie Funktionen in `std.math` über `Integer`; `pow` über `Pow`, `clamp(x, lo, hi)` frei neben `min`/`max`. **Ausnahme: `xs.indexOf(x)` bleibt an `T[]`** — `find(x)` stieße dort auf `find(p)` gleicher Stelligkeit (Abweichung in 09 Cmp); `Bytes` folgt | Suite grün; die alten Namen als Diagnose mit Hinweis |
+| **SC0c Sprache** | `?T` steht, wo `?U` erwartet wird, wenn `T` für `U` steht; `if (let P = e) a else b` als Ausdruck; `++`/`--` nur an `int` (auf `float` `LYS-SEM0003`); `x[^n]` an jedem Typ mit `Index<int>` und `Length` (`Length` im Prelude; die Abweichung in 08 Regel 4 entfällt); Zahlen mit `__` oder `_` am Ende abgelehnt (`LYS-LEX0005`); der Sprung aus `defer` trägt Lyric 5s Nummer (`LYS-SEM0904` → `LYS-SEM0236`, die Abweichung in 06 entfällt) | Fälle je Regel |
+| **SC0d Importe** | `import` im Block (gilt für den Block), gruppierte Importe `import std { io { println }, fs as f }`, `self.` für das eigene Paket (mit Manifest) | Fälle je Form, mit Rechten: ein Import im Block fragt wie einer oben |
+| **SC0e Nachträge** | `assertPanics`, `Instant.ofEpochMillis`, die neuen Mitglieder von `string`, die Script tragen kann (`repeat`, `findFrom`, `firstOf`, `rsplitOnce`, `isAscii`, `equalsIgnoreCase`, `compareIgnoreCase`; `substring`/`charAt` nicht — 03 Str). Je ein Fall für die Regeln, bei denen offen ist, ob Script sie schon erfüllt: Methode ohne Aufruf als Wert (03 §8.4, 10 §1.5), `I.m(this, …)` als Vorgabe (05 §3.1), `LYS-SEM0089` qualifiziert, Reichweite von `extend`-Blöcken über Importketten (04 §3.9a), `_` mehrfach in einer Parameterliste, ungenutzter Import mit Block; was abweicht, wird gebaut | Fälle |
+| **SC0f Basis** | jede `Base.`-Zeile der Spec auf `v5.0.0`; 16 nennt die neuen Nummern; die Abweichungstabellen bereinigt. Der Release-Build mit 5.0.2 (P31, P48) neu geprüft, Messpunkt 3 und der Kaltstart neu gemessen | Suite grün gegen die neue Basis |
+
+Nicht betroffen, weil Script dort abweicht oder es das nicht hat: Rückgabetyp aus dem Rumpf (09 Ret),
+Bindung ohne Typ (03 Leer), `module;`, `@ForbidImport`, `throws` in Funktionstypen, Makros, `unsafe`,
+das ABI, die Bauwerkzeuge. Reihenfolge: SC0a → SC0b → SC0c → SC0d → SC0e → SC0f, jeweils allein am Parser
+und am Checker.
+
 **Abhängigkeiten in SC:** SC0 steht neben den anderen und schließt vor SCk (seine Entscheidungen
 je Abweichung trifft der Maintainer); SCa → SCb; SCd → (`-p`-Fall in SCi); SCe → SCj; SCf → SCg (das Recht vom
 Literal in der Abfrage) → SCh (Hilfe vor der Abfrage) → SCi; SCj zuletzt vor SCk. SCc steht frei.

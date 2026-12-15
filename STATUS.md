@@ -474,6 +474,14 @@ VM's call path, S7k measurement point 3.
   line of too few blanks is refused. `std.regex`: `Regex.parse`, `captures`, `Regex :: Pattern` over Lyric 5's
   Pike VM (RE2 syntax, linear), four natives that charge `1 + n/32` before they look. The literal `re"…"`
   (SCd2) is open. 388 tests; 6 and 10 cases.
+- **SCd2, SCg done** (2026-12-15) — `re"…"`: a token of its own, checked when the script is compiled
+  (`LYS-LEX0902` at the place within the literal), a call of `std.regex`'s private helper, the module
+  loaded where a text holds the literal; a run keeps the compiled patterns by their text (64 at most);
+  a `Regex` prints as its literal. Rights: the class `clock` for `std.time` and `std.random.system`, held
+  by a run from the command line; `trust.toml` with a table per path, the answers `j`/`i`/`N`, the verb
+  `trust` (`--list`, `--revoke`); the decision is a pure function (`rights.decide`). **Not seen at a real
+  terminal:** the question and its three answers — tested through `decide` and `answerOf`. Bytecode
+  format 48: a cached module carried `os` for the clock. 404 tests; 913 cases.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb

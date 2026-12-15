@@ -1,7 +1,8 @@
 //! A command line read by what it declares (12 rule 36): a `Cli` names its flags, its options, its arguments and
 //! its commands, `parse(args)` reads `args` against them and gives the `Args`, and writes the help, the version
-//! and what does not fit itself — `--help` to stdout and exit 0, an error to stderr and exit 2. Values are text;
-//! `int.parse` reads a number. A module of no right.
+//! and what does not fit itself — `--help` to stdout and exit 0, an error to stderr and exit 2. Values are text
+//! unless a declaration names a `ValueKind`: the command line then holds to it, and `Args.int` and its kin give
+//! the value read. A module of no right.
 //!
 //!     let cli = Cli.new("tool", "Copies a file.")
 //!         .flag("verbose", 'v', "say what is copied")
@@ -28,6 +29,17 @@ struct CliError :: Error {
     fn message(): string = this.detail
 }
 
+/// How a value is read: as the text it is, by the parse of `int`, `float` or `bool`, as one character, or as one of
+/// a list of words.
+enum ValueKind :: [Equatable] {
+    Text,
+    Int,
+    Float,
+    Bool,
+    Char,
+    Choice,
+}
+
 /// A flag or an option, as declared.
 private struct Named {
     name: string
@@ -35,6 +47,8 @@ private struct Named {
     help: string
     takesValue: bool
     default: ?string
+    kind: ValueKind
+    choices: string[]
 }
 
 /// An argument, as declared.
@@ -42,6 +56,8 @@ private struct Positional {
     name: string
     help: string
     optional: bool
+    kind: ValueKind
+    choices: string[]
 }
 
 /// A command line as a script declares it, built a part at a time: each of `flag`, `option`, `positional`,
@@ -62,20 +78,55 @@ class Cli {
     /// A flag, `--name` or `-short`: present or not.
     fn flag(name: string, short: ?char = null, help: string = ""): Cli {
         this.declare(name, short)
-        this.named.push(Named { name = name, short = short, help = help, takesValue = false, default = null })
+        this.named.push(
+            Named {
+                name = name,
+                short = short,
+                help = help,
+                takesValue = false,
+                default = null,
+                kind = ValueKind.Text,
+                choices = [],
+            }
+        )
         return this
     }
 
     /// An option, `--name value`, `--name=value`, `-short value` or `-shortvalue`; `default` where it is not
-    /// given, the last one given where it is given more than once.
-    fn option(name: string, short: ?char = null, help: string = "", default: ?string = null): Cli {
+    /// given, the last one given where it is given more than once. A `kind` other than `Text` makes the command
+    /// line refuse a value that does not read as it; `Choice` takes one of `choices`.
+    fn option(
+        name: string,
+        short: ?char = null,
+        help: string = "",
+        default: ?string = null,
+        kind: ValueKind = ValueKind.Text,
+        choices: string[] = []
+    ): Cli {
         this.declare(name, short)
-        this.named.push(Named { name = name, short = short, help = help, takesValue = true, default = default })
+        this.named.push(
+            Named {
+                name = name,
+                short = short,
+                help = help,
+                takesValue = true,
+                default = default,
+                kind = kind,
+                choices = choices,
+            }
+        )
         return this
     }
 
-    /// An argument, taken in the order they are declared: a required one before any optional one.
-    fn positional(name: string, help: string = "", optional: bool = false): Cli {
+    /// An argument, taken in the order they are declared: a required one before any optional one. A `kind` and
+    /// `choices` as an option's.
+    fn positional(
+        name: string,
+        help: string = "",
+        optional: bool = false,
+        kind: ValueKind = ValueKind.Text,
+        choices: string[] = []
+    ): Cli {
         if (this.commands.length() > 0) {
             panic(f"'{this.name}' has commands and so no arguments")
         }
@@ -86,7 +137,9 @@ class Cli {
             panic(f"the required '{name}' comes after an optional argument")
         }
         this.declare(name, null)
-        this.positionals.push(Positional { name = name, help = help, optional = optional })
+        this.positionals.push(
+            Positional { name = name, help = help, optional = optional, kind = kind, choices = choices }
+        )
         return this
     }
 
@@ -242,7 +295,33 @@ class Cli {
             }
             out.restValues.push(given[k])
         }
+        for ((name, text) in out.values) {
+            this.holdsToKind(name, text)
+        }
         return out
+    }
+
+    /// Fails where the value `text` given for `name` does not read as the kind declared.
+    private fn holdsToKind(name: string, text: string) {
+        var label = ""
+        var kind = ValueKind.Text
+        var choices: string[] = []
+        if (let n = this.longNamed(name)) {
+            label = f"--{name}"
+            kind = n.kind
+            choices = n.choices
+        } else {
+            for (p in this.positionals) {
+                if (p.name == name) {
+                    label = f"<{name}>"
+                    kind = p.kind
+                    choices = p.choices
+                }
+            }
+        }
+        if (let why = misreading(kind, choices, text)) {
+            this.invalid(f"invalid value '{text}' for '{label}': {why}")
+        }
     }
 
     /// The help `--help` writes: `about`, the usage, then the arguments, the options and the commands, each
@@ -259,7 +338,11 @@ class Cli {
         if (this.positionals.length() > 0 || this.restName != null) {
             let args = List<(string, string)>.new()
             for (p in this.positionals) {
-                args.push((if (p.optional) f"[{p.name}]" else f"<{p.name}>", p.help))
+                var help = p.help
+                if (p.kind == ValueKind.Choice) {
+                    help = f"{help} (one of: {p.choices.join(", ")})".trim()
+                }
+                args.push((if (p.optional) f"[{p.name}]" else f"<{p.name}>", help))
             }
             if (let r = this.restName) {
                 args.push((f"[{r}...]", this.restHelp))
@@ -274,8 +357,11 @@ class Cli {
             }
             let value = if (n.takesValue) f" <{n.name}>" else ""
             var help = n.help
+            if (n.kind == ValueKind.Choice) {
+                help = f"{help} (one of: {n.choices.join(", ")})".trim()
+            }
             if (let d = n.default) {
-                help = f"{n.help} (default: {d})"
+                help = f"{help} (default: {d})".trim()
             }
             opts.push((f"{short}--{n.name}{value}", help))
         }
@@ -455,8 +541,88 @@ class Args {
         return this.value(name)
     }
 
+    /// The option or argument `name` read as an `int`; `null` where it has no value. A command line that holds
+    /// to `ValueKind.Int` has given a number.
+    fn int(name: string): ?int {
+        if (let t = this.text(name)) {
+            return try! int.parse(t)
+        }
+        return null
+    }
+
+    /// The option or argument `name` read as a `float`, as `int` reads an `int`.
+    fn float(name: string): ?float {
+        if (let t = this.text(name)) {
+            return try! float.parse(t)
+        }
+        return null
+    }
+
+    /// The option or argument `name` read as a `bool`, `true` or `false`, as `int` reads an `int`.
+    fn bool(name: string): ?bool {
+        if (let t = this.text(name)) {
+            return try! bool.parse(t)
+        }
+        return null
+    }
+
+    /// The option or argument `name` read as one character, as `int` reads an `int`.
+    fn char(name: string): ?char {
+        if (let t = this.text(name)) {
+            let cs: char[] = t.chars().collect()
+            if (cs.length() > 0) {
+                return cs[0]
+            }
+        }
+        return null
+    }
+
+    /// The place of the option or argument `name` among the `choices` declared for it; `null` where it has no
+    /// value.
+    fn choice(name: string): ?int {
+        var choices: string[] = []
+        if (let n = this.cli.longNamed(name)) {
+            choices = n.choices
+        }
+        for (p in this.cli.positionals) {
+            if (p.name == name) {
+                choices = p.choices
+            }
+        }
+        if (let t = this.text(name)) {
+            var k = 0
+            while (k < choices.length()) {
+                if (choices[k] == t) {
+                    return k
+                }
+                k += 1
+            }
+        }
+        return null
+    }
+
     /// The arguments after the declared ones.
     fn rest(): string[] = this.restValues
+
+    /// The value of the option or the argument `name`: an option's its default where it was not given.
+    private fn text(name: string): ?string {
+        if (let n = this.cli.longNamed(name)) {
+            if (!n.takesValue) {
+                panic(f"'{name}' is a flag, not an option")
+            }
+            return this.value(name) ?? n.default
+        }
+        var declared = false
+        for (p in this.cli.positionals) {
+            if (p.name == name) {
+                declared = true
+            }
+        }
+        if (!declared) {
+            panic(f"'{this.cli.name}' declares no option or argument '{name}'")
+        }
+        return this.value(name)
+    }
 
     /// The command given and what it read, `null` where the `Cli` has no commands.
     fn command(): ?(string, Args) = this.sub
@@ -475,3 +641,113 @@ class Args {
         return found
     }
 }
+
+/// Why `text` does not read as `kind`, `null` where it does.
+private fn misreading(kind: ValueKind, choices: string[], text: string): ?string {
+    if (kind == ValueKind.Int) {
+        try {
+            int.parse(text)
+        } catch (e: ParseError) {
+            return if (e.kind == ParseErrorKind.Overflow) "the integer is out of range" else "expected an integer"
+        }
+    } else if (kind == ValueKind.Float) {
+        try {
+            float.parse(text)
+        } catch (e: ParseError) {
+            return "expected a number"
+        }
+    } else if (kind == ValueKind.Bool) {
+        try {
+            bool.parse(text)
+        } catch (e: ParseError) {
+            return "expected true or false"
+        }
+    } else if (kind == ValueKind.Char) {
+        let cs: char[] = text.chars().collect()
+        if (cs.length() != 1) {
+            return "expected one character"
+        }
+    } else if (kind == ValueKind.Choice) {
+        if (!choices.contains(text)) {
+            return f"expected one of: {choices.join(", ")}"
+        }
+    }
+    return null
+}
+
+/// The `ValueKind` a word of the checker's description of a parameter names.
+private fn kindNamed(word: string): ValueKind {
+    if (word == "int") {
+        return ValueKind.Int
+    }
+    if (word == "float") {
+        return ValueKind.Float
+    }
+    if (word == "bool") {
+        return ValueKind.Bool
+    }
+    if (word == "char") {
+        return ValueKind.Char
+    }
+    if (word == "choice") {
+        return ValueKind.Choice
+    }
+    return ValueKind.Text
+}
+
+/// The command line the entry's `fn main` declares, which the checker writes down for `lyric-script`: `about` the
+/// help's first line and `declared` a list of words for each parameter — its role (`flag`, `option`, `arg` or
+/// `rest`), the word of its kind, its name, its short form or nothing, its help, `1` and its default's text where
+/// it shows one, else `0` and nothing, and the choices that follow.
+private fn __cliOfMain(about: string, declared: string[][]): Cli {
+    // the program's name is its script's file, without folder and extension
+    var program = __argAt(0)
+    for (cut in ["/", "\\"]) {
+        for (w in program.split(cut)) {
+            program = w
+        }
+    }
+    if (program.endsWith(".lyrs")) {
+        program = program[0..program.length() - 5]
+    }
+    let cli = Cli.new(program, about)
+    for (d in declared) {
+        var short: ?char = null
+        if (d[3] != "") {
+            let cs: char[] = d[3].chars().collect()
+            short = cs[0]
+        }
+        let kind = kindNamed(d[1])
+        let default: ?string = if (d[5] == "1") d[6] else null
+        if (d[0] == "flag") {
+            cli.flag(d[2], short, d[4])
+        } else if (d[0] == "option") {
+            cli.option(d[2], short, d[4], default, kind, d[7..d.length()])
+        } else if (d[0] == "arg") {
+            cli.positional(d[2], d[4], false, kind, d[7..d.length()])
+        } else {
+            cli.rest(d[2], d[4])
+        }
+    }
+    return cli
+}
+
+/// Reads the script's arguments by the command line its `main` declares: the help and what does not fit end the
+/// run here, as `Cli.parse` ends it.
+private fn __cliRead(about: string, declared: string[][]): Args = __cliOfMain(about, declared).parse(__scriptArgs())
+
+private fn __cliFlag(a: Args, name: string): bool = a.flag(name)
+
+private fn __cliText(a: Args, name: string): ?string = a.text(name)
+
+private fn __cliInt(a: Args, name: string): ?int = a.int(name)
+
+private fn __cliFloat(a: Args, name: string): ?float = a.float(name)
+
+private fn __cliBool(a: Args, name: string): ?bool = a.bool(name)
+
+private fn __cliChar(a: Args, name: string): ?char = a.char(name)
+
+private fn __cliChoice(a: Args, name: string): ?int = a.choice(name)
+
+private fn __cliRest(a: Args): string[] = a.rest()

@@ -29,7 +29,7 @@ Synthese über die Compiler-Liste plus Reflexion in Default-Rümpfen (05 Syn).
 | # | Regel | Script-Anpassung |
 |---|---|---|
 | Y1 | reservierte und kontextuelle Wörter wie Lyric 5 — **auch die, die Script nicht nutzt** (`comptime`, `quote`, `mut` …), damit Namen in beide Richtungen übertragbar bleiben; Breiten-Typnamen nicht deklarierbar | Benutzung → Hinweis nach Cmp |
-| Y2 | Deklarationen: `,` zwischen Feldern, Enum-Methoden nach `;`, `:: [I, J]` mit Listenregel, `by`, `sealed interface`, Interface-Member (`type Item`, `static fn`), Koroutine über den Rückgabetyp, `extend`-Formen, `type X = …` | Zeilenumbruch trennt Felder auch ohne `,` (Formatter schreibt `,`); entfallen: `macro`, `extern`, `&`-Parameter, `inline fn`, `T[N]` |
+| Y2 | Deklarationen: `,` zwischen Feldern, Enum-Methoden nach `;`, `:: I & J`, `by`, `sealed interface`, Interface-Member (`type Item`, `static fn`), Koroutine über den Rückgabetyp, `extend`-Formen, `type X = …` | Zeilenumbruch trennt Felder auch ohne `,` (Formatter schreibt `,`); entfallen: `macro`, `extern`, `&`-Parameter, `inline fn`, `T[N]` |
 | Y4 | Präzedenztabelle, nicht-assoziative Vergleiche (`a < b < c` Fehler mit Hinweis), `+%`-Familie; `if`/`match`/`loop`/`try … catch` als Ausdrücke; Wert-Blöcke | ohne Präfix-`&` und `comptime`; `as` nur zwischen `int`, `float`, `char` |
 | Y5 | Rümpfe immer geklammert; `let p = e else { }`; `loop`, Labels, `using let`, `defer`; Zuweisung als Ausdruck (Warnung in Bedingungen); kein `switch` | `;` optional (NL) |
 | Y6 | Patterns: bloße Namen binden, `.Red`, Typ-Patterns, `s in [A, B]`, `=` als Feldtest, `[a, ..rest]`, Erschöpfung | `..rest` bindet eine **Kopie** (keine Sichten, 03 S) |

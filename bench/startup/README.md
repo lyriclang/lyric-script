@@ -32,7 +32,7 @@ Schreiben des Caches, die Initialisierung der Compiler-Module). Das Debug-Profil
 
 ## Methode
 
-`run.py`: je Profil (release, debug) eine Aufwärmrunde und 30 Läufe je Fall, abwechselnd.
+`run.lyrs`: je Profil (release, debug) eine Aufwärmrunde und 30 Läufe je Fall, abwechselnd.
 **Warm**: ein Cache-Verzeichnis, das der erste Lauf füllt (`LYRIC_SCRIPT_CACHE`). **Kalt**: für
 jeden Lauf ein neues, leeres Cache-Verzeichnis. Gemessen wird die Wandzeit des ganzen Prozesses
 (`perf_counter` um `subprocess.run`). Bericht: Median, Minimum, 90. Perzentil.
@@ -99,7 +99,7 @@ ist ungültig.
 # WSL, im Paket (lyric.toml, src, tests, examples) auf dem Linux-Dateisystem:
 lyric5 build --profile release && lyric5 build
 cp examples/scripts/hello.lyrs /tmp/hello.lyrs
-python3 bench/startup/run.py --binary release=out/release/x86_64-linux-gnu/lyric-script \
+lyric-script run --allow file,process,os bench/startup/run.lyrs --binary release=out/release/x86_64-linux-gnu/lyric-script \
     --binary debug=out/debug/x86_64-linux-gnu/lyric-script --script /tmp/hello.lyrs --runs 30 \
     --out bench/startup/results/run1.json
 ```

@@ -88,15 +88,15 @@ Lyric 4.6: Tag `v4.6-final` (Commit `33339164f0a9785336ece22deec4b933d2101260`),
 
 ## Methode
 
-`run.py`: je Messlauf eine Aufwärmrunde (nicht gezählt) und **7 Runden**, reihum (jede Runde
+`run.lyrs`: je Messlauf eine Aufwärmrunde (nicht gezählt) und **7 Runden**, reihum (jede Runde
 alle Programme in allen drei VM-Varianten, die Reihenfolge der VMs rotiert je Runde). Gemessen
-wird die Wandzeit des ganzen Prozesses (`perf_counter` um `subprocess.run`, also Start, Laden,
+wird die Wandzeit des ganzen Prozesses (`Monotonic` um `Command.output()`, also Start, Laden,
 Ausführen, Ausgabe, Ende) und die CPU-Zeit des Kindes (rusage). Bericht: **Median**; „netto" =
 Median minus Median des leeren Programms derselben VM. Vor jedem Lauf wartete das Skript, bis die
 1-Minuten-Last in WSL zweimal hintereinander unter 1,0 lag (die parallele Sitzung fuhr bis 17:45
 Testsuiten, loadavg bis 12); während der Läufe 0,67–0,88. Lauf 1 (17:46) ist der Messpunkt,
 Lauf 2 (17:50) dieselbe Messung zur Prüfung der Stabilität plus `objects1`.
-`derive.py` rechnet die Zahlen je Einheit (`results/derived.txt`).
+`derive.lyrs` rechnet die Zahlen je Einheit (`results/derived.txt`).
 
 ## Ergebnisse
 
@@ -148,7 +148,7 @@ Referenzarbeit ~4×. (Befehle verschiedener Befehlssätze sind nur grob vergleic
 
 ## Kontrolle
 
-Jeder Lauf druckt sein Ergebnis; `run.py` vergleicht es mit dem Orakel (geschlossen bzw. in
+Jeder Lauf druckt sein Ergebnis; `run.lyrs` vergleicht es mit dem Orakel (geschlossen bzw. in
 Python nachgerechnet) und markiert eine Abweichung als INVALID. **Alle 216 Läufe gültig** (Lauf 1:
 96, Lauf 2: 120, je einschließlich Aufwärmrunde), Exit-Code überall 0 — kein Paar ist entwertet.
 Schon der Rauchlauf vor der Messung lieferte in beiden VMs dieselben Ergebnisse (fib(30) =
@@ -228,17 +228,17 @@ dotnet build src/Lyrc/Lyrc.csproj -c Release --no-restore           # ebenso src
 # Lyric-Script: lyric.toml, src, tests, examples nach ~/dev/projects/lyric-script-bench kopieren
 lyric5 build --profile release                                     # gepinnter lyric5 (script-pin)
 # Messung (aus dem Worktree):
-bash bench/prepare.sh                                              # Kopie, lyrc, Disassembly, machine.txt
-python3 bench/run.py --script ~/dev/projects/lyric-script-bench/out/release/x86_64-linux-gnu/lyric-script \
+lyric-script run --allow file,process,os,clock bench/prepare.lyrs     # Kopie, lyrc, Disassembly, machine.txt
+lyric-script run --allow file,process,os bench/run.lyrs --script ~/dev/projects/lyric-script-bench/out/release/x86_64-linux-gnu/lyric-script \
     --lyrvm ~/dev/projects/lyric46/src/Lyrvm/bin/Release/net10.0/lyrvm \
     --dir ~/dev/projects/lyric-script-bench/bench --runs 7 --out bench/results/run1.json
-python3 bench/derive.py bench/results/run1.json bench/results/run2.json
+lyric-script run --allow file bench/derive.lyrs bench/results/run1.json bench/results/run2.json
 ```
 
-Dateien: `*.lyrsasm` (Script), `v46/*.lyr` (4.x), `prepare.sh`, `run.py`, `derive.py`;
+Dateien: `*.lyrsasm` (Script), `v46/*.lyr` (4.x), `prepare.lyrs`, `run.lyrs`, `derive.lyrs` (dazu `measure.lyrs` und `sh.lyrs`, was die Skripte gemeinsam haben);
 `results/`: `run1.json`/`run2.json` (alle Einzelzeiten), `run1.txt`/`run2.txt` (Tabellen),
 `run1.log`/`run2.log` (Vorbereitung und Warten auf Leerlauf), `derived.txt`, `machine.txt`,
-`power.txt`, `v46-*.disasm.txt` (4.6-Bytecode beider Profile). Lauf 1 lief mit `run.py` ohne
+`power.txt`, `v46-*.disasm.txt` (4.6-Bytecode beider Profile). Lauf 1 lief mit `run.py` (der Python-Fassung von `run.lyrs`) ohne
 `objects1`; sonst identisch.
 
 ---
@@ -269,7 +269,7 @@ verfehlte mit 4,77×. Kontrolle: alle Läufe liefern das Orakel, 0 ungültig.
 | B8 `strings` | 700 000 Zahlen in einen `StringBuilder` |
 
 - Quellen: `src/*.lyrs` (Script) und `v46/*.lyr` (4.x), derselbe Algorithmus, dieselbe Ausgabe.
-  `oracle.py` rechnet die Ausgabe unabhängig von beiden VMs nach.
+  `oracle.lyrs` rechnet die Ausgabe unabhängig von beiden VMs nach.
 - Die Programme spiegeln die 4.x-Fassungen und schreiben `while`. Sie wurden nach Lauf 1 nicht
   auf `for` umgeschrieben, sonst wäre der Ratchet schöngerechnet.
 - `script` läuft die Quelle aus dem warmen Cache, so wie 4.6 Bytecode läuft, den `lyrc` vorher
@@ -342,12 +342,48 @@ Was sich zwischen den Läufen änderte:
 
 ```
 # WSL. 4.6 wie in Messpunkt 1 (~/dev/projects/lyric46). Script: Release- und Debug-Build desselben Commits.
-OUT=~/dev/projects/s7k-bench SCRIPT=<release lyric-script> bash bench/prepare_suite.sh
-python3 bench/suite.py --script <release lyric-script> \
+OUT=~/dev/projects/s7k-bench SCRIPT=<release lyric-script> \
+    lyric-script run --allow file,process,os,clock bench/prepare_suite.lyrs
+lyric-script run --allow file,process,os bench/suite.lyrs --script <release lyric-script> \
     --lyrvm ~/dev/projects/lyric46/src/Lyrvm/bin/Release/net10.0/lyrvm \
     --dir ~/dev/projects/s7k-bench --runs 9 --prefill <debug lyric-script> --out bench/results/suite3.json
 ```
 
-Dateien: `src/*.lyrs`, `v46/*.lyr`, `oracle.py`, `prepare_suite.sh`, `suite.py`. In `results/`:
+Dateien: `src/*.lyrs`, `v46/*.lyr`, `oracle.lyrs`, `prepare_suite.lyrs`, `suite.lyrs` (dazu `measure.lyrs`, `sh.lyrs`). In `results/`:
 `suite1`–`suite4` (`.json` mit allen Einzelzeiten, `.txt` mit den Tabellen) und
 `suite-machine.txt` (Maschine und Binaries von Lauf 4).
+
+---
+
+## Die Skripte (SCj)
+
+Die Skripte sind Lyric-Script (`#!/usr/bin/env lyric-script`); sie ersetzen die Python- und Shell-Fassungen.
+Jedes braucht nur die Rechte, die seine Importe verlangen:
+
+| Skript | Aufruf | Rechte |
+|---|---|---|
+| `oracle.lyrs` | `lyric-script run bench/oracle.lyrs` | keine |
+| `derive.lyrs` | `lyric-script run --allow file bench/derive.lyrs bench/results/run1.json …` | `file` |
+| `run.lyrs` | `lyric-script run --allow file,process,os bench/run.lyrs --script … --lyrvm … --dir … --runs 7 --out …` | `file`, `process`, `os` |
+| `suite.lyrs` | `lyric-script run --allow file,process,os bench/suite.lyrs --script … --lyrvm … --dir … [--runs 9] --out … [--prefill …]` | `file`, `process`, `os` |
+| `startup/run.lyrs` | `lyric-script run --allow file,process,os bench/startup/run.lyrs --binary profil=pfad … --script … --out …` | `file`, `process`, `os` |
+| `prepare.lyrs` | `L46=… OUT=… lyric-script run --allow file,process,os,clock bench/prepare.lyrs` | `file`, `process`, `os`, `clock` |
+| `prepare_suite.lyrs` | `L46=… OUT=… SCRIPT=… lyric-script run --allow file,process,os,clock bench/prepare_suite.lyrs` | `file`, `process`, `os`, `clock` |
+
+`--help` gibt bei `oracle`, `derive`, `run` und `suite` die Hilfe aus dem Doc-Kommentar von `main`.
+`measure.lyrs` (Lauf eines Prozesses mit Zeiten, Last, Median) und `sh.lyrs` (was die Shell mitbrachte:
+`${X:-…}`, `cp -r`, `$(…)`, `grep`) sind Module neben den Skripten; `import` findet nur Dateien neben dem
+Einstieg, deshalb teilt `startup/run.lyrs` nichts mit ihnen.
+
+Wo das System es nicht gibt, weichen die Skripte von den Python-Fassungen ab:
+
+- **CPU-Zeit des Kindes** (Python: `resource.getrusage`) kommt von GNU `time` (`/usr/bin/time`, sonst der Pfad
+  in `LYRIC_BENCH_TIME`); ohne es ist sie 0. `std.process` kennt sie nicht.
+- **Last** (`os.getloadavg`) liest `/proc/loadavg`; ohne die Datei (Windows) sind es drei Nullen.
+- **Ein Prozess, der ohne Exit-Code endet** (Signal): `exit` ist -1, Python meldet die negative Signalnummer.
+- `math.log` einer Zahl ≤ 0 wirft in Python; hier ist es `NaN`, das JSON schreibt `null` (Python: `NaN`).
+- `run.lyrs` und `suite.lyrs` melden fehlende Pflichtoptionen mit Exit 2 und einer Zeile wie argparse, aber in
+  eigenem Wortlaut; `startup/run.lyrs` liest seine Kommandozeile selbst (`--binary` kommt mehrfach vor).
+- `prepare*.lyrs`: `$(…)` in `echo` ist leer, wenn das Programm fehlt (wie in der Shell); `xargs` (Anführungszeichen
+  und Backslashes im Text) ist durch Leerraum-Zusammenfassen ersetzt; `prepare_suite.lyrs` kopiert `oracle.lyrs`
+  statt `oracle.py`.

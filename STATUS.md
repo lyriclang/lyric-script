@@ -487,6 +487,12 @@ VM's call path, S7k measurement point 3.
   place; the module asks for `process` at its first literal's line; it runs through `Command`, which now
   finds a program through `PATH` and `PATHEXT` on Windows and runs a `.cmd` or `.bat` through `cmd.exe`
   with the line in a variable of the environment (P55). `ProcessError`. 415 tests; 927 cases.
+- **SCh done** (2026-12-15) — `main`'s signature is the command line: `///` lines stay at a function,
+  the checker writes the signature down and a first call, `<command-line>`, reads the arguments through
+  `std.cli` (typed values, choices, `--no-`, the rest added there) — help and a misfit end before a right
+  is asked for and before a statement runs; then the rights, the statements, `main`. `LYS-SEM0906` is
+  retired. The three target programs of 15 C7 stand in `examples/targets` in the design's text and run in
+  CI. 423 tests; 979 cases.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb

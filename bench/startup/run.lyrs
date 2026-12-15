@@ -1,0 +1,156 @@
+#!/usr/bin/env lyric-script
+// Messpunkt 2: the start of `lyric-script run hello.lyrs`, warm (bytecode in the cache) and cold
+// (compiled, the cache written). See README.md for the expectations and the control.
+//
+//   lyric-script run --allow file,process,os bench/startup/run.lyrs \
+//       --binary release=out/release/x86_64-linux-gnu/lyric-script --script hello.lyrs --out run1.json
+import std.fs { exists, glob, readText, removeAll, tempDir, writeText }
+import std.json { Json, format }
+import std.os
+import std.path { join }
+import std.process { Command }
+import std.fmt { format as formatText }
+import std.time { Monotonic }
+
+/// One run of `binary run script` with its own cache: how long it took, and whether it was right.
+fn one(binary: string, script: string, cache: string): (float, bool) {
+    let started = Monotonic.now()
+    let done = Command {
+        program = binary,
+        args = ["run", script],
+        env = [("LYRIC_SCRIPT_CACHE", cache)],
+    }.output()
+    let elapsed = started.elapsed().asSecsFloat()
+    let files = glob(join(cache, "bytecode", "*.lyrsc"))
+    let ok = done.status.success() && string.fromUtf8Lossy(done.stdout) == "Hello, world!\n" && files.length() == 1
+    return (elapsed, ok)
+}
+
+fn measure(binary: string, script: string, runs: int): (float[], float[], int) {
+    let root = tempDir()
+    let warmCache = join(root, "warm")
+    one(binary, script, warmCache)  // fills the warm cache, and warms the file system
+    var warm: float[] = []
+    var cold: float[] = []
+    var invalid = 0
+    for (k in 0..=runs) {
+        let coldCache = join(root, f"cold-{k}")
+        let (t, ok) = one(binary, script, coldCache)
+        if (k > 0) {
+            cold.push(t)
+            invalid += if (ok) 0 else 1
+        }
+        removeAll(coldCache)
+        let (t2, ok2) = one(binary, script, warmCache)
+        if (k > 0) {
+            warm.push(t2)
+            invalid += if (ok2) 0 else 1
+        }
+    }
+    removeAll(root)
+    return (warm, cold, invalid)
+}
+
+/// `x` rounded to `digits` places, as Python's `round` gives it.
+fn round(x: float, digits: int): float = float.parse(formatText("{:." + f"{digits}" + "f}", x))
+
+fn median(xs: float[]): float {
+    let s = xs.sortedBy { a, b => a.totalCompare(b) }
+    let n = s.length()
+    return if (n % 2 == 1) s[n / 2] else (s[n / 2 - 1] + s[n / 2]) / 2
+}
+
+/// The median, the minimum and the 90th percentile of the times, in milliseconds.
+fn summary(xs: float[]): Map<string, float> {
+    let s = xs.sortedBy { a, b => a.totalCompare(b) }
+    return [
+        "median_ms": round(median(s) * 1000, 2),
+        "min_ms": round(s[0] * 1000, 2),
+        "p90_ms": round(s[((s.length() as float) * 0.9) as int - 1] * 1000, 2),
+    ]
+}
+
+/// The summary the way the old script printed it: a Python dict.
+fn show(m: Map<string, float>): string =
+    "{" + m.entries().map { f"'{it.0}': {it.1}" }.join(", ") + "}"
+
+fn json(m: Map<string, float>): Json = Json.Object(Map<string, Json>.fromIter(m.entries().map { (it.0, Json.Float(it.1)) }))
+
+/// The load average, from the system where it keeps one.
+fn loadavg(): Json {
+    if (!exists("/proc/loadavg")) {
+        return [0.0, 0.0, 0.0]
+    }
+    let parts = readText("/proc/loadavg").words().take(3).map { Json.Float(float.parse(it)) }.toList()
+    return Json.Array(parts)
+}
+
+/// What the command line says: `--binary profile=path` as often as wanted, `--script`, `--out`,
+/// and `--runs` (30). `main`'s signature cannot say this: an option comes once, and none is required.
+class Options {
+    var binaries: string[] = []
+    var script: ?string = null
+    var out: ?string = null
+    var runs: int = 30
+}
+
+fn usageError(text: string): never {
+    eprintln("usage: run.lyrs [-h] --binary BINARY --script SCRIPT [--runs RUNS] --out OUT")
+    eprintln(f"run.lyrs: error: {text}")
+    os.exit(2)
+}
+
+fn parseOptions(): Options {
+    let o = Options { }
+    let all = args
+    var i = 0
+    while (i < all.length()) {
+        var name = all[i]
+        var value: ?string = null
+        if (name.startsWith("--") && name.contains("=")) {
+            let (n, v) = name.splitOnce("=")!
+            name = n
+            value = v
+        } else {
+            i += 1
+            value = all.get(i)
+        }
+        let v = value ?? usageError(f"argument {name}: expected one argument")
+        match (name) {
+            "--binary" => o.binaries.push(v)
+            "--script" => o.script = v
+            "--out" => o.out = v
+            "--runs" => o.runs = (try? int.parse(v)) ?? usageError(f"argument --runs: invalid int value: '{v}'")
+            _ => usageError(f"unrecognized arguments: {name}")
+        }
+        i += 1
+    }
+    return o
+}
+
+let o = parseOptions()
+if (o.binaries.isEmpty()) {
+    usageError("the following arguments are required: --binary")
+}
+let script = o.script ?? usageError("the following arguments are required: --script")
+let out = o.out ?? usageError("the following arguments are required: --out")
+let profiles: Map<string, Json> = [:]
+for (spec in o.binaries) {
+    let (profile, path) = spec.splitOnce("=") ?? panic("--binary wants profile=path")
+    let (warm, cold, invalid) = measure(path, script, o.runs)
+    profiles[profile] = [
+        "warm": json(summary(warm)),
+        "cold": json(summary(cold)),
+        "invalid": Json.Int(invalid),
+        "warm_all_ms": Json.Array(warm.map { Json.Float(round(it * 1000, 3)) }),
+        "cold_all_ms": Json.Array(cold.map { Json.Float(round(it * 1000, 3)) }),
+    ]
+    println(f"{profile} warm {show(summary(warm))} cold {show(summary(cold))} invalid {invalid}")
+}
+let results: Json = [
+    "loadavg": loadavg(),
+    "runs": Json.Int(o.runs),
+    "profiles": Json.Object(profiles),
+    "loadavg_end": loadavg(),
+]
+writeText(out, format(results, 2) + "\n")

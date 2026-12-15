@@ -12619,7 +12619,17 @@ class Checker {
                 let xv = this.expr(x.value, null);
                 let hx = this.hidden(typeOf(xv), at);
                 held.push(TStmt.SetLocal(hx, xv, at.line));
-                let iv = this.expr(i.value, null);
+                var iv = TExpr.Unknown;
+                if (isFromEnd(i.value)) {
+                    // `x[^n]++`: the place is `x[x.length() - n]`, the index worked out once
+                    if (let end = this.endIndex(typeOf(xv), hx, i.value, at)) {
+                        iv = end;
+                    } else {
+                        return TExpr.Unknown;
+                    }
+                } else {
+                    iv = this.expr(i.value, null);
+                }
                 let hi = this.hidden(typeOf(iv), at);
                 held.push(TStmt.SetLocal(hi, iv, at.line));
                 Expr.Index(
@@ -14554,12 +14564,44 @@ class Checker {
                 return this.notYet(f"indexing a {this.tyName(t)}", "S7 (the core collections)", at);
             }
             _ => {
-                if (this.isBytes(t) && (countsFromEnd(i) || isRange(i))) {
+                if (this.isBytes(t) && isRange(i)) {
                     return this.bytesIndex(lv, i, t, at);
                 }
                 // a type of one's own (03 Index, S7c2): `x[k]` is `x.index(k)`
                 if (!this.indexable(t, "Index", at)) {
                     return TExpr.Unknown;
+                }
+                // `x[^n]`: `x.index(x.length() - n)` of a type that is an `Index<int>` and a
+                // `Length`, `x` held once (Lyric 5 05 §12 rule 9)
+                match (i) {
+                    .FromEnd(_, _) => {
+                        let h = this.hidden(t, at);
+                        let hi = this.hidden(Ty.Int, at);
+                        if (let end = this.endIndex(t, h, i, at)) {
+                            let call = this.methodCall(
+                                TExpr.Local(h, t),
+                                "index",
+                                [
+                                    Arg {
+                                        name = null,
+                                        value = Expr.Name(this.ctx.localNames[hi], at),
+                                    },
+                                ],
+                                at,
+                                at
+                            );
+                            return TExpr.Block(
+                                [
+                                    TStmt.SetLocal(h, lv, at.line),
+                                    TStmt.SetLocal(hi, end, at.line),
+                                ],
+                                boxE(call),
+                                typeOf(call)
+                            );
+                        }
+                        return TExpr.Unknown;
+                    }
+                    _ => { }
                 }
                 if (countsFromEnd(i)) {
                     this.error("LYS-SEM0007", "'^' counts from the end of a list alone", at);
@@ -14568,6 +14610,51 @@ class Checker {
                 return this.methodCall(lv, "index", [Arg { name = null, value = i }], at, at);
             }
         }
+    }
+
+    /// `^n` as an index of the type `t` held in hidden local `h`: `h.length() - n` — a list's
+    /// length is its own, any other type's the `length()` of its `Length`. Reported, `null`, where
+    /// the type is no `Length` or its `Index` takes no `int` (`LYS-SEM0114`).
+    mut fn endIndex(t: Ty, h: int, i: Expr, at: Span): ?TExpr {
+        match (i) {
+            .FromEnd(n, fromAt) => {
+                var len = TExpr.Unknown;
+                match (t) {
+                    .List(_) => {
+                        len = TExpr.ListOp(ListOp.Len, [TExpr.Local(h, t)], Ty.Int);
+                    }
+                    .Unknown => {
+                        return null;
+                    }
+                    _ => {
+                        let ix = this.instanceFor(t, "Index");
+                        if (ix >= 0 && this.types[ix].args[0] != Ty.Int) {
+                            this.error(
+                                "LYS-SEM0114",
+                                f"'^n' counts an 'int' index from the end: '{this.tyName(t)}' is an Index of {this.tyName(this.types[ix].args[0])}, not of 'int'",
+                                fromAt
+                            );
+                            return null;
+                        }
+                        let li = this.typeIndex.get("Length") ?? -1;
+                        if (li < 0 || !this.conformsTo(t, li)) {
+                            this.errorHelp(
+                                "LYS-SEM0114",
+                                f"'^n' counts from the end through Length: '{this.tyName(t)}' is no Length",
+                                "give it `:: Length` with `fn length(): int`",
+                                fromAt
+                            );
+                            return null;
+                        }
+                        len = this.methodCall(TExpr.Local(h, t), "length", [], at, at);
+                    }
+                }
+                let k = this.coerce(this.expr(n.value, Ty.Int), Ty.Int, spanOf(n.value));
+                return TExpr.Binary(boxE(len), BinaryOp.Sub, boxE(k), Ty.Int);
+            }
+            _ => { }
+        }
+        return null;
     }
 
     /// Whether `t` is the standard library's `Bytes`.
@@ -14858,12 +14945,22 @@ class Checker {
         if (!this.indexable(t, "IndexSet", indexAt)) {
             return TExpr.Unknown;
         }
-        if (countsFromEnd(k) && !this.isBytes(t)) {
+        if (countsFromEnd(k) && !isFromEnd(k)) {
             this.error("LYS-SEM0007", "'^' counts from the end of a list alone", indexAt);
             return TExpr.Unknown;
         }
         let hx = this.hidden(t, at);
-        let kv = if (countsFromEnd(k)) this.bytesBound(k, hx, t) else this.expr(k, null);
+        var kv = TExpr.Unknown;
+        if (isFromEnd(k)) {
+            // `x[^n] = v`: `x.setIndex(x.length() - n, v)`, `x` held once
+            if (let end = this.endIndex(t, hx, k, indexAt)) {
+                kv = end;
+            } else {
+                return TExpr.Unknown;
+            }
+        } else {
+            kv = this.expr(k, null);
+        }
         let hk = this.hidden(typeOf(kv), at);
         let x = Expr.Name(this.ctx.localNames[hx], at);
         let key = Expr.Name(this.ctx.localNames[hk], at);
@@ -20011,6 +20108,14 @@ fn isEmptyList(e: Expr): bool {
 fn isRange(i: Expr): bool {
     return match (i) {
         .Range(_, _, _, _) => true,
+        _ => false,
+    };
+}
+
+/// Whether an index is `^n` itself, not a range with one at an end.
+fn isFromEnd(i: Expr): bool {
+    return match (i) {
+        .FromEnd(_, _) => true,
         _ => false,
     };
 }

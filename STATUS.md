@@ -510,6 +510,14 @@ VM's call path, S7k measurement point 3.
 - **SC0a done** (2026-12-15) — `:: I & J` at every place after `::`; a list, `:: [I, J]` or `:: I, J`, is
   `LYS-PAR0066` with the hint; `:: [I]` stays. 81 places in `std/`, 33 in 24 conformance cases rewritten.
   Found on the way: `<T :: From<string>>` did not parse (the `>>`), fixed. 447 tests; 999 cases.
+- **SC0b done** (2026-12-15) — the library's names are Lyric 5.0's: `s.bytes()`, `s.findAll(p)`, `firstWhere(p)`
+  the value and `find(p)` the index, `Bytes.find(x)`, the checked, saturating, wrapping arithmetic and the bits
+  free in `std.math`, `pow` over `Pow`, free `clamp`; a list's `indexOf(x)` stays. An old name is refused with
+  the new one as help. The natives `__int_bits` and `__int_rotate` are unused now, and `BigInt` is no `Pow` yet
+  (both SC0e). 448 tests; 1011 cases.
+- **Built, not taken over yet** (2026-12-15): SC0c on `worktree-agent-a643f7271c7a799f2`, SCk2a on
+  `worktree-agent-afd7dd1cc2204a0f0`, both on top of `50cce7e`; both raise the bytecode format to 49. Their
+  cases lie uncommitted in the lyric-spec checkout, the changed ones in `conformance-changed/` of each worktree.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb

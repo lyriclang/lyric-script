@@ -493,6 +493,13 @@ VM's call path, S7k measurement point 3.
   is asked for and before a statement runs; then the rights, the statements, `main`. `LYS-SEM0906` is
   retired. The three target programs of 15 C7 stand in `examples/targets` in the design's text and run in
   CI. 423 tests; 979 cases.
+- **SCi done** (2026-12-15) — one-liners: `-e`, `-n`, `-p`, `--begin`, `--end`, `-F`, `-`. The texts
+  are assembled into one entry (`src/oneliner.lyr`, a pure function) and compiled as a script is; a finding
+  is shown in the option's own text. In these texts a module of the standard library answers to its last
+  name and the last expression's value is written. Own text holds the rights it asks for; a script from
+  standard input only what the run gives. `-e '1 + 1'` takes 478 ms cold and 44 ms warm on the debug
+  build. 439 tests; 990 cases. CI: macOS arm64 found no runner twice (2026-12-14, -15), the other three
+  targets green.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
@@ -587,5 +594,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P53 | **The checker overflows its stack** on `enum R :: [Equatable] { Leaf, Many(Map<string, R>) }` compared with `==` (`Checker.notEquatable`/`conformsDirect`, found in SCe): deriving `Equatable` for an enum that holds itself through a `Map`; through `R[]` alone it is fine. `std.json` writes `equals` by hand. Clocked to **SCk**: a fix with its test. | 2026-12-14 |
 | P54 | **A cancelled command literal leaves its child running** (SCf, 2026-12-15): the wait throws `Cancelled`, nothing ends the process. Clocked to **S8** (abort closes what the script opened, S8b): the child is among it. | 2026-12-15 |
 | P55 | **A batch file's line travels in a variable** (SCf, 2026-12-15): Lyric 5's `Command` quotes every argument by `CommandLineToArgvW`'s rules and has no raw line, which `cmd.exe` does not read; so the line is `%LYRIC_SCRIPT_BATCH_LINE%`, expanded once. Arguments with `"` or a line end are refused. A finding for Lyric 5: a raw-argument option on `Command`. Clocked to **SCk**: filed there, and a check under delayed expansion (`cmd /v`, set by the machine's registry). | 2026-12-15 |
+| P56 | **A struct with a lower-case name has no initializer** (found in SCi, 2026-12-15): `struct pth { x: int }` and `pth { x = 5 }` is "'pth' has no 'new'", in a script file too. Clocked to **SCk**: a fix or the rule that says so. | 2026-12-15 |
+| P57 | **A one-liner's parse error at its end points at the loop** (SCi, 2026-12-15): `-n -e 'foo('` is reported at the closing `}` the toolchain wrote (`<-n>:7:1`). Clocked to **S11** (the diagnostics' polish). | 2026-12-15 |
 | P51 | **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **For you:** the deviations, as SC0 lists them. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |

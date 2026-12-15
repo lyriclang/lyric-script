@@ -63,6 +63,14 @@ import lyric_script.compiler.literal {
 };
 import lyric_script.compiler.token { Token, TokenKind };
 
+/// Where a list of interfaces after `::` stands, which says what a `,` after its last is: the next
+/// type parameter (`Param`), the end of an associated type's member (`Assoc`), or a fault (`Decl`).
+enum ConformWhere {
+    Decl,
+    Param,
+    Assoc,
+}
+
 /// What the parser made of a source: the module, and the lexer's and the parser's errors and
 /// warnings.
 struct Parsed {
@@ -225,6 +233,21 @@ class Parser {
             .Eof => "the end of the file",
             _ => f"'{this.text(t)}'",
         };
+    }
+
+    /// As `report`, with a short answer: drawn as `= help: …`.
+    mut fn reportHelp(code: string, message: string, help: string, t: Token): void {
+        this.errors.push(
+            Diagnostic {
+                code = code,
+                message = message,
+                start = t.start,
+                end = t.end,
+                line = t.line,
+                column = t.column,
+                help = help,
+            }
+        );
     }
 
     mut fn report(code: string, message: string, t: Token): void {
@@ -664,7 +687,7 @@ class Parser {
         if (this.at(.Lt)) {
             typeParams = try this.parseTypeParams();
         }
-        let conforms = try this.parseConformances(true);
+        let conforms = try this.parseConformances(true, .Decl);
         this.skipNewlines();
         try this.expect(.LBrace, "LYS-PAR0017", "'{' before the type's body");
         let fields = List<FieldDecl>.new();
@@ -783,7 +806,7 @@ class Parser {
         if (this.at(.Lt)) {
             typeParams = try this.parseTypeParams();
         }
-        let conforms = try this.parseConformances(false);
+        let conforms = try this.parseConformances(false, .Decl);
         this.skipNewlines();
         try this.expect(.LBrace, "LYS-PAR0017", "'{' before the enum's body");
         let variants = List<Variant>.new();
@@ -866,7 +889,7 @@ class Parser {
         while (!this.at(.Gt)) {
             let first = this.current();
             let name = try this.expect(.Ident, "LYS-PAR0026", "a type parameter's name");
-            let constraints = try this.parseConformances(false);
+            let constraints = try this.parseConformances(false, .Param);
             // `= T`: its default (Lyric 5 03 §9.1 rule 5; S7c5c1)
             var dflt: ?TypeExpr = null;
             if (this.at(.Assign)) {
@@ -886,91 +909,147 @@ class Parser {
             }
             this.advance();
         }
-        try this.expect(.Gt, "LYS-PAR0004", "'>' after the type parameters");
+        // a bound that ends in `>`, `<T :: From<string>>`, leaves the half of a `>>` for this one
+        if (this.halfShr) {
+            try this.closeAngle();
+        } else {
+            try this.expect(.Gt, "LYS-PAR0004", "'>' after the type parameters");
+        }
         return out.toArray();
     }
 
-    /// `:: I`, `:: [I, J by field]`: the interfaces a type conforms to — one may stand bare,
-    /// several stand in brackets; `by` only where `delegates` (a struct or a class).
-    mut fn parseConformances(delegates: bool): Conformance[] throws SyntaxError {
+    /// `:: I`, `:: I & J`, `:: Walker by legs & Named`: what a type is — one interface, or several
+    /// joined by `&`, each of which it is (Lyric 5 02 §1 rule 6); `by` only where `delegates` (a
+    /// struct or a class). One in brackets, `:: [I]`, stays. Several as a list, `:: [I, J]` or
+    /// `:: I, J`, are refused once, at the list (`LYS-PAR0066`), and read as their chain, so that one
+    /// mistake gives one diagnostic. `site` says what a `,` after the last interface is: in a
+    /// type parameter's constraint it begins the next parameter; in an interface's body, after an
+    /// associated type's bound, it may end the member.
+    mut fn parseConformances(
+        delegates: bool,
+        site: ConformWhere
+    ): Conformance[] throws SyntaxError {
         let out = List<Conformance>.new();
         if (!this.at(.ColonColon)) {
             return [];
         }
         this.advance();
-        let bracketed = this.at(.LBracket);
-        if (bracketed) {
-            this.advance();
-        }
+        let start = this.current();
+        var listAt: ?Token = null;
         loop {
-            let first = this.current();
-            let name = try this.expect(.Ident, "LYS-PAR0026", "an interface's name");
-            var by: ?string = null;
-            if (this.atWord("by")) {
-                let word = this.advance();
-                if (!delegates) {
-                    throw this.failure(
-                        "LYS-PAR0047",
-                        "an enum delegates nothing: 'by' stands in a struct's or a class's list",
-                        word
-                    );
-                }
-                by = this.text(try this.expect(.Ident, "LYS-PAR0026", "the field it delegates to"));
-            }
-            // `Iterator<Item = int>`: associated types fixed (05 §8 rule 5); `I<int>`: a generic
-            // interface's type arguments (S7c1)
-            let fixed = List<FixedAnswer>.new();
-            let targs = List<TypeExpr>.new();
-            if (this.at(.Lt)) {
+            let open = this.current();
+            let bracketed = this.at(.LBracket);
+            if (bracketed) {
                 this.advance();
-                loop {
-                    if (!(this.at(.Ident) && this.peek(1).kind == .Assign)) {
-                        targs.push(try this.parseType());
-                        if (!this.at(.Comma)) {
-                            break;
-                        }
-                        this.advance();
-                        continue;
-                    }
-                    let fname = try this.expect(
-                        .Ident,
-                        "LYS-PAR0026",
-                        "the associated type it fixes"
-                    );
-                    try this.expect(.Assign, "LYS-PAR0037", "'=' and the type it is");
-                    let fty = try this.parseType();
-                    fixed.push(
-                        FixedAnswer {
-                            name = this.text(fname),
-                            type = fty,
-                            span = this.since(fname),
-                        }
-                    );
+            }
+            loop {
+                out.push(try this.parseConformance(delegates));
+                if (!bracketed || !this.at(.Comma)) {
+                    break;
+                }
+                this.advance();
+                // `[I,]`: a trailing comma keeps the one
+                if (this.at(.RBracket)) {
+                    break;
+                }
+                if (listAt == null) {
+                    listAt = open;
+                }
+            }
+            if (bracketed) {
+                try this.expect(.RBracket, "LYS-PAR0004", "']' after the interfaces");
+            }
+            if (this.at(.Amp)) {
+                this.advance();
+                continue;
+            }
+            if (this.at(.Comma) && this.listContinues(site)) {
+                if (listAt == null) {
+                    listAt = start;
+                }
+                this.advance();
+                continue;
+            }
+            break;
+        }
+        if (listAt != null) {
+            this.reportHelp(
+                "LYS-PAR0066",
+                "several interfaces after '::' are joined with '&', not written as a list",
+                "write them as 'I & J'",
+                listAt
+            );
+        }
+        return out.toArray();
+    }
+
+    /// Whether the `,` the parser stands at goes on a list of interfaces after `::`, rather than
+    /// ending the type parameter or the member.
+    mut fn listContinues(site: ConformWhere): bool {
+        let next = this.peek(1);
+        if (next.kind != .Ident) {
+            return false;
+        }
+        return match (site) {
+            .Param => false,
+            .Decl => true,
+            .Assoc => !(this.text(next) == "fn"
+                || this.text(next) == "type"
+                || this.text(next) == "static"),
+        };
+    }
+
+    /// One interface after `::`: `Name`, `Name by field`, `Name<args>`, `Name<Assoc = T>`.
+    mut fn parseConformance(delegates: bool): Conformance throws SyntaxError {
+        let first = this.current();
+        let name = try this.expect(.Ident, "LYS-PAR0026", "an interface's name");
+        var by: ?string = null;
+        if (this.atWord("by")) {
+            let word = this.advance();
+            if (!delegates) {
+                throw this.failure(
+                    "LYS-PAR0047",
+                    "an enum delegates nothing: 'by' stands in a struct's or a class's list",
+                    word
+                );
+            }
+            by = this.text(try this.expect(.Ident, "LYS-PAR0026", "the field it delegates to"));
+        }
+        // `Iterator<Item = int>`: associated types fixed (05 §8 rule 5); `I<int>`: a generic
+        // interface's type arguments (S7c1)
+        let fixed = List<FixedAnswer>.new();
+        let targs = List<TypeExpr>.new();
+        if (this.at(.Lt)) {
+            this.advance();
+            loop {
+                if (!(this.at(.Ident) && this.peek(1).kind == .Assign)) {
+                    targs.push(try this.parseType());
                     if (!this.at(.Comma)) {
                         break;
                     }
                     this.advance();
+                    continue;
                 }
-                try this.closeAngle();
-            }
-            out.push(
-                Conformance {
-                    name = this.text(name),
-                    by = by,
-                    span = this.since(first),
-                    fixed = fixed.toArray(),
-                    args = targs.toArray(),
+                let fname = try this.expect(.Ident, "LYS-PAR0026", "the associated type it fixes");
+                try this.expect(.Assign, "LYS-PAR0037", "'=' and the type it is");
+                let fty = try this.parseType();
+                fixed.push(
+                    FixedAnswer { name = this.text(fname), type = fty, span = this.since(fname) }
+                );
+                if (!this.at(.Comma)) {
+                    break;
                 }
-            );
-            if (!bracketed || !this.at(.Comma)) {
-                break;
+                this.advance();
             }
-            this.advance();
+            try this.closeAngle();
         }
-        if (bracketed) {
-            try this.expect(.RBracket, "LYS-PAR0004", "']' after the interfaces");
-        }
-        return out.toArray();
+        return Conformance {
+            name = this.text(name),
+            by = by,
+            span = this.since(first),
+            fixed = fixed.toArray(),
+            args = targs.toArray(),
+        };
     }
 
     /// `static let name: T = value`, after `static`; in an interface without its value.
@@ -1008,7 +1087,7 @@ class Parser {
         if (this.at(.Lt)) {
             ifaceParams = try this.parseTypeParams();
         }
-        let parents = try this.parseConformances(false);
+        let parents = try this.parseConformances(false, .Decl);
         this.skipNewlines();
         try this.expect(.LBrace, "LYS-PAR0017", "'{' before the interface's body");
         let members = List<FnDecl>.new();
@@ -1031,7 +1110,7 @@ class Parser {
                 if (this.atWord("type") && this.peek(1).kind == .Ident) {
                     this.advance();
                     let name = this.advance();
-                    let bounds = this.parseConformances(false);
+                    let bounds = this.parseConformances(false, .Assoc);
                     var dflt: ?TypeExpr = null;
                     if (this.at(.Assign)) {
                         this.advance();
@@ -1092,7 +1171,7 @@ class Parser {
             typeParams = try this.parseTypeParams();
         }
         let target = try this.parseType();
-        let conforms = try this.parseConformances(false);
+        let conforms = try this.parseConformances(false, .Decl);
         this.skipNewlines();
         try this.expect(.LBrace, "LYS-PAR0017", "'{' before the block's body");
         let fields = List<FieldDecl>.new();

@@ -482,6 +482,11 @@ VM's call path, S7k measurement point 3.
   `trust` (`--list`, `--revoke`); the decision is a pure function (`rights.decide`). **Not seen at a real
   terminal:** the question and its three answers — tested through `decide` and `answerOf`. Bytecode
   format 48: a cached module carried `os` for the clock. 404 tests; 913 cases.
+- **SCf done** (2026-12-15) — the command literal: a token, words with quotes and holes, the shell
+  characters refused with a hint; the checker types the holes and tells a statement from a value by the
+  place; the module asks for `process` at its first literal's line; it runs through `Command`, which now
+  finds a program through `PATH` and `PATHEXT` on Windows and runs a `.cmd` or `.bat` through `cmd.exe`
+  with the line in a variable of the environment (P55). `ProcessError`. 415 tests; 927 cases.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
@@ -574,5 +579,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P49 | **The Lyric 5 on the maintainer's machine does not build this tree** (found 2026-12-10): `lyric 5.0.0` on Windows refuses it with 46 errors — `LYR-PAR0066` twelve times (`:: [I, J]` is `:: I & J` there), `LYR-SEM0012` 32 times, `LYR-RES0009` twice; `lyric5.pin` is still `c2e88a96`. The review behind SC therefore read the sources and ran nothing. **Built (2026-12-10):** the maintainer chose the newest stable release; the tree is ported to 5.0.1 and its 382 tests pass. | 2026-12-10 |
 | P52 | **A `Json`'s accessors are methods** (SCe, 2026-12-14): design 02's ETL program writes `data["total"].int ?? 0`, and Script has no computed member — a method read without `()` is a function value. Built as `j.int()`. **Decided (2026-12-14, the maintainer): methods stay**; design 02 writes the `()`. | 2026-12-14 |
 | P53 | **The checker overflows its stack** on `enum R :: [Equatable] { Leaf, Many(Map<string, R>) }` compared with `==` (`Checker.notEquatable`/`conformsDirect`, found in SCe): deriving `Equatable` for an enum that holds itself through a `Map`; through `R[]` alone it is fine. `std.json` writes `equals` by hand. Clocked to **SCk**: a fix with its test. | 2026-12-14 |
+| P54 | **A cancelled command literal leaves its child running** (SCf, 2026-12-15): the wait throws `Cancelled`, nothing ends the process. Clocked to **S8** (abort closes what the script opened, S8b): the child is among it. | 2026-12-15 |
+| P55 | **A batch file's line travels in a variable** (SCf, 2026-12-15): Lyric 5's `Command` quotes every argument by `CommandLineToArgvW`'s rules and has no raw line, which `cmd.exe` does not read; so the line is `%LYRIC_SCRIPT_BATCH_LINE%`, expanded once. Arguments with `"` or a line end are refused. A finding for Lyric 5: a raw-argument option on `Command`. Clocked to **SCk**: filed there, and a check under delayed expansion (`cmd /v`, set by the machine's registry). | 2026-12-15 |
 | P51 | **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **For you:** the deviations, as SC0 lists them. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |

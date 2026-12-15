@@ -53,6 +53,7 @@ import lyric_script.compiler.lexer { lex, lexRange };
 import lyric_script.compiler.literal {
     bytesValue,
     charValue,
+    commandWords,
     floatValue,
     intValue,
     patternValue,
@@ -67,6 +68,8 @@ struct Parsed {
     module: Module,
     errors: Diagnostic[],
     warnings: Diagnostic[],
+    /// The line of the first command literal the source holds, 0 where it holds none.
+    commandLine: int = 0,
 }
 
 /// How deeply expressions, blocks and prefix operators may nest before the parse refuses
@@ -96,7 +99,18 @@ fn parse(source: string, file: int = 0): Parsed {
     for (d in p.warnings) {
         warnings.push(d with { file = file });
     }
-    return Parsed { module = module, errors = errors.toArray(), warnings = warnings.toArray() };
+    var first = 0;
+    for (line in p.commandLines) {
+        if (first == 0 || line < first) {
+            first = line;
+        }
+    }
+    return Parsed {
+        module = module,
+        errors = errors.toArray(),
+        warnings = warnings.toArray(),
+        commandLine = first,
+    };
 }
 
 /// Gives up the statement at hand; its fault is reported already.
@@ -129,6 +143,8 @@ class Parser {
     // where the `private` and the `internal` bindings of the module start (04 rule 5; S7i3a)
     var privateAt: List<int> = List<int>.new(),
     var internalAt: List<int> = List<int>.new(),
+    // the lines of the command literals read, holes' included
+    var commandLines: List<int> = List<int>.new(),
 
     static fn new(source: string, tokens: Token[]): Parser {
         return Parser {
@@ -1999,7 +2015,9 @@ class Parser {
     mut fn parsePrimary(): Expr throws SyntaxError {
         let t = this.current();
         let e: ?Expr = match (t.kind) {
-            .Int | .Float | .Str | .ByteStr | .PatternStr | .Char | .FormatStr => this.literal(t),
+            .Int | .Float | .Str | .ByteStr | .PatternStr | .CommandStr | .Char | .FormatStr => this.literal(
+                t
+            ),
             .LParen => try this.parseParen(t),
             .LBracket => try this.parseCollection(),
             .LBrace => try this.blockValue(),
@@ -2029,8 +2047,28 @@ class Parser {
             .ByteStr => Expr.Bytes(bytesValue(this.text(t), t, this.errors), span),
             .PatternStr => Expr.Pattern(patternValue(this.text(t), t, this.errors), span),
             .Char => Expr.Char(charValue(this.text(t), t, this.errors), span),
+            .CommandStr => this.command(t),
             _ => this.interpolated(t),
         };
+    }
+
+    /// `` $`…` ``: the words the literal reads as, each hole parsed as an expression.
+    mut fn command(t: Token): Expr {
+        let words = List<Segment[]>.new();
+        for (word in commandWords(this.text(t), t, this.errors)) {
+            let parts = List<Segment>.new();
+            for (piece in word) {
+                match (piece) {
+                    .Text(s) => parts.push(Segment.Text(s)),
+                    .Hole(start, end, line, column, _) => {
+                        parts.push(Segment.Hole(this.hole(start, end, line, column, t), null));
+                    }
+                }
+            }
+            words.push(parts.toArray());
+        }
+        this.commandLines.push(t.line);
+        return Expr.Command(words.toArray(), this.spanOf(t));
     }
 
     /// `(e)`, a grouping; `(a, b)`, a tuple; `(a: int) => …`, a lambda.
@@ -2670,6 +2708,7 @@ class Parser {
         for (d in sub.errors) {
             this.errors.push(d);
         }
+        this.commandLines.pushAll(sub.commandLines.toArray());
         return e;
     }
 

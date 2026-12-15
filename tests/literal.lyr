@@ -7,6 +7,7 @@ import lyric_script.compiler.literal {
     Piece,
     bytesValue,
     charValue,
+    commandWords,
     floatValue,
     intValue,
     patternValue,
@@ -231,4 +232,132 @@ fn aPatternThatDoesNotCompileIsRefusedWhereItStops(): void {
     patternValue(r#"re"(a)\1""#, t, lacking);
     patternValue(r#"re"(?=a)""#, t, lacking);
     assertEq(codes(lacking), ["LYS-LEX0902", "LYS-LEX0902"]);
+}
+
+/// The words of the command literal `text` as `"a"+{x} | "b"`: the pieces of a word joined by `+`, a hole by its
+/// source, the words by ` | `.
+fn command(text: string, errors: List<Diagnostic>): string {
+    let t = Token {
+        kind = TokenKind.CommandStr,
+        start = 0,
+        end = text.length(),
+        line = 1,
+        column = 1,
+    };
+    let words = List<string>.new();
+    for (word in commandWords(text, t, errors)) {
+        let parts = List<string>.new();
+        for (piece in word) {
+            match (piece) {
+                .Text(s) => parts.push(f"\"{s}\""),
+                .Hole(start, end, _, _, _) => parts.push("{" + text[start..end].toString() + "}"),
+            }
+        }
+        words.push(parts.toArray().join("+"));
+    }
+    return words.toArray().join(" | ");
+}
+
+fn commandCodes(text: string): string[] {
+    let errors = List<Diagnostic>.new();
+    command(text, errors);
+    return codes(errors);
+}
+
+@Test
+fn aCommandLiteralIsWordsApartByBlanks(): void {
+    let none = List<Diagnostic>.new();
+    assertEq(command("$`git log --oneline`", none), "\"git\" | \"log\" | \"--oneline\"");
+    assertEq(command("$`  git \t status  `", none), "\"git\" | \"status\"");
+    // quotes of both kinds keep blanks and join what touches them
+    assertEq(
+        command("$`git commit -m \"fix bug\"`", none),
+        "\"git\" | \"commit\" | \"-m\" | \"fix bug\""
+    );
+    assertEq(command("$`echo 'a  b' x\"c d\"y`", none), "\"echo\" | \"a  b\" | \"xc dy\"");
+    assertEq(
+        command("$`echo \"it's\" 'say \"hi\"'`", none),
+        "\"echo\" | \"it's\" | \"say \"hi\"\""
+    );
+    // a word of nothing but quotes is an argument of no text
+    assertEq(command("$`echo \"\" ''`", none), "\"echo\" | \"\" | \"\"");
+    assertEq(codes(none), []);
+}
+
+@Test
+fn aCommandLiteralsHolesStandAloneOrJoinTheirWord(): void {
+    let none = List<Diagnostic>.new();
+    assertEq(command("$`git log {branch}`", none), "\"git\" | \"log\" | {branch}");
+    assertEq(
+        command("$`tool --out={path} {a}{b}`", none),
+        "\"tool\" | \"--out=\"+{path} | {a}+{b}"
+    );
+    assertEq(command("$`echo \"x {a} y\"`", none), "\"echo\" | \"x \"+{a}+\" y\"");
+    // a hole alone between quotes is a hole in a word of text
+    assertEq(command("$`echo \"{a}\" '{b}'`", none), "\"echo\" | {a}+\"\" | {b}+\"\"");
+    // a string and a brace in a hole close nothing
+    assertEq(
+        command("$`echo {f(\"}\", '}')} {g({1})}`", none),
+        "\"echo\" | {f(\"}\", '}')} | {g({1})}"
+    );
+    assertEq(codes(none), []);
+}
+
+@Test
+fn aCommandLiteralsEscapesStandForTheCharacter(): void {
+    let none = List<Diagnostic>.new();
+    assertEq(
+        command("$`echo \\\" \\' \\{ \\} \\` \\\\`", none),
+        "\"echo\" | \"\"\" | \"'\" | \"{\" | \"}\" | \"`\" | \"\\\""
+    );
+    assertEq(
+        command("$`echo \"a\\\"b\" 'c\\'d' \"\\{\"`", none),
+        "\"echo\" | \"a\"b\" | \"c'd\" | \"{\""
+    );
+    assertEq(codes(none), []);
+    assertEq(commandCodes("$`echo \\q`"), ["LYS-LEX0007"]);
+    assertEq(commandCodes("$`echo \\|`"), ["LYS-LEX0007"]);
+}
+
+@Test
+fn aShellCharacterOutsideQuotesIsRefusedWithWhatDoesItsWork(): void {
+    for (c in ["|", "&", ";", "<", ">", "*", "?", "~", "$"]) {
+        assertEq(commandCodes(f"$`ls a{c}b`"), ["LYS-LEX0906"], c);
+        // between quotes it is an argument, and the escape of a quote keeps it as one
+        assertEq(commandCodes(f"$`ls \"a{c}b\" 'a{c}b'`"), [], c);
+    }
+    let errors = List<Diagnostic>.new();
+    let t = Token { kind = TokenKind.CommandStr, start = 40, end = 52, line = 7, column = 5 };
+    commandWords("$`ls *.txt`", t, errors);
+    assertEq(errors[0].line, 7);
+    assertEq(errors[0].column, 5 + 5);
+    assertEq(errors[0].start, 40 + 5);
+    let helps = List<string>.new();
+    for (c in ["|", "&", ";", "<", ">", "*", "?", "~", "$"]) {
+        let e = List<Diagnostic>.new();
+        commandWords(f"$`ls a{c}b`", t, e);
+        helps.push(e[0].help ?? "");
+    }
+    assertTrue(helps[0].contains("`Command`") && helps[1].contains("`Command`"));
+    assertTrue(
+        helps[2].contains("`Command`")
+            && helps[3].contains("`Command`")
+            && helps[4].contains("`Command`")
+    );
+    assertTrue(helps[5].contains("`std.fs.glob`") && helps[6].contains("`std.fs.glob`"));
+    assertTrue(helps[7].contains("`std.os.homeDir`"));
+    assertTrue(helps[8].contains("`std.os.env`"));
+}
+
+@Test
+fn aCommandLiteralThatHoldsNoCommandOrABadHoleOrQuoteIsRefused(): void {
+    assertEq(commandCodes("$``"), ["LYS-LEX0904"]);
+    assertEq(commandCodes("$`   `"), ["LYS-LEX0904"]);
+    assertEq(commandCodes("$`echo \"a`"), ["LYS-LEX0905"]);
+    assertEq(commandCodes("$`echo 'a b`"), ["LYS-LEX0905"]);
+    assertEq(commandCodes("$`echo {}`"), ["LYS-LEX0907"]);
+    assertEq(commandCodes("$`echo }`"), ["LYS-LEX0907"]);
+    // what the lexer reported as not closed says nothing more
+    assertEq(commandCodes("$`echo \"a"), []);
+    assertEq(commandCodes("$`"), []);
 }

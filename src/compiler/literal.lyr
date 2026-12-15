@@ -112,6 +112,17 @@ fn bytesValue(text: string, t: Token, errors: List<Diagnostic>): uint8[] {
     return r.bytes();
 }
 
+/// What does the work of a shell character a command literal refuses, `null` for a character that is none.
+fn shellHelp(c: char): ?string {
+    return match (c) {
+        '|' | '&' | ';' | '<' | '>' => "no shell runs the command: `Command` pipes, redirects and runs one program after another; in quotes the character is an argument",
+        '*' | '?' => "no shell expands the pattern: `std.fs.glob` does; in quotes the character is an argument",
+        '~' => "no shell expands the home directory: `std.os.homeDir` gives it; in quotes the character is an argument",
+        '$' => "no shell expands variables: `std.os.env` reads one; in quotes the character is an argument",
+        _ => null,
+    };
+}
+
 /// A pattern literal's text, `re"…"` read as a raw string: what stands between the quotes. A text the
 /// engine the runtime matches with does not compile is reported where the pattern stops being one,
 /// at its place within the literal (the engine's offset counts bytes, the column characters).
@@ -140,6 +151,14 @@ fn patternValue(text: string, t: Token, errors: List<Diagnostic>): string {
         return pattern;
     };
     return pattern;
+}
+
+/// The words of a command literal, `` $`…` `` (01 D3a rule 3): each a run of text, escapes resolved, and holes — the
+/// source range of the expression, the line and the column it starts at. Blanks apart words, `"…"` and `'…'` keep
+/// them, and a shell character outside quotes is refused with what does its work.
+fn commandWords(text: string, t: Token, errors: List<Diagnostic>): Piece[][] {
+    let r = TextReader.new(text, t, errors);
+    return r.commandWords();
 }
 
 /// A character literal's character: exactly one, written or escaped (Lyric 5 §4.3).
@@ -204,6 +223,194 @@ class TextReader {
                 help = null,
             }
         );
+    }
+
+    /// Reports at character `k` of the literal, which stands on one line.
+    mut fn failChar(code: string, message: string, help: ?string, k: int): void {
+        let start = this.token.start + this.offset(k);
+        this.errors.push(
+            Diagnostic {
+                code = code,
+                message = message,
+                start = start,
+                end = this.token.start + this.offset(k + 1),
+                line = this.token.line,
+                column = this.token.column + k,
+                help = help,
+            }
+        );
+    }
+
+    /// The words of a command literal.
+    mut fn commandWords(): Piece[][] {
+        let words = List<Piece[]>.new();
+        // closed by a backtick no backslash takes
+        var to = this.cs.length();
+        var slashes = 0;
+        while (to - 2 - slashes >= 2 && this.at(to - 2 - slashes) == '\\') {
+            slashes += 1;
+        }
+        let closed = to > 2 && this.at(to - 1) == '`' && slashes % 2 == 0;
+        if (closed) {
+            to -= 1;
+        }
+        var pieces = List<Piece>.new();
+        let pending = StringBuilder.new();
+        var inWord = false;
+        // the word has quotes: a hole between them is part of a word, whatever its type
+        var quoted = false;
+        var mark = '\0';
+        var markAt = 0;
+        var k = 2;
+        while (k < to) {
+            let c = this.at(k);
+            if (mark == '\0' && (c == ' ' || c == '\t' || c == '\r')) {
+                if (inWord) {
+                    this.endWord(words, pieces, pending, quoted);
+                    pieces = List<Piece>.new();
+                    inWord = false;
+                    quoted = false;
+                }
+                k += 1;
+            } else if (mark == '\0' && (c == '"' || c == '\'')) {
+                mark = c;
+                markAt = k;
+                inWord = true;
+                quoted = true;
+                k += 1;
+            } else if (mark != '\0' && c == mark) {
+                mark = '\0';
+                k += 1;
+            } else if (c == '\\') {
+                let e = this.at(k + 1);
+                if (e == '"' || e == '\'' || e == '{' || e == '}' || e == '`' || e == '\\') {
+                    pending.appendChar(e);
+                } else {
+                    this.failChar(
+                        "LYS-LEX0007",
+                        f"'\\{e}' is no escape of a command literal",
+                        null,
+                        k
+                    );
+                }
+                inWord = true;
+                k += 2;
+            } else if (c == '{') {
+                let close = this.commandHole(k + 1, to);
+                if (close < 0) {
+                    // the lexer reported the literal as not closed
+                    return words.toArray();
+                }
+                if (close == k + 1) {
+                    this.failChar(
+                        "LYS-LEX0907",
+                        "a hole of a command literal holds an expression",
+                        null,
+                        k
+                    );
+                } else {
+                    if (pending.length() > 0) {
+                        pieces.push(Piece.Text(pending.toString()));
+                        pending.clear();
+                    }
+                    pieces.push(
+                        Piece.Hole(
+                            this.token.start + this.offset(k + 1),
+                            this.token.start + this.offset(close),
+                            this.token.line,
+                            this.token.column + k + 1,
+                            null
+                        )
+                    );
+                }
+                inWord = true;
+                k = close + 1;
+            } else if (c == '}') {
+                this.failChar(
+                    "LYS-LEX0907",
+                    "a '}' with no hole before it: write '\\}' for the character",
+                    null,
+                    k
+                );
+                k += 1;
+            } else if (mark == '\0' && shellHelp(c) != null) {
+                this.failChar(
+                    "LYS-LEX0906",
+                    f"'{c}' is a shell character, and no shell reads a command literal",
+                    shellHelp(c),
+                    k
+                );
+                inWord = true;
+                k += 1;
+            } else {
+                pending.appendChar(c);
+                inWord = true;
+                k += 1;
+            }
+        }
+        if (!closed) {
+            // reported by the lexer
+            return words.toArray();
+        }
+        if (mark != '\0') {
+            this.failChar(
+                "LYS-LEX0905",
+                f"the quote {mark} of the command literal is not closed",
+                null,
+                markAt
+            );
+        }
+        if (inWord) {
+            this.endWord(words, pieces, pending, quoted);
+        }
+        if (words.length() == 0) {
+            this.failChar("LYS-LEX0904", "a command literal holds no command", null, 0);
+        }
+        return words.toArray();
+    }
+
+    /// Ends the word being read: its text, or the empty text of a word that is only quotes. A hole alone between
+    /// quotes keeps an empty text beside it, which makes the word one of text.
+    mut fn endWord(
+        words: List<Piece[]>,
+        pieces: List<Piece>,
+        pending: StringBuilder,
+        quoted: bool
+    ): void {
+        if (pending.length() > 0 || pieces.length() == 0) {
+            pieces.push(Piece.Text(pending.toString()));
+            pending.clear();
+        } else if (quoted && pieces.length() == 1) {
+            match (pieces[0]) {
+                .Hole(_, _, _, _, _) => pieces.push(Piece.Text("")),
+                .Text(_) => { }
+            }
+        }
+        words.push(pieces.toArray());
+    }
+
+    /// The index of the `}` that closes a hole whose expression starts at `from`: strings and character literals in
+    /// it are skipped whole, braces in it counted; -1 where none closes it before `to`.
+    mut fn commandHole(from: int, to: int): int {
+        var depth = 0;
+        var k = from;
+        while (k < to) {
+            let c = this.at(k);
+            if (c == '"' || c == '\'') {
+                k = this.skipQuoted(k + 1, to, c);
+                continue;
+            }
+            if (c == '{') {
+                depth += 1;
+            } else if (c == '}') {
+                if (depth == 0) {
+                    return k;
+                }
+                depth -= 1;
+            }
+            k += 1;
+        }
+        return -1;
     }
 
     /// The pieces of a string literal, any of its prefixes.

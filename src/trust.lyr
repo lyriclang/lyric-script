@@ -1,0 +1,281 @@
+//! The trust list (design/v1, 01 S4): the scripts and folders a user trusts, each with the classes
+//! of rights it holds. It is a TOML file, `trust.toml`, in the user's configuration directory —
+//! `LYRIC_SCRIPT_CONFIG` where it is set, else `%APPDATA%\lyric-script` on Windows, else
+//! `$XDG_CONFIG_HOME/lyric-script` or `~/.config/lyric-script` —, one table per path:
+//!
+//! ```toml
+//! [trust."/home/me/bin/tool.lyrs"]
+//! classes = ["file", "net"]
+//! ```
+//!
+//! An entry is by path, not by content; a folder's entry covers every script below it.
+import std.collections { List };
+import std.fs { canonicalize, createDirAll, exists, metadata, readText, writeText };
+import std.os { Platform, env, homeDir, platform };
+import std.toml { TomlError, TomlTable, TomlValue, parse as parseToml };
+
+/// The list's file name, in the configuration directory.
+let trustName: string = "trust.toml";
+
+/// One entry: a canonical path and the classes it holds.
+struct Entry :: [Equatable] {
+    path: string,
+    classes: string[],
+}
+
+/// What reading the list gave: its entries, or why it does not read.
+struct ListRead {
+    entries: Entry[],
+    fault: ?string,
+}
+
+/// The configuration directory, `null` where there is no home to find it in.
+fn configRoot(): ?string {
+    let configured = env("LYRIC_SCRIPT_CONFIG");
+    if (configured != null && !configured.isEmpty()) {
+        return configured;
+    }
+    if (platform() == Platform.Windows) {
+        let roaming = env("APPDATA");
+        if (roaming != null && !roaming.isEmpty()) {
+            return f"{roaming}/lyric-script";
+        }
+        return null;
+    }
+    let xdg = env("XDG_CONFIG_HOME");
+    if (xdg != null && !xdg.isEmpty()) {
+        return f"{xdg}/lyric-script";
+    }
+    let home = homeDir();
+    if (home == null) {
+        return null;
+    }
+    return f"{home}/.config/lyric-script";
+}
+
+/// A path in the list's form: `/` between its parts, no trailing one, no `\\?\` prefix.
+fn normal(path: string): string {
+    var p = path.replace("\\", "/");
+    if (p.startsWith("//?/")) {
+        p = p[4..p.length()].toString();
+    }
+    while (p.length() > 1 && p.endsWith("/") && !p.endsWith(":/")) {
+        p = p[0..p.length() - 1].toString();
+    }
+    return p;
+}
+
+/// The canonical path of `path` in the list's form; `null` where there is nothing at it.
+fn canonicalPath(path: string): ?string {
+    let real = try canonicalize(path) catch (_) {
+        return null;
+    };
+    return normal(real);
+}
+
+/// Whether `path` names a folder.
+fn isFolder(path: string): bool {
+    let m = try metadata(path) catch (_) {
+        return false;
+    };
+    return m.isDir;
+}
+
+/// Reads the list's text.
+fn readList(text: string): ListRead {
+    let doc = try parseToml(text) catch (e: TomlError) {
+        return ListRead { entries = [], fault = f"the trust list is no TOML: {e.detail}" };
+    };
+    let root = match (doc) {
+        .Table(t) => t,
+        _ => {
+            return ListRead { entries = [], fault = "the trust list is no TOML table" };
+        }
+    };
+    let out = List<Entry>.new();
+    let section = root.get("trust");
+    if (section == null) {
+        return ListRead { entries = [], fault = null };
+    }
+    let table = match (section) {
+        .Table(t) => t,
+        _ => {
+            return ListRead { entries = [], fault = "'trust' is a table of paths" };
+        }
+    };
+    for ((path, value) in table.pairs()) {
+        let entry = match (value) {
+            .Table(t) => t,
+            _ => {
+                return ListRead { entries = [], fault = f"the entry '{path}' is a table" };
+            }
+        };
+        let names = List<string>.new();
+        match (entry.get("classes")) {
+            .Array(xs) => {
+                for (x in xs) {
+                    match (x) {
+                        .String(s) => names.push(s),
+                        _ => {
+                            return ListRead {
+                                entries = [],
+                                fault = f"the classes of '{path}' are strings",
+                            };
+                        }
+                    }
+                }
+            }
+            _ => {
+                return ListRead {
+                    entries = [],
+                    fault = f"the entry '{path}' has no 'classes' array",
+                };
+            }
+        }
+        out.push(Entry { path = normal(path), classes = names.toArray() });
+    }
+    return ListRead { entries = out.toArray(), fault = null };
+}
+
+/// The list's text for `entries`, in the order given.
+fn writeList(entries: Entry[]): string {
+    let paths = TomlTable.new();
+    for (e in entries) {
+        let classes = List<TomlValue>.new();
+        for (c in e.classes) {
+            classes.push(TomlValue.String(c));
+        }
+        let one = TomlTable.new();
+        one.set("classes", TomlValue.Array(classes));
+        paths.set(e.path, TomlValue.Table(one));
+    }
+    let root = TomlTable.new();
+    root.set("trust", TomlValue.Table(paths));
+    return "# The scripts and folders trusted with rights, written by lyric-script trust.\n"
+        + TomlValue.Table(root).show();
+}
+
+/// The classes the list gives the script at `path`: those of its own entry and of every folder
+/// above it.
+fn classesFor(entries: Entry[], path: string): string[] {
+    let script = normal(path);
+    let out = List<string>.new();
+    for (e in entries) {
+        let below = if (e.path.endsWith("/")) e.path else e.path + "/";
+        if (script == e.path || script.startsWith(below)) {
+            for (c in e.classes) {
+                out.push(c);
+            }
+        }
+    }
+    return unique(out.toArray());
+}
+
+/// `names` without a name twice, in the order first seen.
+fn unique(names: string[]): string[] {
+    let out = List<string>.new();
+    for (n in names) {
+        var seen = false;
+        for (o in out) {
+            if (o == n) {
+                seen = true;
+            }
+        }
+        if (!seen) {
+            out.push(n);
+        }
+    }
+    return out.toArray();
+}
+
+/// `names` once each, by name, so that one set of classes is one text.
+fn ordered(names: string[]): string[] {
+    let sorted = unique(names);
+    sorted[..].sortBy(
+        (a, b) => if (a < b) Ordering.Less else if (b < a) Ordering.Greater else Ordering.Equal
+    );
+    return sorted;
+}
+
+/// `entries` with `path` holding `classes` — added to those it held where `merge`, else instead.
+fn withEntry(entries: Entry[], path: string, classes: string[], merge: bool): Entry[] {
+    let at = normal(path);
+    let out = List<Entry>.new();
+    var found = false;
+    for (e in entries) {
+        if (e.path == at) {
+            found = true;
+            let all = List<string>.new();
+            if (merge) {
+                for (c in e.classes) {
+                    all.push(c);
+                }
+            }
+            for (c in classes) {
+                all.push(c);
+            }
+            out.push(Entry { path = at, classes = ordered(all.toArray()) });
+        } else {
+            out.push(e);
+        }
+    }
+    if (!found) {
+        out.push(Entry { path = at, classes = ordered(classes) });
+    }
+    return out.toArray();
+}
+
+/// `entries` without the entry of `path`; `null` where it has none.
+fn withoutEntry(entries: Entry[], path: string): ?Entry[] {
+    let at = normal(path);
+    let out = List<Entry>.new();
+    var found = false;
+    for (e in entries) {
+        if (e.path == at) {
+            found = true;
+        } else {
+            out.push(e);
+        }
+    }
+    return if (found) out.toArray() else null;
+}
+
+/// The user's list as the file holds it: no file is an empty list.
+fn load(): ListRead {
+    let root = configRoot();
+    if (root == null) {
+        return ListRead {
+            entries = [],
+            fault = "there is no configuration directory: set LYRIC_SCRIPT_CONFIG",
+        };
+    }
+    let file = f"{root}/{trustName}";
+    if (!exists(file)) {
+        return ListRead { entries = [], fault = null };
+    }
+    let text = try readText(file) catch (e) {
+        return ListRead { entries = [], fault = f"cannot read '{file}': {e.message()}" };
+    };
+    let r = readList(text);
+    let why = r.fault;
+    if (why != null) {
+        return ListRead { entries = [], fault = f"{file}: {why}" };
+    }
+    return r;
+}
+
+/// Writes the user's list; `null` where it is written, else why not.
+fn save(entries: Entry[]): ?string {
+    let root = configRoot();
+    if (root == null) {
+        return "there is no configuration directory: set LYRIC_SCRIPT_CONFIG";
+    }
+    let file = f"{root}/{trustName}";
+    try {
+        createDirAll(root);
+        writeText(file, writeList(entries));
+    } catch (e) {
+        return f"cannot write '{file}': {e.message()}";
+    }
+    return null;
+}

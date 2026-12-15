@@ -14,7 +14,18 @@ import lyric_script.compiler.codegen { generate, scriptEntry };
 import lyric_script.compiler.render { SourceLines, renderJson, renderSummary, renderText };
 import lyric_script.loader { LoadOptions, Loaded, loadProgram, packageRoot };
 import lyric_script.package { manifestName };
-import lyric_script.rights { allowed, classesOf, missing };
+import lyric_script.rights { allowed, answerOf, classesOf, commandLineHolds, decide, missing };
+import lyric_script.trust {
+    canonicalPath,
+    classesFor,
+    isFolder,
+    load,
+    normal,
+    ordered,
+    save,
+    withEntry,
+    withoutEntry,
+};
 import lyric_script.vm { bytecodeFormat };
 import lyric_script.vm.asm { AsmError, assemble };
 import lyric_script.vm.heap { ScriptString };
@@ -35,10 +46,15 @@ fn usage(): void {
     println("  --json     the diagnostics as JSON lines on standard output");
     println("  --offline  fetch nothing: a git dependency is read from the cache alone");
     println("  --locked   take lyric-script.lock as it is, and write nothing");
-    println("  --allow R  allow rights, between commas: file, net, process, os, native");
+    println("  --allow R  allow rights, between commas: file, net, process, os, native, clock");
     println("  -A         allow every right");
     println("  update [PACKAGE…]  read the git dependencies anew and write the lock");
     println("  lock FILE  write a script's lock beside it, FILE.lock");
+    println(
+        "  trust PATH [--allow R]  trust a script or a folder with rights (no --allow: its own)"
+    );
+    println("  trust --list            print the trust list");
+    println("  trust --revoke PATH     take a path off the trust list");
     println("  version    print the version (also --version)");
     println("  help       print this text (also --help)");
     println("  asm FILE   run a .lyrsasm file's 'main' (bytecode in its text form)");
@@ -69,6 +85,9 @@ fn main(): int {
             return 2;
         }
         return lockScript(given[2]);
+    }
+    if (command == "trust") {
+        return trust(given);
     }
     if (command == "clean" && given.length() == 2) {
         let dir = clean();
@@ -126,7 +145,7 @@ fn grantOf(o: Options, file: string): Grant {
     for (a in o.rest) {
         argv.push(a);
     }
-    return Grant { allow = o.allow, all = o.all, argv = argv.toArray() };
+    return Grant { allow = o.allow, all = o.all, argv = argv.toArray(), script = file };
 }
 
 /// How the options read a program.
@@ -247,7 +266,7 @@ fn options(given: string[], from: int, file: ?string, takesArguments: bool): Opt
             let named = allowed(list);
             if (named == null) {
                 eprintln(
-                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native"
+                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native, clock"
                 );
                 eprintln("  = help: lyric-script run --allow file,net script.lyrs");
                 return Options { file = null, json = json, fault = 2 };
@@ -342,32 +361,44 @@ struct Grant {
     all: bool,
     /// The script's name and what follows it on the command line (14 rule 4).
     argv: string[],
+    /// The script's path, which the trust list is read for.
+    script: string,
 }
 
-/// Runs a module once the rights its imports ask for are given (01 S1, S4): what the run was not
-/// given is asked for once before the start where stdin and stderr are a terminal; else every
-/// missing right is reported at once, with the import that asks (`LYS-CAP0001`), exit 2.
+/// Runs a module once the rights its imports ask for are held (01 S1, S4): what the run was not
+/// given and no trust entry covers is asked for once before the start where stdin and stderr are
+/// a terminal; else every missing right is reported at once, with the import that asks
+/// (`LYS-CAP0001`), exit 2. A run from the command line holds the clock without being given it.
 fn runModule(module: Module, grant: Grant): int {
-    let lacking = missing(module.rights, grant.allow, grant.all);
-    if (lacking.length() > 0) {
-        if (isTerminal(StdStream.Stdin) && isTerminal(StdStream.Stderr)) {
-            eprintln("the script asks for rights it was not given:");
-            for (u in lacking) {
-                eprintln(f"  {u.right}: import {u.module} ({u.path}:{u.line})");
-            }
-            eprintln("allow them for this run? [y/N]");
-            var answer: ?string = null;
-            try {
-                answer = stdin().readLine();
-            } catch (_) {
-                answer = null;
-            }
-            let said = answer;
-            let yes = said != null && (said.trim() == "y" || said.trim() == "yes");
-            if (!yes) {
-                return 2;
-            }
-        } else {
+    if (missing(module.rights, grant.allow, grant.all, commandLineHolds).length() > 0) {
+        let code = settleRights(module, grant);
+        if (code != 0) {
+            return code;
+        }
+    }
+    return finishScript(execute(module, scriptEntry, [], -1, grant.argv));
+}
+
+/// Decides on the rights a run lacks: 0 where it may start, else the exit code that ends it.
+fn settleRights(module: Module, grant: Grant): int {
+    let listed = load();
+    let unusable = listed.fault;
+    if (unusable != null) {
+        eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {unusable}");
+        return 2;
+    }
+    let script = canonicalPath(grant.script);
+    var held: string[] = [];
+    if (script != null) {
+        held = classesFor(listed.entries, script);
+    }
+    let terminal = isTerminal(StdStream.Stdin) && isTerminal(StdStream.Stderr);
+    let verdict = decide(module.rights, grant.allow, grant.all, commandLineHolds, held, terminal);
+    match (verdict) {
+        .Run => {
+            return 0;
+        }
+        .Refuse(lacking) => {
             for (u in lacking) {
                 eprintln(
                     f"error[LYS-CAP0001]: the right '{u.right}' was not given: import {u.module} ({u.path}:{u.line})"
@@ -377,8 +408,46 @@ fn runModule(module: Module, grant: Grant): int {
             eprintln(f"  = help: lyric-script run --allow {names} …, or -A for every right");
             return 2;
         }
+        .Ask(lacking) => {
+            if (held.length() > 0) {
+                eprintln("the script asks for further rights:");
+            } else {
+                eprintln("the script asks for rights it was not given:");
+            }
+            for (u in lacking) {
+                eprintln(f"  {u.right}: import {u.module} ({u.path}:{u.line})");
+            }
+            eprintln("allow them? j = this run, i = always (trust this script), N = no [j/i/N]");
+            var line: ?string = null;
+            try {
+                line = stdin().readLine();
+            } catch (_) {
+                line = null;
+            }
+            match (answerOf(line)) {
+                .No => {
+                    return 2;
+                }
+                .Once => {
+                    return 0;
+                }
+                .Always => {
+                    if (script == null) {
+                        eprintln(
+                            "warning: the script's path cannot be resolved: allowed for this run only"
+                        );
+                        return 0;
+                    }
+                    let fault = save(withEntry(listed.entries, script, classesOf(lacking), true));
+                    if (fault != null) {
+                        eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {fault}");
+                        return 2;
+                    }
+                    return 0;
+                }
+            }
+        }
     }
-    return finishScript(execute(module, scriptEntry, [], -1, grant.argv));
 }
 
 /// The exit code of a script: what its `fn main(): int` returns (07 Top, V1 M7), else as `finish`
@@ -602,4 +671,136 @@ fn runAsm(path: string): int {
         _ => { }
     }
     return finish(outcome);
+}
+
+/// `lyric-script trust PATH [--allow R]`, `trust --list`, `trust --revoke PATH` (01 S4): the
+/// user's trust list. An entry for a script without `--allow` holds the classes its imports ask
+/// for; one for a folder needs `--allow`.
+fn trust(given: string[]): int {
+    var path: ?string = null;
+    var list = false;
+    var revoke = false;
+    var named: ?string[] = null;
+    var k = 2;
+    while (k < given.length()) {
+        let a = given[k];
+        if (a == "--list") {
+            list = true;
+        } else if (a == "--revoke") {
+            revoke = true;
+        } else if (a == "--allow" || a.startsWith("--allow=")) {
+            var words = "";
+            if (a == "--allow") {
+                k += 1;
+                words = if (k < given.length()) given[k] else "";
+            } else {
+                words = a[8..a.length()].toString();
+            }
+            named = allowed(words);
+            if (named == null) {
+                eprintln(
+                    f"error[LYS-CLI0007]: '{words}' names no rights: file, net, process, os, native, clock"
+                );
+                eprintln("  = help: lyric-script trust tool.lyrs --allow file,net");
+                return 2;
+            }
+        } else if (a.startsWith("-")) {
+            eprintln(f"error[LYS-CLI0004]: unknown option '{a}'");
+            eprintln("  = help: lyric-script help lists the options");
+            return 2;
+        } else if (path == null) {
+            path = a;
+        } else {
+            eprintln(f"error[LYS-CLI0008]: 'trust' takes one path, not '{path}' and '{a}'");
+            return 2;
+        }
+        k += 1;
+    }
+    if (list && (revoke || path != null || named != null)) {
+        eprintln("error[LYS-CLI0008]: 'trust --list' takes nothing more");
+        return 2;
+    }
+    if (revoke && (path == null || named != null)) {
+        eprintln("error[LYS-CLI0008]: 'trust --revoke' takes one path and nothing more");
+        eprintln("  = help: lyric-script trust --revoke tool.lyrs");
+        return 2;
+    }
+    if (!list && path == null) {
+        eprintln("error[LYS-CLI0008]: 'trust' takes a path, --list or --revoke PATH");
+        eprintln("  = help: lyric-script trust tool.lyrs --allow file,net");
+        return 2;
+    }
+    let listed = load();
+    let unusable = listed.fault;
+    if (unusable != null) {
+        eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {unusable}");
+        return 2;
+    }
+    if (list) {
+        for (e in listed.entries) {
+            let held = if (e.classes.length() == 0) "-" else e.classes.join(",");
+            println(f"{held}  {e.path}");
+        }
+        return 0;
+    }
+    let target = path ?? "";
+    let real = canonicalPath(target);
+    // a revoked path need not be there any more
+    let at = real ?? normal(target);
+    if (revoke) {
+        let rest = withoutEntry(listed.entries, at);
+        if (rest == null) {
+            eprintln(f"error[LYS-CLI0009]: '{at}' is no entry of the trust list");
+            return 2;
+        }
+        let fault = save(rest);
+        if (fault != null) {
+            eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {fault}");
+            return 2;
+        }
+        println(f"revoked {at}");
+        return 0;
+    }
+    if (real == null) {
+        eprintln(f"error[LYS-CLI0003]: cannot read '{target}': nothing is there");
+        return 2;
+    }
+    var classes: string[] = [];
+    if (named != null) {
+        classes = named;
+    } else if (isFolder(at)) {
+        eprintln(
+            f"error[LYS-CLI0008]: a folder is trusted with --allow: '{target}' asks for nothing itself"
+        );
+        eprintln(f"  = help: lyric-script trust {target} --allow file,net");
+        return 2;
+    } else {
+        // the script's own: what its imports ask for, the clock apart, which a run holds
+        let text = readScript(target);
+        if (text == null) {
+            return 2;
+        }
+        let loaded = loadProgram(target, text, LoadOptions { });
+        let compiled = compile(loaded, false);
+        let module = compiled.module;
+        if (module == null) {
+            return if (loaded.exit != 0) loaded.exit else 1;
+        }
+        let asked = List<string>.new();
+        for (c in classesOf(module.rights)) {
+            if (c != "clock") {
+                asked.push(c);
+            }
+        }
+        classes = asked.toArray();
+    }
+    classes = ordered(classes);
+    let fault = save(withEntry(listed.entries, at, classes, false));
+    if (fault != null) {
+        eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {fault}");
+        return 2;
+    }
+    let shown = if (classes.length() == 0) "-" else classes.join(",");
+    println(f"trusted {at}: {shown}");
+    return 0;
 }

@@ -3,7 +3,7 @@
 //! write end at a cancel, as Lyric 5's do.
 
 import std.io { Reader, Writer }
-import std.os { Signal }
+import std.os { Platform, Signal, env, platform }
 
 private fn childNew(): Any = __process_child()
 private fn childSpawn(
@@ -22,6 +22,7 @@ private fn pipeWrite(child: Any, from: Any): int = __process_write(child, from)
 private fn pipeClose(which: int, child: Any): int = __process_close(which, child)
 private fn childWait(holder: string[], child: Any): int = __process_wait(holder, child)
 private fn childSignal(kind: int, number: int, child: Any): int = __process_signal(kind, number, child)
+private fn fileLook(path: string): int = __fs_metadata([""], path)
 
 /// What a child's standard stream is connected to: the parent's, a pipe to the parent, or nothing.
 enum Stdio {
@@ -43,7 +44,9 @@ struct Command {
 
     /// Starts the process. `NotFound` for a program that is not there, `PermissionDenied` for one that may not run,
     /// each with the program as the path; `InvalidInput` for a variable's name that is empty or holds `=`, or a NUL
-    /// in the program, an argument, a variable or the directory.
+    /// in the program, an argument, a variable or the directory. On Windows the program is looked up through `PATH`
+    /// and `PATHEXT`, and a `.cmd` or `.bat` file runs through `cmd.exe /d /s /c` (12 rule 27): an argument that
+    /// cannot be given to it safely — a quote, a line end, or a command line too long for it — is `InvalidInput`.
     fn spawn(): Child throws IoError = this.start(this.stdin, this.stdout, this.stderr)
 
     /// Starts the child with no input and both other streams piped, takes the two to their ends at once, and waits.
@@ -77,15 +80,27 @@ struct Command {
     }
 
     private fn start(i: Stdio, o: Stdio, e: Stdio): Child throws IoError {
-        nulFree(this.program)
+        var program = this.program
+        var argv = this.args
+        var variables = this.env
+        if (platform() == Platform.Windows) {
+            if (let file = batchFile(this.program)) {
+                // cmd.exe takes its line from a variable of ours: the system's command-line quoting would put a
+                // backslash before each quote of the line, which cmd.exe does not read as an escape
+                variables = this.env + [(batchLineName, batchLine(this.program, file, this.args))]
+                program = env("ComSpec") ?? "cmd.exe"
+                argv = ["/d", "/s", "/c", "%" + batchLineName + "%"]
+            }
+        }
+        nulFree(program)
         var args = ""
-        for (a in this.args) {
+        for (a in argv) {
             nulFree(a)
             args = args + a + "\0"
         }
         var names = ""
         var values = ""
-        for ((name, value) in this.env) {
+        for ((name, value) in variables) {
             if (name.isEmpty() || name.contains("=")) {
                 throw IoError { kind = IoErrorKind.InvalidInput, path = this.program, detail = f"a variable named '{name}'" }
             }
@@ -98,7 +113,7 @@ struct Command {
         nulFree(cwd)
         let child = childNew()
         let modes = modeOf(i) | (modeOf(o) << 2) | (modeOf(e) << 4)
-        let n = childSpawn(modes, this.args.length(), this.env.length(), child, this.program, args, names, values, cwd)
+        let n = childSpawn(modes, argv.length(), variables.length(), child, program, args, names, values, cwd)
         if (n < 0) {
             throw __ioFailure(n, this.program, "started")
         }
@@ -109,6 +124,109 @@ struct Command {
             stderr = if (e == Stdio.Piped) PipeReader { handle = child, which = 2 } else null,
         }
     }
+}
+
+/// The variable that carries the line `cmd.exe` runs.
+private let batchLineName: string = "LYRIC_SCRIPT_BATCH_LINE"
+
+/// The longest line `cmd.exe` takes, with room to spare.
+private let batchLineLimit: int = 8000
+
+private fn isBatchName(name: string): bool {
+    let lower = name.toLower()
+    return lower.endsWith(".cmd") || lower.endsWith(".bat")
+}
+
+private fn hasDirectory(name: string): bool = name.contains("/") || name.contains("\\") || name.contains(":")
+
+private fn isFileAt(path: string): bool {
+    let n = fileLook(path)
+    return n >= 0 && n & 1 != 0
+}
+
+/// The batch file a program names on Windows, `null` where it names another kind of program: a name that ends in
+/// `.cmd` or `.bat` is one; a name is looked up in the directories of `PATH` with each extension of `PATHEXT`, as
+/// the shell does, and the first file found says. The working directory is not searched.
+private fn batchFile(program: string): ?string {
+    if (program.isEmpty()) {
+        return null
+    }
+    let extensions: string[] = []
+    for (x in (env("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD").split(";")) {
+        if (!x.isEmpty()) {
+            extensions.push(x.toLower())
+        }
+    }
+    let names: string[] = []
+    let lower = program.toLower()
+    var known = false
+    for (x in extensions) {
+        known = known || lower.endsWith(x)
+    }
+    if (known) {
+        names.push(program)
+    }
+    for (x in extensions) {
+        names.push(program + x)
+    }
+    if (hasDirectory(program)) {
+        for (n in names) {
+            if (isFileAt(n)) {
+                return if (isBatchName(n)) n else null
+            }
+        }
+        return if (isBatchName(program) && isFileAt(program)) program else null
+    }
+    for (dir in (env("PATH") ?? "").split(";")) {
+        let d = dir.trim().trimMatches("\"")
+        if (d.isEmpty()) {
+            continue
+        }
+        for (n in names) {
+            let file = (if (d.endsWith("\\") || d.endsWith("/")) d else d + "\\") + n
+            if (isFileAt(file)) {
+                return if (isBatchName(file)) file else null
+            }
+        }
+    }
+    // a name that says it is a batch file and is on no path: the shell finds it in the working directory
+    return if (isBatchName(program) && isFileAt(program)) program else null
+}
+
+/// The line `cmd.exe /d /s /c` runs for a batch file and its arguments: each in quotes, a run of backslashes before
+/// the closing quote doubled, as the batch's program reads them back. The line is no part of the command line of
+/// `cmd.exe`, so it reads nothing in an argument — `%`, `^`, `&`, `|`, `<`, `>`. An argument that no quotes can hold,
+/// one with a quote or a line end, is `InvalidInput`, and so is a line `cmd.exe` would cut.
+private fn batchLine(program: string, file: string, args: string[]): string throws IoError {
+    var line = batchPart(program, file)
+    for (a in args) {
+        line = line + " " + batchPart(program, a)
+    }
+    if (line.length() > batchLineLimit) {
+        throw IoError {
+            kind = IoErrorKind.InvalidInput,
+            path = program,
+            detail = "the command line is too long for cmd.exe",
+        }
+    }
+    return line
+}
+
+private fn batchPart(program: string, part: string): string throws IoError {
+    if (part.contains("\"") || part.contains("\n") || part.contains("\r")) {
+        throw IoError {
+            kind = IoErrorKind.InvalidInput,
+            path = program,
+            detail = "an argument with a quote or a line end cannot be given to a batch file safely",
+        }
+    }
+    var doubled = ""
+    var k = part.length()
+    while (k > 0 && part[k - 1..k] == "\\") {
+        doubled = doubled + "\\"
+        k -= 1
+    }
+    return "\"" + part + doubled + "\""
 }
 
 private fn nulFree(part: string): void throws IoError {
@@ -210,6 +328,81 @@ struct Output {
     status: ExitStatus
     stdout: Bytes
     stderr: Bytes
+}
+
+/// What a command literal throws for a child that ended with another code than 0, or by a signal (12 rule 40): the
+/// program, as the literal's first word named it, and how it ended. The child's output is no part of it.
+struct ProcessError :: Error {
+    program: string
+    code: ?int
+    signal: ?Signal
+
+    fn message(): string {
+        if (let s = this.signal) {
+            return f"{this.program} was ended by {signalName(s)}"
+        }
+        return f"{this.program} exited with code {this.code ?? -1}"
+    }
+}
+
+private fn signalName(s: Signal): string = match (s) {
+    .Interrupt => "the signal Interrupt",
+    .Terminate => "the signal Terminate",
+    .Hangup => "the signal Hangup",
+    .Quit => "the signal Quit",
+    .User1 => "the signal User1",
+    .User2 => "the signal User2",
+    .WindowChange => "the signal WindowChange",
+    .Other(n) => f"signal {n}",
+}
+
+/// The words of a command literal as one program and its arguments: each word is a list, the elements of a list hole
+/// each an argument.
+private fn commandOf(words: string[][]): Command {
+    let all: string[] = []
+    for (w in words) {
+        for (a in w) {
+            all.push(a)
+        }
+    }
+    let rest: string[] = []
+    var k = 1
+    while (k < all.length()) {
+        rest.push(all[k])
+        k += 1
+    }
+    return Command { program = all[0], args = rest }
+}
+
+private fn commandEnded(command: Command, status: ExitStatus): void throws ProcessError {
+    if (!status.success()) {
+        throw ProcessError { program = command.program, code = status.code(), signal = status.signal() }
+    }
+}
+
+/// A command literal whose value is used (08 rule 7): the child's output, less one last line end; its errors and its
+/// input are the script's.
+private fn __commandOutput(words: string[][]): string throws [IoError, ProcessError, Cancelled] {
+    let command = commandOf(words)
+    let child = (command with { stdout = Stdio.Piped }).spawn()
+    let out = child.stdout ?? unreachable("piped")
+    let bytes = out.readToEnd()
+    out.close()
+    commandEnded(command, child.wait())
+    let text = string.fromUtf8Lossy(bytes)
+    if (text.endsWith("\r\n")) {
+        return text[..text.length() - 2]
+    }
+    if (text.endsWith("\n")) {
+        return text[..text.length() - 1]
+    }
+    return text
+}
+
+/// A command literal that stands as a statement: all three streams are the script's.
+private fn __commandStatement(words: string[][]): void throws [IoError, ProcessError, Cancelled] {
+    let command = commandOf(words)
+    commandEnded(command, command.status())
 }
 
 /// The parent's end of a child's output (1) or errors (2): a `Reader` whose read waits until bytes come, 0 once

@@ -245,6 +245,24 @@ class ModuleNames {
     modules: Map<string, int>,
 }
 
+/// What the imports of one block bind (Lyric 5 04 §4 rule 1b): names to keys, modules by name,
+/// and what each of them is, to warn of the unused when the block ends.
+class BlockImports {
+    names: Map<string, string>,
+    modules: Map<string, int>,
+    uses: Map<string, ImportUse>,
+    order: List<ImportUse>,
+
+    static fn new(): BlockImports {
+        return BlockImports {
+            names = Map<string, string>.new(),
+            modules = Map<string, int>.new(),
+            uses = Map<string, ImportUse>.new(),
+            order = List<ImportUse>.new(),
+        };
+    }
+}
+
 /// What an import binds under a name, where, and whether anything used it.
 class ImportUse {
     name: string,
@@ -298,6 +316,8 @@ class Scope {
     // the locals and the script's globals a condition has narrowed here: what they hold
     narrowed: Map<int, Ty>,
     narrowedGlobals: Map<int, Ty>,
+    // what an `import` in this block binds, for the block alone (Lyric 5 04 §4 rule 1b)
+    var imports: ?BlockImports = null,
 
     static fn new(): Scope {
         return Scope {
@@ -468,6 +488,10 @@ class Checker {
     // the same, in the order they were written: the map's own order changes from run to run
     var importOrder: List<ImportUse> = List<ImportUse>.new(),
     var imported: List<ImportCheck> = List<ImportCheck>.new(),
+    // how many blocks being checked hold an import of their own; the imports of a block already
+    // warned of as unused, by place
+    var blockImportScopes: int = 0,
+    var warnedImports: Set<string> = Set<string>.new(),
     // the keys of what is `private`: its file's alone (02 V)
     var privateKeys: Set<string> = Set<string>.new(),
     // the module bindings kept to their file or their package, by `file:offset` of their `let`
@@ -873,6 +897,27 @@ class Checker {
 
     /// The module a qualified or aliased import binds under `name` here; `null` for none.
     mut fn moduleNamed(name: string): ?int {
+        if (this.blockImportScopes > 0) {
+            var c: ?FnCtx = this.ctx;
+            while (c != null) {
+                var k = c.scopes.length() - 1;
+                while (k >= 0) {
+                    let frame = c.scopes[k].imports;
+                    if (frame != null) {
+                        let hit = frame.modules.get(name);
+                        if (hit != null) {
+                            let use = frame.uses.get(name);
+                            if (use != null) {
+                                use.used = true;
+                            }
+                            return hit;
+                        }
+                    }
+                    k -= 1;
+                }
+                c = c.outer;
+            }
+        }
         let aliases = this.modAliases.get(this.mod);
         if (aliases == null) {
             return null;
@@ -885,6 +930,31 @@ class Checker {
             }
         }
         return target;
+    }
+
+    /// What `name` is where a block of the code being checked imports it, from the innermost
+    /// block out: the key of what it names; `null` where none does.
+    mut fn blockName(name: string): ?string {
+        var c: ?FnCtx = this.ctx;
+        while (c != null) {
+            var k = c.scopes.length() - 1;
+            while (k >= 0) {
+                let frame = c.scopes[k].imports;
+                if (frame != null) {
+                    let hit = frame.names.get(name);
+                    if (hit != null) {
+                        let use = frame.uses.get(name);
+                        if (use != null) {
+                            use.used = true;
+                        }
+                        return hit;
+                    }
+                }
+                k -= 1;
+            }
+            c = c.outer;
+        }
+        return null;
     }
 
     /// The key of what module `target` offers under `name`: its declaration's, or what it passes
@@ -905,10 +975,10 @@ class Checker {
 
     /// An import (Lyric 5 04 §4 rules 1–2): a selective one's names into the module's view, a
     /// qualified or aliased one's module under its name; `pub` passes them on. A grouped import
-    /// is each of its leaves.
-    mut fn bindImport(im: ImportDecl): void {
+    /// is each of its leaves. With `frame`, an import of a block: what it binds is the block's.
+    mut fn bindImport(im: ImportDecl, frame: ?BlockImports = null): void {
         for (x in importsOf(im)) {
-            this.bindOne(x);
+            this.bindOne(x, frame);
         }
     }
 
@@ -918,9 +988,19 @@ class Checker {
         return name == "std.collections" || this.modByName.containsKey(name);
     }
 
-    /// A module bound under `bound`, at `at`, in the module's own view.
-    mut fn bindModule(bound: string, at: Span, isPub: bool, target: int): void {
-        if (!this.noteImport(bound, at, isPub)) {
+    /// A module bound under `bound`, at `at`: the module's own view, or the block's.
+    mut fn bindModule(
+        bound: string,
+        at: Span,
+        isPub: bool,
+        target: int,
+        frame: ?BlockImports
+    ): void {
+        if (!this.noteImport(bound, at, isPub, frame)) {
+            return;
+        }
+        if (frame != null) {
+            frame.modules.insert(bound, target);
             return;
         }
         this.notASubmodule(bound, at);
@@ -931,7 +1011,16 @@ class Checker {
         this.modAliases.insert(this.mod, aliases);
     }
 
-    mut fn bindOne(written: ImportDecl): void {
+    /// A name bound to `key`, at `at`: the module's own view, or the block's.
+    mut fn bindName(bound: string, key: string, frame: ?BlockImports): void {
+        if (frame != null) {
+            frame.names.insert(bound, key);
+        } else {
+            this.viewOf(this.mod).insert(bound, key);
+        }
+    }
+
+    mut fn bindOne(written: ImportDecl, frame: ?BlockImports): void {
         var im = written;
         if (im.leaf) {
             // a leaf is the module its whole path names, or else a name of the module before its
@@ -986,9 +1075,11 @@ class Checker {
                     );
                 } else if (let alias = it.alias) {
                     // under a name of its own: the prelude's declaration, whose key is its name
-                    if (this.noteImport(alias, it.span, im.isPub)) {
-                        this.viewOf(this.mod).insert(alias, it.name);
-                        this.notASubmodule(alias, it.span);
+                    if (this.noteImport(alias, it.span, im.isPub, frame)) {
+                        this.bindName(alias, it.name, frame);
+                        if (frame == null) {
+                            this.notASubmodule(alias, it.span);
+                        }
                     }
                 }
             }
@@ -1008,7 +1099,7 @@ class Checker {
                     for (it in im.items) {
                         let sub = this.modByName.get(f"{path}.{it.name}");
                         if (sub != null) {
-                            this.bindModule(it.alias ?? it.name, it.span, im.isPub, sub);
+                            this.bindModule(it.alias ?? it.name, it.span, im.isPub, sub, frame);
                         } else {
                             this.error(
                                 "LYS-RES0003",
@@ -1028,35 +1119,39 @@ class Checker {
                 // a module of the module's folder: the item names it, `import app { util }`
                 let sub = this.modByName.get(f"{path}.{it.name}");
                 if (sub != null) {
-                    this.bindModule(it.alias ?? it.name, it.span, im.isPub, sub);
+                    this.bindModule(it.alias ?? it.name, it.span, im.isPub, sub, frame);
                     continue;
                 }
                 // the prelude's since `readLine()` throws them (12 rule 19), and what the prelude has
                 // of the console (rule 20): as with std.collections
                 if (path == "std.io" && preludesOfStdIo(it.name)) {
                     if (let alias = it.alias) {
-                        if (this.noteImport(alias, it.span, im.isPub)) {
-                            this.viewOf(this.mod).insert(alias, it.name);
-                            this.notASubmodule(alias, it.span);
+                        if (this.noteImport(alias, it.span, im.isPub, frame)) {
+                            this.bindName(alias, it.name, frame);
+                            if (frame == null) {
+                                this.notASubmodule(alias, it.span);
+                            }
                         }
                     }
                     continue;
                 }
                 let key = this.exportKey(target, it.name);
                 let bound = it.alias ?? it.name;
-                if (!this.noteImport(bound, it.span, im.isPub)) {
+                if (!this.noteImport(bound, it.span, im.isPub, frame)) {
                     continue;
                 }
                 // a declaration of the module's own keeps its name
                 let own = this.viewOf(this.mod).get(bound);
-                if (own == null || own != this.declKey(bound)) {
-                    this.viewOf(this.mod).insert(bound, key);
+                if (frame != null || own == null || own != this.declKey(bound)) {
+                    this.bindName(bound, key, frame);
                 }
                 if (this.inPrelude(bound)) {
                     this.hidesPrelude(bound, it.span);
                 }
-                this.notASubmodule(bound, it.span);
-                if (im.isPub) {
+                if (frame == null) {
+                    this.notASubmodule(bound, it.span);
+                }
+                if (im.isPub && frame == null) {
                     this.reexports.insert(this.declKey(bound), key);
                 }
                 let check = ImportCheck {
@@ -1068,11 +1163,22 @@ class Checker {
                     target = target,
                     at = it.span,
                 };
-                this.imported.push(check);
+                if (frame != null) {
+                    // every declaration is known by the time a body is checked
+                    this.verifyImport(check, frame);
+                } else {
+                    this.imported.push(check);
+                }
             }
             return;
         }
-        this.bindModule(im.alias ?? im.path[im.path.length() - 1], im.span, im.isPub, target);
+        this.bindModule(
+            im.alias ?? im.path[im.path.length() - 1],
+            im.span,
+            im.isPub,
+            target,
+            frame
+        );
     }
 
     /// What the selective imports name: a declaration of the module (`LYS-RES0004`) its file does
@@ -1089,13 +1195,13 @@ class Checker {
             }
         }
         for (c in this.imported) {
-            this.verifyImport(c);
+            this.verifyImport(c, null);
         }
     }
 
     /// A selective import's name: a declaration of its module (`LYS-RES0004`) that module does not
     /// keep to itself (`LYS-RES0009`).
-    mut fn verifyImport(c: ImportCheck): void {
+    mut fn verifyImport(c: ImportCheck, frame: ?BlockImports): void {
         let known = this.typeIndex.containsKey(c.key)
             || this.fnByName.containsKey(c.key)
             || this.globalIndex.containsKey(c.key)
@@ -1109,16 +1215,56 @@ class Checker {
         }
         if (wrong) {
             // an import said to be wrong is not also said to be unused
-            let use = this.importUses.get(f"{c.from}:{c.bound}");
+            let use = if (frame != null) frame.uses.get(c.bound)
+                else this.importUses.get(f"{c.from}:{c.bound}");
             if (use != null) {
                 use.used = true;
             }
         }
     }
 
+    /// An import in a block (Lyric 5 04 §4 rule 1b): what it binds holds from here to the block's
+    /// end, over what the module and the blocks around it bind.
+    mut fn blockImport(im: ImportDecl): void {
+        let last = this.ctx.scopes.length() - 1;
+        if (last < 0) {
+            return;
+        }
+        var frame = this.ctx.scopes[last].imports;
+        if (frame == null) {
+            frame = BlockImports.new();
+            this.ctx.scopes[last].imports = frame;
+            this.blockImportScopes += 1;
+        }
+        this.bindImport(im, frame);
+    }
+
+    /// The end of a block that imported: what no name used is warned of, once (`LYS-SEM0072`).
+    mut fn endBlockImports(frame: BlockImports): void {
+        this.blockImportScopes -= 1;
+        for (use in frame.order) {
+            let place = f"{use.at.file}:{use.at.start}";
+            if (!use.used && !this.ctx.fixing && !this.warnedImports.contains(place)) {
+                this.warnedImports.insert(place);
+                this.warn("LYS-SEM0072", f"the import '{use.name}' is never used", use.at);
+            }
+        }
+    }
+
     /// An import that binds `bound`: unused until a name reads it, unless it passes the name on.
-    /// `false` where an import of the module binds the name already (`LYS-RES0001`).
-    mut fn noteImport(bound: string, at: Span, isPub: bool): bool {
+    /// `false` where an import of the module, or of the block, binds the name already
+    /// (`LYS-RES0001`).
+    mut fn noteImport(bound: string, at: Span, isPub: bool, frame: ?BlockImports = null): bool {
+        if (frame != null) {
+            if (frame.uses.containsKey(bound)) {
+                this.error("LYS-RES0001", f"'{bound}' is imported twice in this block", at);
+                return false;
+            }
+            let use = ImportUse { name = bound, mod = this.mod, at = at };
+            frame.uses.insert(bound, use);
+            frame.order.push(use);
+            return true;
+        }
         let slot = f"{this.mod}:{bound}";
         if (this.importUses.containsKey(slot)) {
             this.error("LYS-RES0001", f"'{bound}' is imported twice in this module", at);
@@ -1153,6 +1299,12 @@ class Checker {
     /// imports, the name itself for the prelude's and the builtins'. An imported module does not
     /// see the entry's names unimported.
     mut fn q(name: string): string {
+        if (this.blockImportScopes > 0) {
+            let imported = this.blockName(name);
+            if (imported != null) {
+                return imported;
+            }
+        }
         let view = this.modScopes.get(this.mod);
         if (view != null) {
             let key = view.names.get(name);
@@ -6692,6 +6844,7 @@ class Checker {
         for (s in this.stmtList(stmts.toArray())) {
             body.push(s);
         }
+        this.endCtxImports();
         let info = this.functions[index];
         // `fn main` of an entry without statements is its entry, after its bindings (07 Top)
         let start = this.entryMain(body);
@@ -8997,6 +9150,22 @@ class Checker {
     }
 
     mut fn fnBody(k: int, decl: FnDecl): TStmt[] {
+        let body = this.fnBodyOf(k, decl);
+        this.endCtxImports();
+        return body;
+    }
+
+    /// The imports of the body's own statements end with the function: what none used is warned.
+    mut fn endCtxImports(): void {
+        for (scope in this.ctx.scopes) {
+            if (let frame = scope.imports) {
+                scope.imports = null;
+                this.endBlockImports(frame);
+            }
+        }
+    }
+
+    mut fn fnBodyOf(k: int, decl: FnDecl): TStmt[] {
         let info = this.functions[k];
         let body = List<TStmt>.new();
         match (decl.body) {
@@ -9325,7 +9494,12 @@ class Checker {
     }
 
     mut fn popScope(): void {
-        this.ctx.scopes.pop();
+        let ended = this.ctx.scopes.pop();
+        if (ended != null) {
+            if (let frame = ended.imports) {
+                this.endBlockImports(frame);
+            }
+        }
     }
 
     mut fn block(b: Block): TStmt[] {
@@ -9361,6 +9535,10 @@ class Checker {
 
     mut fn stmtOf(s: Stmt): TStmt {
         return match (s) {
+            .Import(im) => {
+                this.blockImport(im);
+                TStmt.Block([], im.span.line)
+            }
             .Throw(value, at) => TStmt.Expr(this.throwOf(value), at.line),
             .Try(body, clauses, at) => this.tryStmt(body, clauses, at),
             .Expr(e, at) => this.exprStmt(e, at),
@@ -18087,6 +18265,7 @@ class Checker {
             this.lastYields = this.ctx.yields ?? Ty.Void;
             this.lastReturns = if (gen.inferR) this.ctx.returns else resultTy;
         }
+        this.endCtxImports();
         info.body = stmts.toArray();
         info.locals = this.ctx.locals.toArray();
         info.boxed = this.ctx.boxed.toArray();
@@ -20396,6 +20575,7 @@ fn stmtSpan(s: Stmt): Span {
         .Throw(_, at) => at,
         .Try(_, _, at) => at,
         .Defer(_, at) | .Using(_, _, _, at) | .DoWhile(_, _, _, at) => at,
+        .Import(im) => im.span,
         .Expr(_, at) => at,
         .Let(_, _, _, _, at) => at,
         .LocalFn(f) => f.span,
@@ -21173,6 +21353,7 @@ fn stmtAny(s: Stmt, onStmt: fn(Stmt) -> bool, onExpr: fn(Expr) -> bool, deep: bo
             || blockAny(b, onStmt, onExpr, deep),
         .Break(_, v, _) => v != null && exprAny(v, onStmt, onExpr, deep),
         .Continue(_, _) => false,
+        .Import(_) => false,
         .Return(v, _) | .Yield(v, _) => v != null && exprAny(v, onStmt, onExpr, deep),
         .Block(b, _) => blockAny(b, onStmt, onExpr, deep),
         .IfLet(_, v, b, o, _) => exprAny(v, onStmt, onExpr, deep)

@@ -8,3 +8,68 @@ archived at [`docs/archive/4.x/CHANGELOG.md`](docs/archive/4.x/CHANGELOG.md).
 Lyric-Script 1.0 is a new language of the Lyric family, written in Lyric 5, not an update of
 Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it through
 `lyric-script fix --from-4` (design 14). The design is [`design/v1/spec/`](design/v1/spec/).
+
+### The script character (milestone SC)
+
+**Running programs**
+
+- `fn main(name: string, count: int, verbose: bool, label: string = "x", tag: ?string, files: string[])` is the
+  command line: arguments, `--flag`, `--option value`, `--no-flag`, the choices of an enum, a rest, names in
+  kebab case. The `///` lines above `main` are the help; `/// name (-v): text` gives a short form. `--help` and
+  an argument that does not fit end the run before a right is asked for and before a statement runs. A list
+  that is not the last parameter is an option given several times, `--tag a --tag b`.
+- Statements and `fn main` stand in one file.
+- One-liners: `lyric-script -e 'code'`, several `-e` too; `-n` and `-p` over the lines of standard input with
+  `line`, `fields` and `lineNo`, `-F sep`, `-B`/`--begin`, `-E`/`--end`; `-` for a script on standard input. The
+  value of the last expression is printed. A module of `std` is there by its last name
+  (`fs`, `path`, `os`, `time`) without an `import`.
+
+**Text, files and processes**
+
+- The command literal, $`git log --oneline {branch}`: words split at blanks, each `{x}` one argument, a
+  `string[]` several. No shell takes part; `| & ; < > * ? ~ $` outside quotes are refused with a hint. Its value
+  is the output without the last line end, another exit code than 0 throws `ProcessError`; as a statement its
+  output goes to the script's. It needs the right `process`. On Windows a `.cmd` or `.bat` file runs too.
+- The regex literal, `re"\d+"`, checked when the script compiles and run in linear time; `contains`, `split`,
+  `replace`, `find` and `captures` of a string take it. `std.regex` compiles a pattern at run time.
+- `std.json`: `parse`, `format`, `json.of(value)` and the accessors of `Json`.
+- `"""` and `f"""` strings drop the indentation their lines share; `r"""` stays as written.
+- `string.words()`, `sortedByKey`, `fs.tempDir(prefix)`, `Output.text()`; `round(x, digits)`, `median`, `geomean`
+  and `percentile` in `std.math`.
+
+**Collections**
+
+- `map`, `filter`, `flatMap`, `take`, `skip`, `zip`, `chunks`, `windows`, `sum`, `sorted`, `groupBy`, `toMap` and the
+  other adapters stand at lists, ranges, `Set` and `Deque` and give a list; at an iterator they stay lazy.
+- A trailing block takes a tuple apart: `pairs.map { (k, v) => f"{k}={v}" }`.
+
+**Rights**
+
+- The right `clock`, which every run from the command line holds: `std.time` and `std.random` need no `--allow`.
+- `lyric-script trust PATH [--allow R]`, `--list`, `--revoke`. At a terminal a script that asks for rights is
+  asked about once: this run, always, or no. A trusted script runs in a pipe, under cron and in an editor
+  without `--allow`.
+- The code of `-e` is the user's own and has the rights it imports.
+
+**Language and library of Lyric 5.0**
+
+- Interfaces are joined by `&`, `:: I & J`. A bound or a conformance written twice is refused.
+- The names of Lyric 5.0: `s.bytes()`, `findAll`, `firstWhere` and `find`; the checked, saturating and wrapping
+  arithmetic, the bit functions, `pow` and `clamp` as functions of `std.math`. An old name is refused with the
+  one it has now; `5.abs()`, `2.0.sqrt()` and `s.substring(a, b)` are refused with what to write.
+- `?T` where `?U` is expected; `if (let P = e) a else b` as an expression; `x[^n]` at a deque, a list and bytes.
+- Type aliases with parameters, `type Pair<T> = (T, T)`; `StringView` is `string`; `mut fn` on a class's method
+  has no effect.
+- `import std { io { println }, fs as f, math.abs }`, an `import` in a block, `self.` for the package's own name.
+- The methods of an `extend` block reach the modules that import its module. Every instance method is a value
+  through its object. The constraints of a type's parameters are checked where the type is used.
+- `assertPanics`, `Instant.ofEpochMillis`, `string.repeat` and six more members of `string`.
+- An assignment as a condition is warned about; a second pair of parentheses says it is meant.
+
+**Diagnostics**
+
+- A form of Lyric 5 that Lyric-Script does not have (`&x`, `T[N]`, `comptime`, a macro, an attribute, `Mutex`, …)
+  is refused once, with what to write instead.
+- A reserved word as a name says so; a fault inside a `match` leaves no second error; a deadlock names the call
+  that waits.
+- `lyric-script check --help` and `run -h` write the help.

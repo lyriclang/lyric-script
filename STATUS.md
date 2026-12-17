@@ -16,7 +16,7 @@ Lyric 4.x status up to the 4.6 cut is archived at
   adapters stand at the collections and answer lists (C6); the programs of 02 are the acceptance, in the text
   15 writes (C7); a trust list, own `-e` text unasked, clock and random free at a terminal (01 S4, the right
   class `clock`); statements run before `fn main`. All of it, with `regex` and the `Json` enum pulled from S10,
-  is a milestone of its own, **SC**, between S7 and S8 (14, "SC — Slices"). Nothing of it is built.
+  is a milestone of its own, **SC**, between S7 and S8 (14, "SC — Slices"); it is built.
 - **The 4.x line ends**: tag `v4.6-final` and branch `archive/4.x` hold the C# toolchain and the
   .NET VM; `main` is Lyric-Script 1.0 in development, written in Lyric 5, version `1.0.0-dev`.
 - **S0 done** (2026-10-28, lyric-script#2, tag `s0-complete`): `lyric-script --version` built and run in CI on every Tier 1 target against Lyric 5 `c2e88a96`.
@@ -83,7 +83,7 @@ Lyric 4.x status up to the 4.6 cut is archived at
 | S5 | Modules and packages | M | **done** 2026-10-29 |
 | S6 | Coroutines and tasks | L | **done** 2026-10-29 |
 | S7 | std core | XL | **done** 2026-11-09 |
-| SC | Script character (inserted 2026-12-10) | L | — |
+| SC | Script character (inserted 2026-12-10) | L | **done** 2026-12-17 |
 | S8 | Security and embedding | L | — |
 | S9 | Hot reload | L | — |
 | S10 | std rest | L | — |
@@ -549,13 +549,24 @@ VM's call path, S7k measurement point 3.
   file. Design 15 checked sentence by sentence against the build. The question for rights was answered in all its
   ways in a pseudo-console. Cold and warm start, debug build, median of 5: topwords 1719 and 266 ms, rename 1845
   and 462, grep 1884 and 302, `println("hi")` 450 and 45. 496 tests; 1161 cases.
+- **SC0h done** (2026-12-17) — aliases with type parameters, `type Pair<T> = (T, T)`, and a type's members
+  reached through its alias; a trailing block takes a tuple apart, `{ (k, v) => … }`; every form of Lyric 5 that
+  Script has not is refused once with what to write (`LYS-PAR0920`); a bound written twice (`LYS-SEM0078`); the
+  arguments choose among two instances of one interface in the bounds; a generic method is no value
+  (`LYS-SEM0060`); an assignment as a condition is warned (`LYS-SEM0202`); the constraints of a type's own
+  parameters are checked at its uses, which nothing did before (`LYS-SEM0028`); the deadlock panic names the
+  waiting call; `-h` after a verb. The review found two regressions no case held — `T :: A & B` with a member of
+  one name, a block whose value is a lambda — and two ways into LYS-ICE0001 through an alias; each is a case or
+  a unit test now. 521 tests; 1208 cases.
+- **SC is complete** (2026-12-17) — SCk closed it: the CHANGELOG is written, the release measurement waits for
+  lyric#667. Cold start of `println("hi")`, debug build: 0.41 s, as before SC0h (31 runs of each build in turn).
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
-- Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
+- Next: **S8**, its rights on what SCg built (P54). SC was the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
   `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
   literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own
   scripts, SCk the close). Exit criterion: `topwords`, `rename` and `grep` run in CI in the text of 15 C7; no
-  script in `bench/` is Python or Bash; a trusted script runs in a pipe without `--allow`. Then **S8**.
+  script in `bench/` is Python or Bash; a trusted script runs in a pipe without `--allow`.
 
 ## Working mode
 
@@ -653,7 +664,8 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P63 | **(the first five built, SCk2a and SCk2b)** **What a script reaches for and the library lacks** (SCj): `round(x, digits)`; `median`, `geomean`, a percentile; a `Json` of a plain value (`json.of(n)` — six wrappers per script today, `Codable` is S10); `Output.text()`; `tempDir(prefix)`; `os.uname()`, the load average, a child's CPU time (`ExitStatus` has none; `bench` wraps GNU `time`, Linux only). Clocked to **SCk2** for the first five, **S10** for the three of the system. | 2026-12-15 |
 | P64 | **A command literal has no environment, no directory and no file for its output** (SCj): each falls back to `Command { … }`; `2>&1` has no counterpart. Clocked to **S10**: a decision whether `Command` gets short forms, the literal stays as it is (15 C2). | 2026-12-15 |
 | P65 | **(settled with SC0d: `self.` needs a package and a file under its `src/`; a script without one imports what lies beside it, and `bench/startup` keeps its twenty lines)** **A script imports only what lies beside it** (SCj): `bench/startup/run.lyrs` cannot import `bench/measure.lyrs` and repeats twenty lines. SC0d's `self.` needs a manifest. Clocked to **SC0d**: whether a script without a manifest may name a module above it. | 2026-12-15 |
-| P66 | **Smaller things of the language a script trips over** (SCj): no `(a, b) = (b, a + b)`; no `{ (k, v) => … }` on a lambda over tuples (`it.0`); a parameter cannot be bound again narrowed (`let x = x!`); a tuple is not taken where one of optionals is expected. `if (let …)` as an expression comes with SC0c. Clocked to **S14** (the guide says what to write) unless the maintainer wants one built. | 2026-12-15 |
-| P67 | **What the comparison with Lyric 5.0 leaves to later milestones** (SC0f): `Result<T, E>`, `Result.of`, `r.get()`, designed in 05 and not built → **S10**; attributes with `@ForbidImport` to decide, the lint `LYS-SEM0200` (a type parameter nothing names), `--color`, `--absolute-paths`, `--max-errors`, `-C` → **S11**; the pin's development form `-dev.<day>`, any other suffix refused → **S13**; a check of the grammar and of the codes' coverage by cases (`tools/grammar.py`, `tools/check_coverage.py` in Lyric 5), findings after a syntax error with a safe fix, `Box<T>` of design 09 Cmp → **S14**. | 2026-12-17 |
+| P66 | **Smaller things of the language a script trips over** (SCj): no `(a, b) = (b, a + b)`; no `{ (k, v) => … }` on a lambda over tuples (**built, SC0h**); a parameter cannot be bound again narrowed (`let x = x!`); a tuple is not taken where one of optionals is expected. `if (let …)` as an expression comes with SC0c. Clocked to **S14** (the guide says what to write) unless the maintainer wants one built. | 2026-12-15 |
+| P67 | **What the comparison with Lyric 5.0 leaves to later milestones** (SC0f): `Result<T, E>`, `Result.of`, `r.get()`, designed in 05 and not built → **S10**; attributes with `@ForbidImport` to decide, the lint `LYS-SEM0200` (a type parameter nothing names), `--color`, `--absolute-paths`, `--max-errors`, `-C` → **S11**; the pin's development form `-dev.<day>`, any other suffix refused → **S13**; a check of the grammar and of the codes' coverage by cases (`tools/grammar.py`, `tools/check_coverage.py` in Lyric 5), findings after a syntax error with a safe fix, `Box<T>` of design 09 Cmp (refused with a hint since SC0h) → **S14**. | 2026-12-17 |
+| P68 | **A constant of a generic type is one per type** (SC0h): `static let size: int = 4` in `struct Grid<T>` is read as `Grid.size`. In Lyric 5 it is one per instance and read on an instance; the bare name is `LYR-SEM0063`. Following it needs `Grid<int>.size` as an expression and a constant for each copy. A deviation of 03 until decided; clocked to **S14**. | 2026-12-17 |
 | P51 | **(closed, SC0f)** **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **Decided (2026-12-15, the maintainer): Script follows `v5.0.0`**, but a list keeps `indexOf` (its `find` takes a predicate). Slices SC0a–SC0f in plan 14. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |

@@ -528,6 +528,19 @@ VM's call path, S7k measurement point 3.
 - **SC0d done** (2026-12-17) — `import std { io { println }, fs as f, math.abs }`, an `import` in a block that
   holds for it and asks its right as one at the top, `self.` for the package's own name. The `extend` blocks of a
   module still reach the whole program (SC0e). 476 tests; 1085 cases.
+- **SC0e done** (2026-12-17) — the rest of Lyric 5.0: every instance method is a value through its object, an
+  interface's and a generic type's too (`s.area` on an interface value ran a wrong function before); `I.m(this)`
+  in a type's own implementation is the interface's default (it called itself without end); `LYS-SEM0089` for
+  every form of a shared name, `util.f` a value; `_` several times among the parameters; a local and an import of
+  one name in one block refused. `assertPanics`, `Instant.ofEpochMillis`, seven members of `string`, `BigInt` a
+  `Pow`; `leadingZeros` and `popCount` back on the VM's native. The reach of `extend` blocks is its own slice,
+  SC0g. 487 tests; 1116 cases.
+- **SC0g done** (2026-12-17) — the methods of an `extend` block without a conformance are there where its module
+  is imported, directly, through a `pub import` or for a block; elsewhere the message names the module. Two
+  modules' methods of one name are refused at the call both reach (`LYS-SEM0235`). A block's constants still hold
+  in the whole program. `Json`'s and `Output`'s members stand in their types. 493 tests; 1122 cases. Under load a
+  case ran into the suite's 60 s twice (two cases, 0.6 s each alone); 120 cached and 240 uncached runs, four at a
+  time, did not repeat it.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb

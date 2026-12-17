@@ -57,6 +57,8 @@ import lyric_script.stdsrc { bytesText, collectionsText, numbersText, preludeTex
 import lyric_script.vm.fmt { FmtKind, fmtProblem };
 import lyric_script.vm.native { NativeFn, nativeInfo, nativeNamed, nativeNumber, nativeOf };
 import lyric_script.compiler.typed {
+    AliasAsk,
+    AliasInfo,
     FieldInfo,
     FixedTy,
     FnInfo,
@@ -633,6 +635,12 @@ class Checker {
     // the type parameters of the declaration whose signature is resolved, with their
     // constraints: what `T.Item` is read through (S3i)
     var declaringParams: TypeParamInfo[] = [],
+    // the module each alias is declared in, and each one read once (Lyric 5 03 §10 rule 3)
+    var aliasMods: Map<string, int> = Map<string, int>.new(),
+    var aliasInfos: Map<string, AliasInfo> = Map<string, AliasInfo>.new(),
+    // the constraints an alias's use asks before the conformances are known, and whether they are
+    var aliasAsks: List<AliasAsk> = List<AliasAsk>.new(),
+    var conformsKnown: bool = false,
     // an associated type's default and its bounds, by "<interface>.<name>"
     assocDefaults: Map<string, TypeExpr>,
     assocBounds: Map<string, int[]>,
@@ -1697,6 +1705,7 @@ class Checker {
                                 this.error("LYS-SEM0176", f"'{a.name}' is declared twice", a.span);
                             } else {
                                 this.aliases.insert(key, a);
+                                this.aliasMods.insert(key, this.mod);
                                 this.register(a.name, a.span);
                                 this.keepPrivate(a.name, a.isPub, a.isInternal);
                             }
@@ -1757,7 +1766,7 @@ class Checker {
                         .Interface(i) => this.declareInterface(i),
                         .Extend(x) => this.declareExtend(x),
                         .Alias(a) => {
-                            this.resolveAlias(a);
+                            this.aliasInfo(this.declKey(a.name), a);
                         }
                         .Fn(f) => {
                             this.declareFn(f, -1);
@@ -1864,6 +1873,12 @@ class Checker {
         }
         // what the blanket blocks that conform give the types they reach (05 §13 rule 8)
         this.conformBlankets();
+        // what the uses of generic aliases asked of their arguments, now that conformances stand
+        this.conformsKnown = true;
+        for (ask in this.aliasAsks) {
+            this.aliasAsked(ask);
+        }
+        this.aliasAsks.clear();
         // what a synthesized `equals` or `compare` asks of the parts (Lyric 5 05 §14; S7c5b)
         this.checkSynthesized();
         // the members of one name a type has several of (05 §3, 08 §1.2; S7c5d2)
@@ -6731,8 +6746,8 @@ class Checker {
                     return this.namedWith(index, rest, args, at);
                 }
                 let alias = this.aliases.get(key);
-                if (alias != null && args.length() == 0) {
-                    return this.resolveAlias(alias);
+                if (alias != null) {
+                    return this.aliasUse(key, alias, args, at);
                 }
                 this.error("LYS-RES0004", f"the module '{head}' declares no type '{rest}'", at);
                 return Ty.Unknown;
@@ -6775,6 +6790,12 @@ class Checker {
                 return Ty.Unknown;
             }
             return Ty.Named(this.typeInstance(generic, all));
+        }
+        // an alias, its arguments in place (Lyric 5 03 §10 rule 3)
+        let aliasKey = this.q(name);
+        let aliased = this.aliases.get(aliasKey);
+        if (aliased != null) {
+            return this.aliasUse(aliasKey, aliased, args, at);
         }
         let arity = match (name) {
             "List" => 1,
@@ -6838,25 +6859,107 @@ class Checker {
         if (index != null) {
             return Ty.Named(index);
         }
-        let alias = this.aliases.get(this.q(name));
-        if (alias != null) {
-            return this.resolveAlias(alias);
-        }
         this.error("LYS-SEM0011", f"'{name}' names no type", at);
         return Ty.Unknown;
     }
 
-    mut fn resolveAlias(a: AliasDecl): Ty {
+    /// Alias `a` declared as `key`, read once in its own module: its type parameters in scope,
+    /// its right side with them standing as `Ty.Param` (Lyric 5 03 §10 rule 3).
+    mut fn aliasInfo(key: string, a: AliasDecl): AliasInfo {
+        let known = this.aliasInfos.get(key);
+        if (known != null) {
+            return known;
+        }
         for (n in this.resolvingAliases) {
-            if (n == a.name) {
+            if (n == key) {
                 this.error("LYS-SEM0064", f"the alias '{a.name}' expands to itself", a.span);
-                return Ty.Unknown;
+                return AliasInfo { params = [], body = Ty.Unknown };
             }
         }
-        this.resolvingAliases.push(a.name);
-        let t = this.resolveType(a.type);
+        this.resolvingAliases.push(key);
+        let savedMod = this.mod;
+        let savedScope = this.typeParams;
+        let savedSelf = this.selfTyIs;
+        this.mod = this.aliasMods.get(key) ?? this.mod;
+        let scope = Map<string, int>.new();
+        var j = 0;
+        for (tp in a.typeParams) {
+            scope.insert(tp.name, j);
+            j += 1;
+        }
+        this.typeParams = scope;
+        this.selfTyIs = null;
+        let params: TypeParamInfo[] = if (a.typeParams.length() > 0) this.typeParamsOf(a.typeParams)
+            else [];
+        let body = this.resolveType(a.type);
+        this.mod = savedMod;
+        this.typeParams = savedScope;
+        this.selfTyIs = savedSelf;
         this.resolvingAliases.pop();
-        return t;
+        let info = AliasInfo { params = params, body = body };
+        this.aliasInfos.insert(key, info);
+        return info;
+    }
+
+    /// Alias `a` named with `args`: its right side with the arguments in place — the trailing
+    /// ones left out take their defaults —, each argument meeting its parameter's constraints
+    /// (Lyric 5 03 §10 rule 3, §9.1).
+    mut fn aliasUse(key: string, a: AliasDecl, args: TypeExpr[], at: Span): Ty {
+        let info = this.aliasInfo(key, a);
+        let n = a.typeParams.length();
+        let tys = List<Ty>.new();
+        for (x in args) {
+            tys.push(this.resolveType(x));
+        }
+        let all = if (args.length() <= n) this.withDefaults(info.params, tys.toArray(), null)
+            else null;
+        if (all == null) {
+            this.error(
+                "LYS-SEM0026",
+                f"'{a.name}' takes {n} type arguments, not {args.length()}",
+                at
+            );
+            return Ty.Unknown;
+        }
+        var j = 0;
+        for (tp in info.params) {
+            let b = all[j];
+            if (b != .Unknown) {
+                for (c in tp.constraints) {
+                    let ask = AliasAsk {
+                        arg = b,
+                        iface = this.constraintAt(c, all),
+                        param = tp.name,
+                        alias = a.name,
+                        at = at,
+                    };
+                    // a type parameter is asked where the generic stands; what holds one in a
+                    // shape is the generic's own check
+                    if (hasParam(b)) {
+                        if (this.genericFn >= 0 && isParam(b)) {
+                            this.aliasAsked(ask);
+                        }
+                    } else if (this.conformsKnown) {
+                        this.aliasAsked(ask);
+                    } else {
+                        this.aliasAsks.push(ask);
+                    }
+                }
+            }
+            j += 1;
+        }
+        return this.subst(info.body, all);
+    }
+
+    /// One constraint of an alias's parameter, asked of the argument written at a use.
+    mut fn aliasAsked(ask: AliasAsk): void {
+        if (!this.conformsTo(ask.arg, ask.iface)) {
+            this.error(
+                "LYS-SEM0028",
+                f"{this.tyName(ask.arg)} is no {this.types[ask.iface].name}, which '{ask.param}' of '{ask.alias}' asks",
+                ask.at
+            );
+        }
     }
 
     mut fn tyName(t: Ty): string {
@@ -16461,6 +16564,9 @@ class Checker {
         expected: ?Ty,
         at: Span
     ): TExpr {
+        if (let ak = this.aliasKeyFor(name)) {
+            return this.aliasInit(ak, name, targs, fields, expected, at);
+        }
         let index = this.typeNamed(name, at);
         if (index == null) {
             if (!name.contains(".")) {
@@ -18146,6 +18252,18 @@ class Checker {
                                 this.callExpected = expected;
                                 return this.staticCall(index, method, args, at);
                             }
+                            // `Table.new()` through an alias
+                            if (let ak = this.aliasKeyFor(typeName)) {
+                                return this.aliasStatic(
+                                    ak,
+                                    typeName,
+                                    [],
+                                    method,
+                                    args,
+                                    expected,
+                                    at
+                                );
+                            }
                             // `char.fromDigit(n, 16)`, `string.fromChars(cs)`: a static of a
                             // built-in type, its extend blocks' (S7e1)
                             if (isScalarOrString(typeName)) {
@@ -18193,6 +18311,18 @@ class Checker {
                                     this.presetBinds = [];
                                     return call;
                                 }
+                                // `Table<int>.new()` through an alias (Lyric 5 03 §10 rule 3)
+                                if (let ak = this.aliasKeyFor(typeName)) {
+                                    return this.aliasStatic(
+                                        ak,
+                                        typeName,
+                                        targs,
+                                        method,
+                                        args,
+                                        expected,
+                                        at
+                                    );
+                                }
                             }
                             _ => { }
                         }
@@ -18217,6 +18347,119 @@ class Checker {
             _ => { }
         }
         return this.callValue(this.expr(callee, null), args, at);
+    }
+
+    /// The key of the alias `name` names — `util.Pair` through its module, a bare name as the
+    /// module sees it —; `null` where it names none.
+    mut fn aliasKeyFor(name: string): ?string {
+        if (name.contains(".")) {
+            let dot = name.find('.') ?? 0;
+            if (let target = this.moduleNamed(name[0..dot].toString())) {
+                let key = this.exportKey(target, name[dot + 1..name.length()].toString());
+                return if (this.aliases.containsKey(key)) key else null;
+            }
+            return null;
+        }
+        let key = this.q(name);
+        return if (this.aliases.containsKey(key)) key else null;
+    }
+
+    /// `Table<int>.new()`: a static function of the type the alias names, the alias's arguments
+    /// the type's (Lyric 5 03 §10 rule 3: the alias and its type are one).
+    mut fn aliasStatic(
+        key: string,
+        name: string,
+        targs: TypeExpr[],
+        method: string,
+        args: Arg[],
+        expected: ?Ty,
+        at: Span
+    ): TExpr {
+        let a = this.aliases.get(key);
+        if (a == null) {
+            return TExpr.Unknown;
+        }
+        let t = this.aliasUse(key, a, targs, at);
+        match (t) {
+            .Named(i) => {
+                let info = this.types[i];
+                this.presetBinds = if (info.template >= 0) info.args else [];
+                this.callExpected = expected;
+                let call = this.staticCall(i, method, args, at);
+                this.presetBinds = [];
+                return call;
+            }
+            .List(e) => {
+                let entry = this.typeNamed("List");
+                if (entry >= 0) {
+                    this.presetBinds = [e.value];
+                    this.callExpected = expected;
+                    let call = this.staticCall(entry, method, args, at);
+                    this.presetBinds = [];
+                    return call;
+                }
+                return TExpr.Unknown;
+            }
+            .Unknown => {
+                return TExpr.Unknown;
+            }
+            _ => {
+                this.error(
+                    "LYS-SEM0052",
+                    f"'{name}' names {this.tyName(t)}, which has no static function '{method}' to call",
+                    at
+                );
+                return TExpr.Unknown;
+            }
+        }
+    }
+
+    /// `Pair<int> { first = 1, … }` through an alias: the type it names built as its own.
+    mut fn aliasInit(
+        key: string,
+        name: string,
+        targs: TypeExpr[],
+        fields: FieldInit[],
+        expected: ?Ty,
+        at: Span
+    ): TExpr {
+        let a = this.aliases.get(key);
+        if (a == null) {
+            return TExpr.Unknown;
+        }
+        let t = this.aliasUse(key, a, targs, at);
+        match (t) {
+            .Named(i) => {
+                let info = this.types[i];
+                this.mayBuild(i, at);
+                if (info.kind == .Enum) {
+                    this.error(
+                        "LYS-SEM0031",
+                        f"'{name}' is an enum: its values are its variants, written '{name}.Variant'",
+                        at
+                    );
+                    return TExpr.Unknown;
+                }
+                if (info.template >= 0 && info.template != i) {
+                    return this.genericInit(info.template, fields, t, at);
+                }
+                if (info.typeParams.length() > 0) {
+                    return this.genericInit(i, fields, expected, at);
+                }
+                return TExpr.New(i, this.fieldValues(name, info.fields, fields, at));
+            }
+            .Unknown => {
+                return TExpr.Unknown;
+            }
+            _ => {
+                this.error(
+                    "LYS-SEM0052",
+                    f"'{name}' names {this.tyName(t)}, which no initializer builds",
+                    at
+                );
+                return TExpr.Unknown;
+            }
+        }
     }
 
     /// `f(a, b)` where `f` is a function value: the arguments by position (Lyric 5 03 §8.1).
@@ -22273,6 +22516,14 @@ fn isPreludeFn(name: string): bool {
 fn isThis(e: Expr): bool {
     return match (e) {
         .This(_) => true,
+        _ => false,
+    };
+}
+
+/// Whether `t` is a type parameter itself.
+fn isParam(t: Ty): bool {
+    return match (t) {
+        .Param(_) => true,
         _ => false,
     };
 }

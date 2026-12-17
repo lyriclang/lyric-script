@@ -1,0 +1,132 @@
+// What the comparison with Lyric 5.0 found (SC0h; design/v1 09 Cmp): the forms Lyric 5 has and
+// Script takes or refuses with a hint, each with the diagnostics it gives.
+import std.collections { List };
+import std.test { assertEq };
+import lyric_script.compiler.checker { Checked, ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.vm.interp { run };
+import lyric_script.vm.module { Module, check };
+
+fn checked(entry: string, mods: (string, string)[]): Checked {
+    let units = List<ProgramUnit>.new();
+    var k = 0;
+    while (k < mods.length()) {
+        let (name, text) = mods[k];
+        let parsed = parse(text, k + 1);
+        for (e in parsed.errors) {
+            assertEq(e.message, "", "the module parses");
+        }
+        units.push(ProgramUnit { name = name, module = parsed.module, file = k + 1 });
+        k += 1;
+    }
+    let parsed = parse(entry);
+    for (e in parsed.errors) {
+        assertEq(e.message, "", "the entry parses");
+    }
+    return checkModule(parsed.module, units.toArray());
+}
+
+fn compiled(entry: string, mods: (string, string)[]): Module {
+    let c = checked(entry, mods);
+    for (e in c.errors) {
+        assertEq(e.message, "", "the program checks");
+    }
+    let module = generate(c.program, "t");
+    for (fault in check(module)) {
+        assertEq(fault.message, "", "the module is sound");
+    }
+    return module;
+}
+
+fn value(entry: string, mods: (string, string)[]): int {
+    return match (run(compiled(entry, mods), "go", [], -1)) {
+        .Scalar(bits) => bits as int,
+        _ => -999,
+    };
+}
+
+/// The codes of a program's errors and warnings, parse errors first.
+fn said(entry: string, mods: (string, string)[]): string[] {
+    let out = List<string>.new();
+    let parsed = parse(entry);
+    for (e in parsed.errors) {
+        out.push(e.code);
+    }
+    let c = checked(entry, mods);
+    for (e in c.errors) {
+        out.push(e.code);
+    }
+    for (w in c.warnings) {
+        out.push(w.code);
+    }
+    return out.toArray();
+}
+
+/// The full text of the first diagnostic: its message, and its help where it has one.
+fn first(entry: string): string {
+    let parsed = parse(entry);
+    for (e in parsed.errors) {
+        return e.message + "|" + (e.help ?? "");
+    }
+    for (e in checkModule(parsed.module).errors) {
+        return e.message + "|" + (e.help ?? "");
+    }
+    for (w in checkModule(parsed.module).warnings) {
+        return w.message + "|" + (w.help ?? "");
+    }
+    return "";
+}
+
+// --- 1. a generic alias (Lyric 5 03 §10 rule 3) ------------------------------------------------
+
+let shapes: (string, string) = (
+    "shapes",
+    "pub struct Hidden { n: int }\npub type Pair<T> = (T, T)\npub type Table<V> = List<V>\ntype Own<T> = (T, Hidden)\npub fn own(): Own<int> = (1, Hidden { n = 2 })\n"
+);
+
+@Test
+fn aGenericAliasIsTheTypeItNamesAtItsArguments(): void {
+    let head = "type Pair<T> = (T, T)\ntype Table<V> = List<V>\ntype Two<A, B = int> = (A, B)\ntype Nest<T> = Pair<List<T>>\n";
+    assertEq(
+        value(
+            head
+                + "fn go(): int {\n    let p: Pair<int> = (3, 4)\n    let q: (int, int) = p\n    let t: Table<int> = [5]\n    let w: Two<string> = (\"s\", 6)\n    let n: Nest<int> = ([1], [2, 3])\n    return q.0 + q.1 + t[0] + w.1 + n.1.length()\n}",
+            []
+        ),
+        3 + 4 + 5 + 6 + 2
+    );
+    // `Alias<int>.new()` and an initializer, through an alias, a plain one too
+    assertEq(
+        value(
+            head
+                + "struct Box<T> { v: T }\ntype Cell<T> = Box<T>\ntype Plain = Box<int>\nfn go(): int {\n    let m = Table<int>.new()\n    m.push(7)\n    let c = Cell<int> { v = 8 }\n    let d = Plain { v = 9 }\n    return m[0] + c.v + d.v\n}",
+            []
+        ),
+        24
+    );
+}
+
+@Test
+fn aGenericAliasIsCheckedAtItsUse(): void {
+    let head = "interface Show {\n    fn show(): string\n}\nstruct No { x: int }\ntype Pair<T> = (T, T)\ntype Shown<T :: Show> = List<T>\ntype Two<A, B = int> = (A, B)\n";
+    assertEq(said(head + "fn f(p: Pair<int, int>) { }", []), ["LYS-SEM0026"]);
+    assertEq(said(head + "fn f(p: Pair) { }", []), ["LYS-SEM0026"]);
+    assertEq(said(head + "fn f(p: Two) { }", []), ["LYS-SEM0026"]);
+    assertEq(said(head + "fn f(p: Two<int, int, int>) { }", []), ["LYS-SEM0026"]);
+    assertEq(said(head + "fn f(p: Shown<No>) { }", []), ["LYS-SEM0028"]);
+    assertEq(said(head + "fn f(p: Shown<int>) { }", []), ["LYS-SEM0028"]);
+    assertEq(said("type Loop<T> = (T, Loop<T>)\nfn f(p: Loop<int>) { }", []), ["LYS-SEM0064"]);
+}
+
+@Test
+fn aGenericAliasGoesThroughModules(): void {
+    assertEq(
+        value(
+            "import shapes\nimport shapes { Pair as P2 }\nfn go(): int {\n    let a: shapes.Pair<int> = (1, 2)\n    let b: P2<int> = (3, 4)\n    let t: shapes.Table<int> = [5]\n    let o = shapes.own()\n    return a.1 + b.0 + t[0] + o.1.n\n}",
+            [shapes]
+        ),
+        2 + 3 + 5 + 2
+    );
+    assertEq(said("import shapes\nfn f(p: shapes.Pair<int, int>) { }", [shapes]), ["LYS-SEM0026"]);
+}

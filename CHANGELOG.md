@@ -68,8 +68,32 @@ Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it 
 
 **Diagnostics**
 
-- A form of Lyric 5 that Lyric-Script does not have (`&x`, `T[N]`, `comptime`, a macro, an attribute, `Mutex`, …)
+- A form of Lyric 5 that Lyric-Script does not have (`&x`, `T[N]`, `comptime`, a macro, `@Test`, `Mutex`, …)
   is refused once, with what to write instead.
 - A reserved word as a name says so; a fault inside a `match` leaves no second error; a deadlock names the call
   that waits.
 - `lyric-script check --help` and `run -h` write the help.
+
+### Security and embedding (milestone S8)
+
+**Scopes on rights**
+
+- `--allow file=./data` gives files below `./data` only; several scopes stand between commas. A call outside them
+  throws an `IoError` of kind `PermissionDenied`; links and `..` are followed first. A trusted script is held to
+  the scope too, where the run names one. A scope on `net` is accepted and takes effect with the network.
+
+**Embedding in Lyric 5 and C**
+
+- The package `lyric_script`: a host loads a script, calls its functions and reads a value, an error or a panic as
+  the result. A script in a host holds only the rights the host gives it, `clock` included.
+- A budget for each call: fuel, a deadline, the bytes it may allocate. A call that runs out halts, and the host
+  resumes it or aborts it. An abort closes the script's files and ends its child processes.
+- `start` and `step` for a host that must not block.
+- Modules of the host, `import host.game`: functions, handles, structs, errors, maps and callbacks, with
+  `@Requires("right")` on what asks for a right. `@ScriptApi` makes one from a Lyric 5 struct.
+- A seed fixes the hashes of an instance; instances run in parallel on several threads.
+- The C library `liblyric_script`. Example hosts are in `examples/hosts/c` and `examples/hosts/lyric5`.
+
+**Processes**
+
+- A command literal whose task is cancelled, by `withTimeout` for one, ends its child process.

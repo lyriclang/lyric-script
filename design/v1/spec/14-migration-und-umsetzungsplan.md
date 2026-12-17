@@ -3774,6 +3774,18 @@ Ein Teil, **S8i**:
 - **Lyric 5:** lyric#745 (`lyric5 test` expandiert keine Makros), lyric#746 (das Archiv der Bibliothek
   unter Windows), lyric#747 (`Mutex<Map<…>>` als Feld).
 
+**S8 ✔, Zusammenführung mit SC (2026-12-17).** S8 entstand vor SC und kam danach auf `main`.
+- **Nummern:** Bytecode-Format 54; `LYS-SEM0907`–`0909` von S8 sind `0930`–`0932`; Spec 12 Regel 37 ist
+  42, Spec 17 Regeln 2–5 sind 3–6; P49–P51 sind P69–P71.
+- **Rechte:** Ein Bereich aus `--allow` gilt auch neben einem Eintrag der Vertrauensliste, der die Klasse
+  ganz gibt. Ein Lauf ohne Bereich hat keine Schranke an den Dateiaufrufen. Die Suche nach der Datei eines
+  Programms (`.cmd` unter Windows) gehört zu `process` und wird von den Bereichen nicht beschränkt.
+  `clock` hält nur der Lauf von der Kommandozeile, eine eingebettete Instanz bekommt es vom Host.
+- **Bei der Prüfung gefunden und behoben:** Breite und Genauigkeit eines Formats kosteten nichts (01 S5c);
+  `remove`, `removeDir` und `rename` erreichten einen Link außerhalb der Bereiche, der hineinzeigt, und das
+  Schreiben über einen Link ins Leere verließ sie (01 S3); ein abgebrochenes Befehlsliteral ließ sein Kind
+  laufen (P54).
+
 ## Uhren aus der Runde „Script-Charakter" (2026-11-18, neu gestellt 2026-12-10)
 
 Bereich 15 entschied am 2026-11-18 fünf Punkte und stellte sie auf S10 (C5, C4, C2), S11 (C1) und

@@ -7,19 +7,19 @@ import std.fs { exists, readText };
 import std.io { eprintln, flush, println, stdin };
 import std.os { args };
 import std.term { StdStream, isTerminal };
-import lyric_script { version };
+import lyric_script.toolchain { version };
 import lyric_script.cache { clean, load, store };
 import lyric_script.compiler.diagnostic { Diagnostic };
 import lyric_script.compiler.mainform { commandLineEntry };
-import lyric_script.compiler.checker { EntryForm, ProgramUnit, checkModule };
-import lyric_script.compiler.codegen { generate, scriptEntry };
+import lyric_script.compiler.checker { EntryForm };
 import lyric_script.compiler.render { SourceLines, renderJson, renderSummary, renderText };
+import lyric_script.embed { compileLoaded };
 import lyric_script.loader { LoadOptions, Loaded, loadProgram, packageRoot };
 import lyric_script.oneliner { Assembled, Shape, assemble, locate };
 import lyric_script.package { manifestName };
-import lyric_script.stdsrc { isPreludeModule };
 import lyric_script.rights {
     allowed,
+    allowedClasses,
     answerOf,
     askedBy,
     classesOf,
@@ -41,7 +41,7 @@ import lyric_script.trust {
 import lyric_script.vm { bytecodeFormat };
 import lyric_script.vm.asm { AsmError, assemble };
 import lyric_script.vm.heap { ScriptString };
-import lyric_script.vm.interp { Outcome, execute };
+import lyric_script.vm.interp { Budget, Outcome, execute, fileScopes, instanceOf };
 import lyric_script.vm.module { Module, check };
 
 fn usage(): void {
@@ -280,7 +280,7 @@ fn oneLiner(given: string[]): int {
             let named = allowed(list);
             if (named == null) {
                 eprintln(
-                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native, clock"
+                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native, clock; a scope follows file= or net="
                 );
                 eprintln("  = help: lyric-script --allow file,net -e TEXT");
                 return 2;
@@ -526,7 +526,7 @@ fn options(given: string[], from: int, file: ?string, takesArguments: bool): Opt
             let named = allowed(list);
             if (named == null) {
                 eprintln(
-                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native, clock"
+                    f"error[LYS-CLI0007]: '{list}' names no rights: file, net, process, os, native, clock; a scope follows file= or net="
                 );
                 eprintln("  = help: lyric-script run --allow file,net script.lyrs");
                 return Options { file = null, json = json, fault = 2 };
@@ -658,11 +658,14 @@ struct Grant {
 /// a terminal; else every missing right is reported at once, with the import that asks
 /// (`LYS-CAP0001`), exit 2. A run from the command line holds the clock without being given it.
 fn runModule(module: Module, grant: Grant): int {
+    // what `--allow` scopes of `file` give: the run's file scopes (01 S1; S8e), the same for the
+    // reading of the command line and the script
+    let scopes = fileScopes(grant.allow, grant.all);
     // an entry whose `main` takes parameters reads the command line first: the help and an argument
     // that does not fit end the run here, before a right is asked for and before a statement runs
     for (f in module.functions) {
         if (f.name == commandLineEntry) {
-            let read = execute(module, commandLineEntry, [], -1, grant.argv);
+            let read = execute(module, commandLineEntry, [], -1, grant.argv, scopes);
             match (read) {
                 .Void => { }
                 _ => {
@@ -679,7 +682,11 @@ fn runModule(module: Module, grant: Grant): int {
             return code;
         }
     }
-    return finishScript(execute(module, scriptEntry, [], -1, grant.argv));
+    // the run of a script is an instance's top level (S8a1): the host's API, used by its own CLI
+    let inst = instanceOf(module, grant.argv, scopes);
+    let out = try! inst.initOutcome(Budget { });
+    inst.close();
+    return finishScript(out);
 }
 
 /// Decides on the rights a run lacks: 0 where it may start, else the exit code that ends it.
@@ -809,59 +816,28 @@ fn compile(l: Loaded, json: bool, assembled: ?Assembled = null): Compiled {
         json = json,
         assembled = assembled,
     };
-    var broken = l.errors.length();
-    for (parsed in l.parses) {
-        r.all(parsed.errors, parsed.warnings);
-        broken += parsed.errors.length();
-    }
-    r.all(l.errors.toArray(), []);
-    if (broken > 0) {
-        r.summary();
-        return Compiled { module = null, warnings = r.warnings };
-    }
-    // the checker reads trees without faults: a fault of the parse would only echo
-    let imported = List<ProgramUnit>.new();
-    for (k in l.order) {
-        if (k != 0) {
-            imported.push(
-                ProgramUnit {
-                    name = l.names[k],
-                    module = l.parses[k].module,
-                    file = k,
-                    submodules = l.subs[k],
-                    package = l.pkgOf[k],
-                    prelude = isPreludeModule(l.names[k]),
-                }
-            );
-        }
-    }
-    let checked = checkModule(
-        l.parses[0].module,
-        imported.toArray(),
-        l.collections,
-        l.numbers,
-        l.bytes,
+    // what the host's API compiles with (S8a2), said here in the form asked for
+    let c = compileLoaded(
+        l,
         EntryForm { stdNames = l.how.oneLiner, shown = assembled != null && assembled.shown }
     );
-    r.all(checked.errors, checked.warnings);
-    r.summary();
-    if (checked.errors.length() > 0) {
-        return Compiled { module = null, warnings = r.warnings };
+    for (s in c.said) {
+        if (s.error) {
+            r.all([s.d], []);
+        } else {
+            r.all([], [s.d]);
+        }
     }
-    let module = generate(checked.program, path);
-    // the rights its imports ask for travel with the bytecode (01 S1)
-    module.rights = l.rights.toArray();
-    let faults = check(module);
-    if (faults.length() > 0) {
+    r.summary();
+    if (c.faults.length() > 0) {
         // the compiler's fault, not the script's
-        for (fault in faults) {
+        for (fault in c.faults) {
             eprintln(
                 f"error[LYS-ICE0002]: {path}: the compiler made faulty bytecode: {fault.function} at {fault.pc}: {fault.message}"
             );
         }
-        return Compiled { module = null, warnings = r.warnings };
     }
-    return Compiled { module = module, warnings = r.warnings };
+    return Compiled { module = c.module, warnings = r.warnings };
 }
 
 /// Says a script's diagnostics, in the form asked for, and counts them.
@@ -1020,10 +996,10 @@ fn trust(given: string[]): int {
             } else {
                 words = a[8..a.length()].toString();
             }
-            named = allowed(words);
+            named = allowedClasses(words);
             if (named == null) {
                 eprintln(
-                    f"error[LYS-CLI0007]: '{words}' names no rights: file, net, process, os, native, clock"
+                    f"error[LYS-CLI0007]: '{words}' names no classes of rights: file, net, process, os, native, clock; a trust entry takes no scope"
                 );
                 eprintln("  = help: lyric-script trust tool.lyrs --allow file,net");
                 return 2;

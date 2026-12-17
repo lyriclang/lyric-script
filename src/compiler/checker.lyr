@@ -353,7 +353,7 @@ class FnCtx {
     // 03 Leer: the first pass over a function that declares `var x = null` reports nothing and
     // records, for each such binding in order, the first type a use fixes; the second pass gives
     // the bindings these types
-    fixing: bool,
+    var fixing: bool,
     var fixes: List<?Ty>,
     var nullVars: int = 0,
     sought: Map<int, int>,
@@ -569,6 +569,12 @@ class Checker {
     var preChecked: TExpr[] = [],
     // the type the position wants of a member read without a call (S7c5d2)
     var memberExpected: ?Ty = null,
+    // a method read without a call asks the call's own resolution which function it is: while it
+    // asks, `callAmong` records its candidates and the arguments its receiver binds, and stops
+    // (03 §8.4 rule 2; SC0e)
+    var probing: bool = false,
+    var probed: int[] = [],
+    var probedBinds: Ty[] = [],
     // the functions that give a value's text in a copy, by "text:" or "debug:" and the type
     textFns: Map<string, int> = Map<string, int>.new(),
     // a conformance block's answers, by "<the block's place>#<name>" (05 §8 rule 3; S7c5d3)
@@ -611,8 +617,6 @@ class Checker {
     unboxers: Map<int, int>,
     // the function value of each function named without a call: its thunk's index
     thunks: Map<int, int>,
-    // the function value of each method named without a call: its function's index
-    bound: Map<int, int>,
     // what the statement just checked lets the rest of its block know (an `if` whose one branch
     // never comes out)
     var postFacts: List<Fact> = List<Fact>.new(),
@@ -632,7 +636,6 @@ class Checker {
             globals = List<GlobalInfo>.new(),
             globalIndex = Map<string, int>.new(),
             thunks = Map<int, int>.new(),
-            bound = Map<int, int>.new(),
             builtinIndex = Map<string, int>.new(),
             unboxers = Map<int, int>.new(),
             instances = Map<string, int>.new(),
@@ -7504,15 +7507,6 @@ class Checker {
         }
         for (target in stale) {
             this.thunks.remove(target);
-        }
-        let staleBound = List<int>.new();
-        for (m in this.bound.keys()) {
-            if ((this.bound.get(m) ?? -1) >= n) {
-                staleBound.push(m);
-            }
-        }
-        for (m in staleBound) {
-            this.bound.remove(m);
         }
         // every cache of a function the checker wrote: a dropped one is written again (S7b2b —
         // a type's Debug form kept the index of a dropped function, another took its place)
@@ -14510,6 +14504,10 @@ class Checker {
                 }
                 _ => { }
             }
+            // `a?.f` without a call: the closure bound to the value there (03 §3.3 rule 4)
+            if (let v = this.methodValue(present, name, want, at)) {
+                return this.optChain(tmp, o, v, at);
+            }
             let found = this.fieldOf(present, name, at);
             if (found == null) {
                 return TExpr.Unknown;
@@ -14585,16 +14583,10 @@ class Checker {
             .Tuple(tt) => {
                 return this.element(o, tt, name, at);
             }
-            // a method without a call: bound to the object (§8.4 rule 2); of several of the name,
-            // the one the position's function type says (S7c5d2)
-            .Named(i) => {
-                let picked = this.pickBound(i, name, want, at);
-                if ((picked ?? 0) < 0) {
-                    return TExpr.Unknown;
-                }
-                let m = picked ?? this.methodOf(i, name);
-                if (m != null && !this.functions[m].isStatic) {
-                    return this.boundMethod(o, m, at);
+            // a method without a call: bound to the object (§8.4 rule 2) (SC0e)
+            .Named(_) | .List(_) | .Str | .Param(_) | .Assoc(_, _, _) => {
+                if (let v = this.methodValue(o, name, want, at)) {
+                    return v;
                 }
             }
             _ => { }
@@ -16138,6 +16130,16 @@ class Checker {
         if (m != null && this.functions[m].isStatic) {
             this.mayName(index, name, at);
             return this.thunk(m, at);
+        }
+        // an instance method through its type is no value: it becomes one through its object (03
+        // §9.4 rule 1)
+        if (m != null) {
+            this.error(
+                "LYS-SEM0055",
+                f"'{name}' needs a {typeName} to call it on: it is a value through its object, obj.{name}",
+                at
+            );
+            return TExpr.Unknown;
         }
         this.error("LYS-SEM0012", f"'{typeName}' has no member '{name}'", at);
         return TExpr.Unknown;
@@ -18548,55 +18550,147 @@ class Checker {
         return index;
     }
 
-    /// `obj.method` without a call: a function value holding `obj`, whose function calls the
-    /// method on it with the rest (Lyric 5 03 §8.4 rule 2); one such function per method.
-    mut fn boundMethod(o: TExpr, m: int, at: Span): TExpr {
-        let method = this.functions[m];
-        let rt = this.returnsOf(m, at);
+    /// `obj.method` without a call (Lyric 5 03 §8.4 rule 2): a closure holding `obj` — a class
+    /// shared, a struct as it is — whose body calls the method on it, so that whatever a call
+    /// reaches a value reaches: a type's own, a block's, an interface's through its value or a type
+    /// parameter, a generic type's on an instance, a coroutine's. Its type is the method's without
+    /// the receiver; null where the value has no method of the name (SC0e).
+    mut fn methodValue(o: TExpr, name: string, want: ?Ty, at: Span): ?TExpr {
+        let t = typeOf(o);
+        var picked: ?int = null;
+        match (t) {
+            .Named(i) => {
+                // a field of the name is read as a field
+                if (this.types[i].kind != .Interface && this.methodOf(i, name) == null) {
+                    for (f in this.types[i].fields) {
+                        if (f.name == name) {
+                            return null;
+                        }
+                    }
+                }
+                // of several of the name, the one the position's function type says
+                let p = this.pickBound(i, name, want, at);
+                if ((p ?? 0) < 0) {
+                    return TExpr.Unknown;
+                }
+                picked = p;
+            }
+            _ => { }
+        }
+        var chosen = -1;
+        var binds: Ty[] = [];
         let tys = List<Ty>.new();
-        for (p in method.params) {
-            tys.push(p.ty);
+        var result = Ty.Void;
+        if (let p = picked) {
+            chosen = p;
+            match (t) {
+                .Named(i) => {
+                    binds = this.types[i].args;
+                }
+                _ => { }
+            }
+        } else {
+            // the call's own resolution says which function: it stops where it has chosen
+            let fixing = this.ctx.fixing;
+            this.ctx.fixing = true;
+            this.probed = [];
+            this.probedBinds = [];
+            this.probing = true;
+            let tried = this.methodCall(o, name, [], at, at);
+            this.probing = false;
+            this.ctx.fixing = fixing;
+            let cands = this.probed;
+            binds = this.probedBinds;
+            this.probed = [];
+            this.probedBinds = [];
+            if (cands.length() == 0) {
+                // what a call answers of itself, a coroutine's `next()`, a list's `length()`: of no
+                // argument
+                let rt = typeOf(tried);
+                if (rt != .Unknown) {
+                    return this.closureOver(o, name, [], rt, at);
+                }
+                // a list's `push` takes its element
+                match (t) {
+                    .List(e) => {
+                        if (name == "push") {
+                            return this.closureOver(o, name, [e.value], Ty.Void, at);
+                        }
+                        if (name == "join") {
+                            return this.closureOver(o, name, [Ty.Str], Ty.Str, at);
+                        }
+                    }
+                    _ => { }
+                }
+                return null;
+            }
+            if (cands.length() == 1) {
+                chosen = cands[0];
+            } else {
+                let w = expectedFn(want);
+                if (w != null) {
+                    for (c in cands) {
+                        if (this.functions[c].params.length() == w.params.length()) {
+                            chosen = c;
+                        }
+                    }
+                }
+                if (chosen < 0) {
+                    this.error(
+                        "LYS-SEM0089",
+                        f"'{name}' names several members of {this.tyName(t)}: a value of one is taken where the position's function type says which",
+                        at
+                    );
+                    return TExpr.Unknown;
+                }
+            }
         }
-        let fnTy = Ty.Fn(FnTy { params = tys.toArray(), result = boxTy(rt) });
-        let known = this.bound.get(m);
-        if (known != null) {
-            return TExpr.Closure(known, [o], fnTy);
+        if (this.functions[chosen].isStatic) {
+            return null;
         }
-        let ot = typeOf(o);
-        let index = this.functions.length();
-        this.functions.push(
-            FnInfo { name = method.name + "#bound", owner = -1, isStatic = true, line = at.line }
-        );
-        this.fnDecls.push(null);
-        this.fnStates.push(FnState.Done);
-        let info = this.functions[index];
-        let params = List<ParamInfo>.new();
-        let locals = List<Ty>.new();
-        let args = List<TExpr>.new();
-        locals.push(fnTy);
-        args.push(TExpr.Captured(0, ot));
+        // a method with type parameters of its own is no value: a call binds them (03 §9.4 rule 3)
+        if (this.functions[chosen].typeParams.length() > binds.length()) {
+            this.error(
+                "LYS-SEM0060",
+                f"'{name}' is generic: nothing but a call binds its type arguments; a lambda that calls it is the value",
+                at
+            );
+            return TExpr.Unknown;
+        }
+        for (p in this.functions[chosen].params) {
+            tys.push(this.subst(p.ty, binds));
+        }
+        result = this.subst(this.returnsOf(chosen, at), binds);
+        return this.closureOver(o, name, tys.toArray(), result, at);
+    }
+
+    /// A closure over `o` of the parameters `tys`, whose body calls `o.name(…)` with them.
+    mut fn closureOver(o: TExpr, name: string, tys: Ty[], result: Ty, at: Span): TExpr {
+        if (result == .Unknown) {
+            return TExpr.Unknown;
+        }
+        let tmp = this.hidden(typeOf(o), at);
+        let names = List<string>.new();
+        let args = List<Arg>.new();
         var k = 0;
-        for (p in method.params) {
-            params.push(ParamInfo { name = p.name, ty = p.ty, default = null });
-            locals.push(p.ty);
-            args.push(TExpr.Local(k + 1, p.ty));
+        for (_ in tys) {
+            names.push(f"$p{k}");
+            args.push(Arg { name = null, value = Expr.Name(f"$p{k}", at) });
             k += 1;
         }
-        info.params = params.toArray();
-        info.env = true;
-        info.returns = rt;
-        info.locals = locals.toArray();
-        let flags = List<bool>.new();
-        for (_ in locals) {
-            flags.push(false);
-        }
-        info.boxed = flags.toArray();
-        info.captures = [CaptureInfo { ty = ot, isCell = false }];
-        let call = TExpr.Call(m, args.toArray(), rt);
-        info.body = if (rt == .Void) [TStmt.Expr(call, at.line), TStmt.Return(null, at.line)]
-            else [TStmt.Return(call, at.line)];
-        this.bound.insert(m, index);
-        return TExpr.Closure(index, [o], fnTy);
+        let callee = Expr.Member(
+            Box<Expr> { value = Expr.Name(this.ctx.localNames[tmp], at) },
+            name,
+            false,
+            at
+        );
+        let body = Expr.Call(Box<Expr> { value = callee }, args.toArray(), at);
+        let closure = this.makeLambda(f"{name}#bound", names.toArray(), tys, result, body, at);
+        return TExpr.Block(
+            [TStmt.SetLocal(tmp, o, at.line)],
+            boxE(closure),
+            typeOf(closure)
+        );
     }
 
     /// The function value of function `target`: a function of its own that takes the value
@@ -19837,6 +19931,14 @@ class Checker {
         let writtenTys = this.writtenArgs;
         this.callExpected = null;
         this.writtenArgs = [];
+        if (this.probing) {
+            this.probing = false;
+            this.probed = candidates;
+            this.probedBinds = this.presetBinds;
+            this.presetBinds = [];
+            this.preChecked = [];
+            return TExpr.Unknown;
+        }
         // the arguments a member's choice checked already (S7c5d2)
         var pre = this.preChecked;
         this.preChecked = [];

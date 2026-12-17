@@ -515,9 +515,13 @@ VM's call path, S7k measurement point 3.
   free in `std.math`, `pow` over `Pow`, free `clamp`; a list's `indexOf(x)` stays. An old name is refused with
   the new one as help. The natives `__int_bits` and `__int_rotate` are unused now, and `BigInt` is no `Pow` yet
   (both SC0e). 448 tests; 1011 cases.
-- **Built, not taken over yet** (2026-12-15): SC0c on `worktree-agent-a643f7271c7a799f2`, SCk2a on
-  `worktree-agent-afd7dd1cc2204a0f0`, both on top of `50cce7e`; both raise the bytecode format to 49. Their
-  cases lie uncommitted in the lyric-spec checkout, the changed ones in `conformance-changed/` of each worktree.
+- **SC0c done** (2026-12-17) — `?T` where a `?U` is taken; `if (let P = e) a else b` as an expression; `++` and
+  `--` on an `int` alone; `x[^n]` on every `Index<int>` that is a `Length`, the prelude's new interface (list,
+  `Deque`, `Bytes`); `1__0` and `1_` refused (`LYS-LEX0005`); a jump out of a `defer` is `LYS-SEM0236`.
+- **SCk2a done** (2026-12-17) — `round(x, digits)`, `median`, `geomean`, `percentile`, `json.of(v)`,
+  `Output.text()`, `fs.tempDir(prefix)`, a repeated option of `std.cli` (`Args.all`); `bench/` uses them. The
+  option of `main` and `json.of` of a map wait for SCk2b. Bytecode format 50. The cold start of one `println`
+  stays (median 727 ms after, 746 before, debug build). 453 tests; 1041 cases.
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
 - Next: **SC** — the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb

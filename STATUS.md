@@ -63,7 +63,7 @@ Lyric 4.x status up to the 4.6 cut is archived at
   the release build (≤ 50 ms). The target programs terminal tool and automation (02) run in CI on
   every Tier 1 target (`examples/targets`). 382 tests, 865 conformance cases, bytecode format 47.
   Blocking 1.0: the release build cannot compile `topwords` (P48, lyric#667).
-- **Open milestone: SC** — the script character (inserted 2026-12-10); S8, security and embedding, follows
+- **Open milestone: S8**, security and embedding; SC, the script character (inserted 2026-12-10), came before
   it. The maintainer set CONTRIBUTING's seven days aside for SC (2026-12-10).
 - **Lyric 5.0.1** (2026-12-10): the tree builds against the stable release, not a pinned commit —
   `lyric.toml` names `toolchain = "5.0.1"`, `lyric5.pin` the version, CI fetches the release's archive.

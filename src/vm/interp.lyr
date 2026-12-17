@@ -1132,7 +1132,8 @@ pub fn fileScopes(granted: string[], all: bool): ?string[] {
     }
     let out = List<string>.new();
     for (s in scopes) {
-        out.push(resolvedPath(s));
+        // a scope that cannot be placed keeps the path as written
+        out.push(resolvedPath(s) ?? (try fsAbsolute(s) catch (_) s));
     }
     return out.toArray();
 }
@@ -1175,7 +1176,7 @@ fn within(
     return () => {
         for (p in paths) {
             let placed = resolvedPath(p);
-            if (!inScopes(scopes, placed)) {
+            if (placed == null || !inScopes(scopes, placed)) {
                 return WaitAnswer { n = -((2 << 32) | scopeRefusal) };
             }
             if (entries) {
@@ -1191,7 +1192,7 @@ fn within(
 
 /// Where the directory entry `name` itself stands: its parent's resolved path and the entry's name,
 /// a link in it not followed. `null` where the resolved path alone counts — a path that ends in `.`
-/// or `..`, a root (no parent).
+/// or `..`, a root (no parent) — and `"\0"` where the parent cannot be placed.
 fn entryPlace(name: string): ?string {
     var abs = try fsAbsolute(name) catch (_) name;
     while (abs.length() > 1 && (abs.endsWith("/") || abs.endsWith("\\"))) {
@@ -1211,6 +1212,9 @@ fn entryPlace(name: string): ?string {
         parent = parent + "/";
     }
     let up = resolvedPath(parent);
+    if (up == null) {
+        return "\u{0}";
+    }
     return (if (up.endsWith("/")) up else up + "/") + last;
 }
 
@@ -1238,8 +1242,10 @@ fn comparable(path: string): string {
 
 /// The path `name` names: absolute, links followed and `..` gone where it exists; where it does
 /// not, its nearest existing parent's so, and the rest as it is written — a file to be made is in
-/// a scope where its directory is.
-fn resolvedPath(name: string): string {
+/// a scope where its directory is. `null` where it cannot be placed: the first part that is
+/// missing is a link that leads nowhere, which a write would make the file of where it leads, or
+/// the parent cannot be listed for the system's refusal.
+fn resolvedPath(name: string): ?string {
     let abs = try fsAbsolute(name) catch (_) name;
     if (let c = try? fsCanonicalize(abs)) {
         return c;
@@ -1266,9 +1272,49 @@ fn resolvedPath(name: string): string {
             tail = if (tail.isEmpty()) name else name + "/" + tail;
         }
         if (let c = try? fsCanonicalize(head)) {
-            return if (tail.isEmpty()) c else c + "/" + tail;
+            if (tail.isEmpty()) {
+                return c;
+            }
+            var first = tail;
+            for (part in tail.split('/')) {
+                first = part.toString();
+                break;
+            }
+            if (linkNamed(c, first)) {
+                return null;
+            }
+            return c + "/" + tail;
         }
     }
+}
+
+/// Whether the directory `dir` holds a link called `name`, or cannot be listed for the system's
+/// refusal. Only a directory that exists is asked, and the iterator is closed on every path.
+fn linkNamed(dir: string, name: string): bool {
+    let wanted = comparable(name);
+    var iter: ?ReadDirIter = null;
+    try {
+        iter = fsReadDir(dir);
+    } catch (e: IoError) {
+        return e.kind == IoErrorKind.PermissionDenied;
+    }
+    var found = false;
+    var denied = false;
+    if (let it = iter) {
+        try {
+            while (!found) {
+                if (let entry = it.next()) {
+                    found = entry.isSymlink && comparable(entry.name) == wanted;
+                } else {
+                    break;
+                }
+            }
+        } catch (e: IoError) {
+            denied = e.kind == IoErrorKind.PermissionDenied;
+        }
+        try? it.close();
+    }
+    return found || denied;
 }
 
 fn lastSeparator(path: string): int {

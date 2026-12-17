@@ -119,6 +119,8 @@ struct ProgramUnit {
     submodules: string[] = [],
     /// The package it is of, by its place among the program's packages; 0 the entry's (S5b).
     package: int = 0,
+    /// Whether the prelude names the module: its blocks reach every module (04 §4 rule 5).
+    prelude: bool = false,
 }
 
 /// Checks a program: its entry, file 0, with the modules it imports, given in the order their
@@ -172,6 +174,9 @@ fn checkModule(
         }
         c.submodules.insert(u.file, Names { names = subs });
         c.modByName.insert(u.name, u.file);
+        if (u.prelude) {
+            c.preludeMods.insert(u.file);
+        }
         c.sources.insert(u.file, u.module.text);
         c.noteKeptBindings(u.file, u.module);
         for (item in u.module.items) {
@@ -251,9 +256,11 @@ class BlockImports {
     modules: Map<string, int>,
     uses: Map<string, ImportUse>,
     order: List<ImportUse>,
+    reach: List<ReachEdge>,
 
     static fn new(): BlockImports {
         return BlockImports {
+            reach = List<ReachEdge>.new(),
             names = Map<string, string>.new(),
             modules = Map<string, int>.new(),
             uses = Map<string, ImportUse>.new(),
@@ -268,6 +275,24 @@ class ImportUse {
     mod: int,
     at: Span,
     var used: bool = false,
+    // a selective import's name, and whether a block it brings was called without it (04 §4 rule 3)
+    var selective: bool = false,
+    var blockUsed: bool = false,
+}
+
+/// The module an import brings, with the import that brings it: the blocks of that module reach
+/// the importer (04 §3 rule 9a).
+class ReachEdge {
+    target: int,
+    use: ImportUse,
+}
+
+class EdgeList {
+    items: List<ReachEdge>,
+}
+
+class ModList {
+    items: List<int>,
 }
 
 /// A selective import's name, to check once every declaration is known: its key, its name and
@@ -571,6 +596,15 @@ class Checker {
     // a method read without a call asks the call's own resolution which function it is: while it
     // asks, `callAmong` records its candidates and the arguments its receiver binds, and stops
     // (03 §8.4 rule 2; SC0e)
+    // the imports of each module, and the modules each passes on with `pub import`: what its
+    // blocks reach (04 §3 rule 9a); the module each plain-block function is of; the modules whose
+    // blocks reach every module (what the prelude names); the block function the last lookup
+    // found out of reach, -1 for none
+    reachEdges: Map<int, EdgeList> = Map<int, EdgeList>.new(),
+    reachPasses: Map<int, ModList> = Map<int, ModList>.new(),
+    blockMod: Map<int, int> = Map<int, int>.new(),
+    preludeMods: Set<int> = Set<int>.new(),
+    var unseen: int = -1,
     var probing: bool = false,
     var probed: int[] = [],
     var probedBinds: Ty[] = [],
@@ -984,6 +1018,153 @@ class Checker {
         }
     }
 
+    /// What the import that bound `bound` brings: the blocks of `target` reach the module, or the
+    /// block, the import is in (Lyric 5 04 §3 rule 9a); `pub` passes them on.
+    mut fn noteReach(
+        target: int,
+        bound: string,
+        isPub: bool,
+        selective: bool,
+        frame: ?BlockImports
+    ): void {
+        let use = if (frame != null) frame.uses.get(bound)
+            else this.importUses.get(f"{this.mod}:{bound}");
+        if (use == null) {
+            return;
+        }
+        use.selective = selective;
+        let edge = ReachEdge { target = target, use = use };
+        if (frame != null) {
+            frame.reach.push(edge);
+            return;
+        }
+        if (let known = this.reachEdges.get(this.mod)) {
+            known.items.push(edge);
+        } else {
+            let list = List<ReachEdge>.new();
+            list.push(edge);
+            this.reachEdges.insert(this.mod, EdgeList { items = list });
+        }
+        if (isPub) {
+            if (let known = this.reachPasses.get(this.mod)) {
+                known.items.push(target);
+            } else {
+                let list = List<int>.new();
+                list.push(target);
+                this.reachPasses.insert(this.mod, ModList { items = list });
+            }
+        }
+    }
+
+    /// Whether the blocks of module `b` come with module `from`, as it passes them on (`pub
+    /// import` chains, 04 §4 rule 2).
+    fn passesOn(from: int, b: int, depth: int): bool {
+        if (from == b) {
+            return true;
+        }
+        if (depth > 16) {
+            return false;
+        }
+        if (let passed = this.reachPasses.get(from)) {
+            for (t in passed.items) {
+                if (this.passesOn(t, b, depth + 1)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether module `a` sees the blocks of module `b`: its own, an import's, one passed on.
+    fn sees(a: int, b: int): bool {
+        if (a == b || b < 0 || this.preludeMods.contains(b)) {
+            return true;
+        }
+        if (let edges = this.reachEdges.get(a)) {
+            for (e in edges.items) {
+                if (this.passesOn(e.target, b, 0)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the plain-block function `fi` is there where this code stands: its block's module is
+    /// this one, the prelude's, or reached by an import of this module or of a block around the
+    /// code (04 §3 rule 9a). The import that reaches it is used.
+    mut fn canSee(fi: int): bool {
+        let bm = this.blockMod.get(fi);
+        if (bm == null) {
+            return true;
+        }
+        let b = bm;
+        if (b == this.mod || b < 0 || this.preludeMods.contains(b)) {
+            return true;
+        }
+        var c: ?FnCtx = this.ctx;
+        while (c != null) {
+            var k = c.scopes.length() - 1;
+            while (k >= 0) {
+                if (let frame = c.scopes[k].imports) {
+                    for (e in frame.reach) {
+                        if (this.passesOn(e.target, b, 0)) {
+                            this.markBlock(e.use);
+                            return true;
+                        }
+                    }
+                }
+                k -= 1;
+            }
+            c = c.outer;
+        }
+        if (let edges = this.reachEdges.get(this.mod)) {
+            for (e in edges.items) {
+                if (this.passesOn(e.target, b, 0)) {
+                    this.markBlock(e.use);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// A block an import brings is called: a qualified import is used; a selective one is not, by
+    /// that alone.
+    fn markBlock(use: ImportUse): void {
+        if (use.selective) {
+            use.blockUsed = true;
+        } else {
+            use.used = true;
+        }
+    }
+
+    /// `m` where it is there, else null, and the function out of reach noted for the error.
+    mut fn vis(m: ?int): ?int {
+        if (m == null) {
+            return null;
+        }
+        let f = m;
+        if (this.canSee(f)) {
+            return m;
+        }
+        this.unseen = f;
+        return null;
+    }
+
+    /// Two plain-block functions of modules neither of which sees the other: where both reach a
+    /// call, it is refused (`LYS-SEM0235`), not where they are declared (04 §3 rule 9a).
+    fn unrelatedBlocks(f: int, g: int): bool {
+        let a = this.blockMod.get(f);
+        let b = this.blockMod.get(g);
+        if (a == null || b == null) {
+            return false;
+        }
+        let x = a;
+        let y = b;
+        return x != y && !this.sees(x, y) && !this.sees(y, x);
+    }
+
     /// Whether module `name` is one the program holds, or std.collections, whose names are the
     /// prelude's.
     mut fn holdsModule(name: string): bool {
@@ -1001,6 +1182,7 @@ class Checker {
         if (!this.noteImport(bound, at, isPub, frame)) {
             return;
         }
+        this.noteReach(target, bound, isPub, false, frame);
         if (frame != null) {
             frame.modules.insert(bound, target);
             return;
@@ -1142,6 +1324,7 @@ class Checker {
                 if (!this.noteImport(bound, it.span, im.isPub, frame)) {
                     continue;
                 }
+                this.noteReach(target, bound, im.isPub, true, frame);
                 // a declaration of the module's own keeps its name
                 let own = this.viewOf(this.mod).get(bound);
                 if (frame != null || own == null || own != this.declKey(bound)) {
@@ -1248,7 +1431,7 @@ class Checker {
             let place = f"{use.at.file}:{use.at.start}";
             if (!use.used && !this.ctx.fixing && !this.warnedImports.contains(place)) {
                 this.warnedImports.insert(place);
-                this.warn("LYS-SEM0072", f"the import '{use.name}' is never used", use.at);
+                this.warnUnused(use);
             }
         }
     }
@@ -1293,9 +1476,23 @@ class Checker {
     mut fn unusedImports(): void {
         for (use in this.importOrder) {
             if (!use.used) {
-                this.warn("LYS-SEM0072", f"the import '{use.name}' is never used", use.at);
+                this.warnUnused(use);
             }
         }
+    }
+
+    /// An import nothing used (`LYS-SEM0072`); a selective one of which no name is used but whose
+    /// blocks were called says what keeps the blocks (04 §4 rule 3).
+    mut fn warnUnused(use: ImportUse): void {
+        if (use.blockUsed) {
+            this.warn(
+                "LYS-SEM0072",
+                f"the import '{use.name}' is never used, and a selective import brings the blocks of its module only where a name of it is used: the module imported without a list, `import util`, keeps them",
+                use.at
+            );
+            return;
+        }
+        this.warn("LYS-SEM0072", f"the import '{use.name}' is never used", use.at);
     }
 
     mut fn viewOf(m: int): Map<string, string> {
@@ -3261,6 +3458,7 @@ class Checker {
         this.declareStatics(index, x.statics);
         for (m in x.methods) {
             let fi = this.declareFn(m, index);
+            this.noteBlockFn(fi, x);
             // a conformance block's member answers its block's conformances (05 §3 rule 4;
             // S7c5d2)
             if (x.conforms.length() > 0) {
@@ -3273,6 +3471,14 @@ class Checker {
             }
         }
         this.restoreAnswers(index);
+    }
+
+    /// A function of a block without a conformance is of the block's module: its methods reach the
+    /// modules that import it (04 §3 rule 9a); a conformance block's are the program's (rule 10).
+    mut fn noteBlockFn(fi: int, x: ExtendDecl): void {
+        if (x.conforms.length() == 0) {
+            this.blockMod.insert(fi, this.mod);
+        }
     }
 
     /// Adds `fi` to the members of `name` that type `index` has more than one of (S7c5d2).
@@ -3326,6 +3532,7 @@ class Checker {
         this.declareStatics(inst, x.statics);
         for (m in x.methods) {
             let fi = this.declareFn(m, inst);
+            this.noteBlockFn(fi, x);
             // a conformance block's member answers its block's conformances (05 §3 rule 4)
             if (x.conforms.length() > 0) {
                 this.memberSite.insert(fi, f"{x.span.file}:{x.span.start}");
@@ -3443,6 +3650,7 @@ class Checker {
                 continue;
             }
             let fi = this.declareFn(m, index);
+            this.noteBlockFn(fi, x);
             this.blanketFns.push(fi);
             info.methods.insert(m.name, fi);
             let known = this.blankets.get(m.name);
@@ -3595,7 +3803,7 @@ class Checker {
         var pick = -1;
         var binds: Ty[] = [];
         for (fi in fns) {
-            if (this.functions[fi].isStatic != statics) {
+            if (this.functions[fi].isStatic != statics || !this.canSee(fi)) {
                 continue;
             }
             // a block with a parameter only its conformance names reaches no type yet: it is
@@ -3619,7 +3827,9 @@ class Checker {
         if (pick < 0) {
             for (fi in fns) {
                 let e = this.functions[fi].owner;
-                if (this.functions[fi].isStatic != statics || this.types[e].openAt.length() == 0) {
+                if (this.functions[fi].isStatic != statics
+                    || this.types[e].openAt.length() == 0
+                    || !this.canSee(fi)) {
                     continue;
                 }
                 if (let b = this.openCallBinds(e, t)) {
@@ -5035,6 +5245,7 @@ class Checker {
         }
         for (m in x.methods) {
             let fi = this.declareFn(m, index);
+            this.noteBlockFn(fi, x);
             if (m.typeParams.length() == 0) {
                 this.functions[fi].typeParams = merged.toArray();
             }
@@ -10134,6 +10345,18 @@ class Checker {
                 aliases.modules.insert(last, u.file);
             }
             this.modAliases.insert(0, aliases);
+            // the modules a one-liner names without an import reach it as an import would
+            let edge = ReachEdge {
+                target = u.file,
+                use = ImportUse { name = last, mod = 0, at = nowhereSpan, used = true },
+            };
+            if (let held = this.reachEdges.get(0)) {
+                held.items.push(edge);
+            } else {
+                let list = List<ReachEdge>.new();
+                list.push(edge);
+                this.reachEdges.insert(0, EdgeList { items = list });
+            }
         }
     }
 
@@ -16169,7 +16392,7 @@ class Checker {
         if (let set = this.setOf(index, name)) {
             let statics = List<int>.new();
             for (c in set) {
-                if (this.functions[c].isStatic) {
+                if (this.functions[c].isStatic && this.canSee(c)) {
                     statics.push(c);
                 }
             }
@@ -16187,7 +16410,7 @@ class Checker {
                 return this.thunk(pick, at);
             }
         }
-        let m = this.methodOf(index, name);
+        let m = this.vis(this.methodOf(index, name));
         if (m != null && this.functions[m].isStatic) {
             this.mayName(index, name, at);
             return this.thunk(m, at);
@@ -18825,6 +19048,7 @@ class Checker {
         let writtenTys = this.writtenArgs;
         this.callExpected = null;
         this.writtenArgs = [];
+        this.unseen = -1;
         let t = typeOf(receiver);
         if (let d = this.synthDebug(t, receiver, method, args, at)) {
             return d;
@@ -19032,7 +19256,7 @@ class Checker {
                 if ((picked ?? 0) < 0) {
                     return TExpr.Unknown;
                 }
-                let m = picked ?? this.methodOf(i, method);
+                let m = picked ?? this.vis(this.methodOf(i, method));
                 let checkedArgs = this.pickedArgs;
                 this.pickedArgs = [];
                 // a generic block's member: on an instance that meets its constraints (rule 2)
@@ -19184,7 +19408,7 @@ class Checker {
                     let g = this.shapeTemplate(shapeKind(t), parts.length(), false);
                     let fixedHas = fixed >= 0 && this.types[fixed].methods.containsKey(method);
                     if (g >= 0 && !fixedHas) {
-                        if (let m = this.types[g].methods.get(method)) {
+                        if (let m = this.vis(this.types[g].methods.get(method))) {
                             if (!this.meetsBlock(parts, this.functions[m].blockParams)) {
                                 this.error(
                                     "LYS-SEM0134",
@@ -19218,7 +19442,7 @@ class Checker {
                 // a block on this list type alone, `extend int[] { … }` (S7c4c3b)
                 let inst = this.entryOf(t);
                 if (i >= 0 && inst >= 0 && inst != i) {
-                    var own = this.types[inst].ownMethods.get(method);
+                    var own = this.vis(this.types[inst].ownMethods.get(method));
                     // of several, the one the arguments choose; a template's goes on below
                     if (this.types[inst].sets.containsKey(method)) {
                         let picked = this.pickMember(inst, method, args, at);
@@ -19254,7 +19478,7 @@ class Checker {
                     if ((picked ?? 0) < 0) {
                         return TExpr.Unknown;
                     }
-                    let m = picked ?? this.types[i].methods.get(method);
+                    let m = picked ?? this.vis(this.types[i].methods.get(method));
                     let checkedArgs = this.pickedArgs;
                     this.pickedArgs = [];
                     if (m != null) {
@@ -19360,6 +19584,12 @@ class Checker {
     /// only the types that had the member get — `position` the iterators and the collections that carry
     /// the iterator's terminators, `clamp` the types that are `Ordered`.
     mut fn renamedHint(t: Ty, typeName: string, method: string): ?string {
+        // a method a block adds in a module this one does not reach (04 §3 rule 9a, §4 rule 8)
+        if (this.unseen >= 0) {
+            let at = this.blockMod.get(this.unseen) ?? -1;
+            let home = this.modNames.get(at) ?? "another module";
+            return f"'{method}' is added to {typeName} by a block in the module '{home}', which this module does not import: a block's methods reach the modules that import its module, directly or through a `pub import`";
+        }
         if (method == "position") {
             let iterator = this.typeIndex.get("Iterator") ?? -1;
             let collection = this.typeIndex.get("__Collection") ?? -1;
@@ -19574,7 +19804,7 @@ class Checker {
         if ((picked ?? 0) < 0) {
             return TExpr.Unknown;
         }
-        let m = picked ?? this.methodOf(typeIndex, method);
+        let m = picked ?? this.vis(this.methodOf(typeIndex, method));
         let checkedArgs = this.pickedArgs;
         this.pickedArgs = [];
         // `P.default()` of a type that has one without its own (S7c6c1)
@@ -19632,8 +19862,20 @@ class Checker {
     /// 4, `LYS-SEM0122`). Null where the type has one member of the name; -1 after an error.
     mut fn pickMember(i: int, name: string, args: Arg[], at: Span): ?int {
         let info = this.types[i];
-        let set = this.setOf(i, name);
-        if (set == null) {
+        let all = this.setOf(i, name);
+        if (all == null) {
+            return null;
+        }
+        // the members of the name that are there where this code stands (04 §3 rule 9a)
+        let set = List<int>.new();
+        for (c in all) {
+            if (this.canSee(c)) {
+                set.push(c);
+            } else {
+                this.unseen = c;
+            }
+        }
+        if (set.length() == 0) {
             return null;
         }
         let byCount = List<int>.new();
@@ -19648,6 +19890,31 @@ class Checker {
         }
         if (byCount.length() == 1) {
             return byCount[0];
+        }
+        // the blocks of two modules, neither seeing the other, both reach the call and add its name
+        // at a count it takes: taking one would follow the order of the imports (04 §3 rule 9a)
+        var apart = false;
+        var x = 0;
+        while (x < byCount.length()) {
+            var y = x + 1;
+            while (y < byCount.length()) {
+                apart = apart
+                    || (this.unrelatedBlocks(byCount[x], byCount[y])
+                        && !this.standApart(byCount[x], byCount[y]));
+                y += 1;
+            }
+            x += 1;
+        }
+        if (apart) {
+            this.error(
+                "LYS-SEM0235",
+                f"'{name}' of {info.name} is added by the blocks of two modules this one imports, at a count the call takes: import one of them only, or call it through a conformance",
+                at
+            );
+            for (a in args) {
+                this.expr(a.value, null);
+            }
+            return -1;
         }
         if (byCount.length() == 0) {
             this.error(
@@ -19822,7 +20089,7 @@ class Checker {
                     let g = set[j];
                     var k = 0;
                     while (k < j && !this.refusedMembers.containsKey(g)) {
-                        if (!this.standApart(set[k], g)) {
+                        if (!this.standApart(set[k], g) && !this.unrelatedBlocks(set[k], g)) {
                             this.refusedMembers.insert(g, true);
                             this.error(
                                 "LYS-SEM0121",
@@ -19952,7 +20219,7 @@ class Checker {
         var count = 0;
         if (let w = want) {
             for (c in set) {
-                if (this.functions[c].isStatic) {
+                if (this.functions[c].isStatic || !this.canSee(c)) {
                     continue;
                 }
                 let tys = List<Ty>.new();

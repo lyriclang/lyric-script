@@ -1,7 +1,8 @@
 // Scopes on rights (S8e; Script 01 S1, S3): a grant may name a scope — `file=./data` —, and then
 // the script's file calls reach what lies at or below it, `..` and links resolved; what lies
 // outside is refused as the system refuses, `PermissionDenied`, in the scopes' words.
-import std.fs { createDir, exists, removeAll, tempDir };
+import std.core { StringBuilder };
+import std.fs { createDir, exists, readText, removeAll, tempDir, writeText };
 import std.process { Command };
 import std.test { assertEq, assertTrue };
 import lyric_script.embed { vmOf };
@@ -112,5 +113,107 @@ fn aLinkDoesNotLeaveTheScope(): void {
     let said = put(inst, f"{dir}/in/link/x.txt");
     assertTrue(said.contains("outside the scopes"), said);
     assertTrue(!exists(f"{dir}/out/x.txt"), "a link left the scope");
+    try? removeAll(dir);
+}
+
+// Every file call the library has reaches the system through a native that the scopes check
+// (S8e), the temporary ones the milestone SC gave a prefix (`tempDir("x-")`) and the lookup the
+// process module makes for a program's file (`__fs_metadata`) among them: each one's path outside
+// the scopes is refused in their words, and what lies inside still works.
+let probes: (string, string)[] = [
+    ("readText", "readText(o)"),
+    ("readBytes", "readBytes(o)"),
+    ("writeText", "writeText(o, \"x\")"),
+    ("writeBytes", "writeBytes(o, Bytes.of([1]))"),
+    ("appendText", "appendText(o, \"x\")"),
+    ("open", "File.open(o)"),
+    ("create", "File.create(o)"),
+    ("lines", "lines(o)"),
+    ("metadata", "metadata(o)"),
+    ("createDir", "createDir(o + \"/d\")"),
+    ("createDirAll", "createDirAll(o + \"/d/e\")"),
+    ("remove", "remove(o + \"/f.txt\")"),
+    ("removeDir", "removeDir(o)"),
+    ("removeAll", "removeAll(o)"),
+    ("renameTo", "rename(i + \"/f.txt\", o + \"/g.txt\")"),
+    ("renameFrom", "rename(o + \"/f.txt\", i + \"/g.txt\")"),
+    ("canonicalize", "canonicalize(o)"),
+    ("readDir", "readDir(o)"),
+    ("copyFrom", "copy(o + \"/f.txt\", i + \"/c.txt\")"),
+    ("copyTo", "copy(i + \"/f.txt\", o + \"/c.txt\")"),
+    ("walk", "walk(o).next()"),
+    ("glob", "glob(o + \"/*\")"),
+    ("tempDir", "tempDir()"),
+    ("tempDirNamed", "tempDir(\"x-\")"),
+    ("tempFile", "tempFile()"),
+];
+
+// the script with a function for each probe: the message of the error it ends in
+fn probeSource(): string {
+    let out = StringBuilder.new();
+    out.append(
+        "import std.fs { File, appendText, canonicalize, copy, createDir, createDirAll, exists, glob, lines, metadata, readBytes, readDir, readText, remove, removeAll, removeDir, rename, tempDir, tempFile, walk, writeBytes, writeText }\n"
+    );
+    for ((name, call) in probes) {
+        out.append(
+            f"fn probe_{name}(i: string, o: string): string {{\n    try {{\n        {call}\n        return \"allowed\"\n    }} catch (e: IoError) {{\n        return e.message()\n    }}\n}}\n"
+        );
+    }
+    out.append("fn seen(o: string): bool = exists(o)\n");
+    return out.toString();
+}
+
+@Test
+fn everyFileCallOutsideTheScopesIsRefused(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/in");
+    try! createDir(f"{dir}/out");
+    try! writeText(f"{dir}/in/f.txt", "inside");
+    try! writeText(f"{dir}/out/f.txt", "outside");
+    let inst = try! vmOf().load("t.lyrs", probeSource(), [f"file={dir}/in"]);
+    try! inst.init(Budget { });
+    for ((name, _) in probes) {
+        let said = text(
+            try! inst.call(
+                f"probe_{name}",
+                [Value.Str(f"{dir}/in"), Value.Str(f"{dir}/out")],
+                Budget { }
+            )
+        );
+        assertTrue(said.contains("outside the scopes"), f"{name}: {said}");
+    }
+    // a lookup answers as a missing file does
+    let looked = try! inst.call("seen", [Value.Str(f"{dir}/out/f.txt")], Budget { });
+    assertTrue(
+        match (looked) {
+            .Ok(.Bool(false)) => true,
+            _ => false,
+        },
+        "a lookup outside the scopes found the file"
+    );
+    // nothing outside was touched
+    assertEq(try! readText(f"{dir}/out/f.txt"), "outside");
+    assertTrue(
+        !exists(f"{dir}/out/g.txt") && !exists(f"{dir}/out/c.txt") && !exists(f"{dir}/out/d")
+    );
+    try? removeAll(dir);
+}
+
+@Test
+fn theCallsOfTheLibraryInsideTheScopesWork(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/in");
+    try! writeText(f"{dir}/in/f.txt", "inside");
+    let inst = try! vmOf().load("t.lyrs", probeSource(), [f"file={dir}/in"]);
+    try! inst.init(Budget { });
+    // the same calls with the outside path inside: allowed, or an error of the system's own
+    let said = text(
+        try! inst.call(
+            "probe_readText",
+            [Value.Str(f"{dir}/in"), Value.Str(f"{dir}/in/f.txt")],
+            Budget { }
+        )
+    );
+    assertEq(said, "allowed");
     try? removeAll(dir);
 }

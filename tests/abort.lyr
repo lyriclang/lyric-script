@@ -1,9 +1,15 @@
 // An abort (S8b3; Script 01 S5b): it ends an instance at once — a halted call, parked tasks —
 // without a `defer`, and closes what its script left open; what the script closed itself the
 // instance does not keep.
+import std.collections { List };
 import std.fs { exists, readDir, removeAll, tempDir };
+import std.os { Platform, platform };
+import std.process { Command };
+import std.task { sleep };
 import std.test { assertEq, assertTrue };
+import std.time { Duration };
 import lyric_script.embed { vmOf };
+import lyric_script.vm.heap { ScriptDir };
 import lyric_script.vm.interp { Budget, CallResult, Instance, InstanceMisuse, InstancePhase };
 import lyric_script.vm.value { Value };
 
@@ -105,4 +111,85 @@ fn aFileTheScriptClosedIsNotKept(): void {
     // the last call's file is forgotten at the next call's start
     assertTrue(inst.shared.resources.length() <= 1, f"{inst.shared.resources.length()} kept");
     try? removeAll(dir);
+}
+
+// what the milestone SC made the script able to open — the child of a command literal, a directory
+// made with a prefix — is ended or closed by an abort as what S8 knew was (STATUS P54).
+
+// a program that writes its marker after two seconds, where the system has Python
+fn python(): ?string {
+    let name = if (platform() == Platform.Windows) "python" else "python3";
+    let made = try? Command { program = name, args = ["-c", "pass"] }.output();
+    if (made == null || !made.status.success()) {
+        return null;
+    }
+    return name;
+}
+
+let lateMarker: string = "import time, sys; time.sleep(2); open(sys.argv[1], 'w').write('x')";
+
+let literal: string = "fn slow(py: string, code: string, marker: string): int {\n    let out = $`{py} -c {code} {marker}`\n    return out.length()\n}\n";
+
+fn withProcess(): Instance {
+    let inst = try! vmOf().load("t.lyrs", literal, ["process"]);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn slowCall(inst: Instance, py: string, marker: string, budget: Budget): CallResult {
+    return try! inst.call(
+        "slow",
+        [Value.Str(py), Value.Str(lateMarker), Value.Str(marker)],
+        budget
+    );
+}
+
+@Test
+fn anAbortKillsTheChildOfACommandLiteral(): void {
+    let py = python();
+    if (py == null) {
+        return;
+    }
+    let dir = try! tempDir();
+    // the control: the child left alone writes its marker
+    let alone = withProcess();
+    assertTrue(!halted(slowCall(alone, py, f"{dir}/alone", Budget { })));
+    assertTrue(exists(f"{dir}/alone"), "the child writes its marker");
+    // the literal waits for its child, the deadline halts the wait, the abort ends the child
+    let inst = withProcess();
+    assertTrue(
+        halted(slowCall(inst, py, f"{dir}/killed", Budget { deadline = Duration.ofMillis(300) }))
+    );
+    assertTrue(aborted(try! inst.abort()));
+    try? sleep(Duration.ofMillis(3500));
+    assertTrue(!exists(f"{dir}/killed"), "the child of the literal outlived the abort");
+    try? removeAll(dir);
+}
+
+@Test
+fn anAbortLeavesATemporaryDirectoryAndClosesItsHandle(): void {
+    let inst = try! vmOf().load(
+        "t.lyrs",
+        "import std.fs { ReadDirIter, readDir, tempDir }\nvar kept: ?ReadDirIter = null\nfn make(): string {\n    let d = tempDir(\"abort-\")\n    kept = readDir(d)\n    return d\n}\n",
+        ["file"]
+    );
+    try! inst.init(Budget { });
+    let made = match (try! inst.call("make", [], Budget { })) {
+        .Ok(.Str(d)) => d,
+        _ => "",
+    };
+    assertTrue(made.contains("abort-") && exists(made), made);
+    let dirs = List<ScriptDir>.new();
+    for (h in inst.shared.resources) {
+        if (h is ScriptDir) {
+            dirs.push(h);
+        }
+    }
+    assertEq(dirs.length(), 1);
+    assertTrue(!dirs[0].closed, "closed before the abort");
+    try! inst.abort();
+    assertTrue(dirs[0].closed, "the handle on the directory is still open");
+    // the directory itself is the script's: an abort deletes none
+    assertTrue(exists(made), "the abort deleted the temporary directory");
+    try? removeAll(made);
 }

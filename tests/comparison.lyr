@@ -5,6 +5,8 @@ import std.test { assertEq };
 import lyric_script.compiler.checker { Checked, ProgramUnit, checkModule };
 import lyric_script.compiler.codegen { generate };
 import lyric_script.compiler.parser { parse };
+import lyric_script.loader { loadProgram };
+import lyric_script.stdsrc { isPreludeModule };
 import lyric_script.vm.interp { run };
 import lyric_script.vm.module { Module, check };
 
@@ -44,6 +46,68 @@ fn value(entry: string, mods: (string, string)[]): int {
         .Scalar(bits) => bits as int,
         _ => -999,
     };
+}
+
+/// A script as the command line reads it, the standard library's modules it names loaded.
+fn full(text: string): Checked {
+    let l = loadProgram("t.lyrs", text);
+    let imported = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            imported.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                    prelude = isPreludeModule(l.names[k]),
+                }
+            );
+        }
+    }
+    return checkModule(l.parses[0].module, imported.toArray(), l.collections, l.numbers, l.bytes);
+}
+
+/// What `go()` of a script with the library gives, as an `int`.
+fn fullValue(text: string): int {
+    let c = full(text);
+    for (e in c.errors) {
+        assertEq(e.message, "", "the program checks");
+    }
+    let module = generate(c.program, "t");
+    for (fault in check(module)) {
+        assertEq(fault.message, "", "the module is sound");
+    }
+    return match (run(module, "go", [], -1)) {
+        .Scalar(bits) => bits as int,
+        _ => -999,
+    };
+}
+
+/// The codes of a script's errors and then its warnings, the library loaded.
+fn fullSaid(text: string): string[] {
+    let out = List<string>.new();
+    let c = full(text);
+    for (e in c.errors) {
+        out.push(e.code);
+    }
+    for (w in c.warnings) {
+        out.push(w.code);
+    }
+    return out.toArray();
+}
+
+/// The first error's message and help, the library loaded.
+fn fullFirst(text: string): string {
+    let c = full(text);
+    for (e in c.errors) {
+        return e.message + "|" + (e.help ?? "");
+    }
+    for (w in c.warnings) {
+        return w.message + "|" + (w.help ?? "");
+    }
+    return "";
 }
 
 /// The codes of a program's errors and warnings, parse errors first.
@@ -129,4 +193,53 @@ fn aGenericAliasGoesThroughModules(): void {
         2 + 3 + 5 + 2
     );
     assertEq(said("import shapes\nfn f(p: shapes.Pair<int, int>) { }", [shapes]), ["LYS-SEM0026"]);
+}
+
+// --- 2. a tuple taken apart by a block or a lambda (Lyric 5 02 BlockParam, LambdaParam) --------
+
+@Test
+fn aTrailingBlockTakesATupleApart(): void {
+    assertEq(
+        fullValue(
+            "fn go(): int {\n    let ps = [(1, 2), (3, 4)]\n    let s = ps.map { (a, b) => a + b }\n    return s[0] * 10 + s[1]\n}"
+        ),
+        3 * 10 + 7
+    );
+    // nested, with `_`, beside a name
+    assertEq(
+        fullValue(
+            "fn go(): int {\n    let ps = [(1, (2, 3)), (4, (5, 6))]\n    let a = ps.map { (x, (_, z)) => x * z }\n    let t = ps.fold(0) { acc, (x, (y, _)) => acc + x * y }\n    return a[0] + a[1] + t\n}"
+        ),
+        3 + 24 + 2 + 20
+    );
+    // a map's entries
+    assertEq(
+        fullValue(
+            "fn go(): int {\n    let m = [\"a\": 1, \"b\": 2, \"c\": 3]\n    return m.entries().filter { (k, v) => v > 1 }.map { (k, v) => v }.toList().length()\n}"
+        ),
+        2
+    );
+    // a block of two parameters goes on as it did
+    assertEq(fullValue("fn go(): int = [1, 2, 3].fold(0) { acc, x => acc + x }"), 6);
+}
+
+@Test
+fn aLambdaTakesATupleApartInDoubleParentheses(): void {
+    assertEq(
+        fullValue(
+            "fn go(): int {\n    let f = ((a, b): (int, int)) => a * b\n    let g = [(2, 3), (4, 5)].map(((a, b)) => a + b)\n    return f((6, 7)) + g[0] + g[1]\n}"
+        ),
+        42 + 5 + 9
+    );
+}
+
+@Test
+fn twoParametersAtOneTupleAreRefusedOnceWithTheRemedy(): void {
+    assertEq(fullSaid("fn go(): int = [(1, 2)].map((a, b) => a + b).length()"), ["LYS-SEM0001"]);
+    assertEq(
+        fullFirst("fn go(): int = [(1, 2)].map((a, b) => a + b).length()"),
+        "the position expects a function of 1 parameters; this lambda takes 2|to take the tuple apart, write ((a, b)) => …, or in a trailing block { (a, b) => … }"
+    );
+    // a tuple pattern of the wrong size is the destructuring's own error
+    assertEq(fullSaid("fn go(): int = [(1, 2)].map { (a, b, c) => a }.length()"), ["LYS-SEM0058"]);
 }

@@ -18602,6 +18602,32 @@ class Checker {
         let want = expectedFn(settled);
         let names = List<string>.new();
         let tys = List<Ty>.new();
+        // a tuple pattern in the parameters (Lyric 5 02 `BlockParam`): the body begins by taking
+        // the parameter apart
+        var shaped = body;
+        let takes = List<Stmt>.new();
+        for (p in params) {
+            if (let pat = p.pattern) {
+                takes.push(Stmt.Destructure(false, pat, Expr.Name(p.name, p.span), null, p.span));
+            }
+        }
+        if (takes.length() > 0) {
+            match (body) {
+                .Block(b, bat) => {
+                    for (s in b.stmts) {
+                        takes.push(s);
+                    }
+                    shaped = Expr.Block(Block { stmts = takes.toArray(), span = b.span }, bat);
+                }
+                _ => {
+                    takes.push(Stmt.Expr(body, spanOf(body)));
+                    shaped = Expr.Block(
+                        Block { stmts = takes.toArray(), span = spanOf(body) },
+                        spanOf(body)
+                    );
+                }
+            }
+        }
         if (implicit) {
             if (want == null || want.params.length() > 1) {
                 this.error(
@@ -18620,11 +18646,31 @@ class Checker {
         } else {
             let fits = want != null && want.params.length() == params.length();
             if (want != null && !fits) {
-                this.error(
+                // `(a, b) => …` takes two parameters (Lyric 5 02 `LambdaParam`): where the position
+                // gives one tuple of two, the tuple is taken apart by a pattern
+                var help: ?string = null;
+                if (want.params.length() == 1 && params.length() >= 2) {
+                    match (want.params[0]) {
+                        .Tuple(tt) => {
+                            if (tt.elements.length() == params.length()) {
+                                let each = List<string>.new();
+                                for (p in params) {
+                                    each.push(p.name);
+                                }
+                                let shown = each.toArray().join(", ");
+                                help = f"to take the tuple apart, write (({shown})) => …, or in a trailing block {{ ({shown}) => … }}";
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+                this.errorHelp(
                     "LYS-SEM0001",
                     f"the position expects a function of {want.params.length()} parameters; this lambda takes {params.length()}",
+                    help,
                     at
                 );
+                return TExpr.Unknown;
             }
             var k = 0;
             for (p in params) {
@@ -18655,13 +18701,13 @@ class Checker {
         // a generator lambda (Lyric 5 10 §1 rule 11): a yield of its own makes each call give a
         // coroutine over the call's arguments and the lambda's captures — its body that of a
         // closure the call wraps, typed by the lambda's result type where one is known
-        var made = body;
-        match (body) {
+        var made = shaped;
+        match (shaped) {
             .Block(b, bat) => {
                 if (hasOwnYield(b)) {
                     made = Expr.Call(
                         Box<Expr> { value = Expr.Name("<generator>", bat) },
-                        [Arg { name = null, value = body }],
+                        [Arg { name = null, value = shaped }],
                         bat
                     );
                 }
@@ -20745,9 +20791,20 @@ class Checker {
         }
         if (typeParams.length() > 0) {
             var d = 0;
+            // a lambda already refused leaves what it would have bound open: one diagnostic
+            var refused = false;
             for (k in deferred) {
                 let want = this.substOpen(params[k].ty, binds.toArray());
                 let v = this.expr(deferredArgs[d], want);
+                match (typeOf(v)) {
+                    .Unknown => {
+                        refused = true;
+                    }
+                    .Fn(ft) => {
+                        refused = refused || ft.result.value == .Unknown;
+                    }
+                    _ => { }
+                }
                 this.bind(params[k].ty, typeOf(v), binds);
                 given[k] = v;
                 d += 1;
@@ -20769,11 +20826,13 @@ class Checker {
             for (tp in typeParams) {
                 let b = binds[j];
                 if (b == null) {
-                    this.error(
-                        "LYS-SEM0060",
-                        f"nothing here says what '{tp.name}' of '{name}' is: write it",
-                        at
-                    );
+                    if (!refused) {
+                        this.error(
+                            "LYS-SEM0060",
+                            f"nothing here says what '{tp.name}' of '{name}' is: write it",
+                            at
+                        );
+                    }
                     args.push(Ty.Unknown);
                 } else {
                     for (c in tp.constraints) {

@@ -1,8 +1,10 @@
 // Scopes on rights (S8e; Script 01 S1, S3): a grant may name a scope — `file=./data` —, and then
 // the script's file calls reach what lies at or below it, `..` and links resolved; what lies
 // outside is refused as the system refuses, `PermissionDenied`, in the scopes' words.
+import std.collections { List };
 import std.core { StringBuilder };
 import std.fs { createDir, exists, readText, removeAll, tempDir, writeText };
+import std.os { Platform, platform };
 import std.process { Command };
 import std.test { assertEq, assertTrue };
 import lyric_script.embed { vmOf };
@@ -215,5 +217,101 @@ fn theCallsOfTheLibraryInsideTheScopesWork(): void {
         )
     );
     assertEq(said, "allowed");
+    try? removeAll(dir);
+}
+
+// The entry of a link is what remove and rename act on, and a link that leads nowhere is no place
+// for a new file (01 S1; S8e): `scoped` is a directory `in` whose scope the calls are fenced by.
+let entrySource: string = "import std.fs { remove, removeDir, rename, writeText }\nfn attempt(job: fn() -> void): string {\n    try {\n        job()\n        return \"done\"\n    } catch (e: IoError) {\n        return e.message()\n    }\n}\nfn rm(p: string): string = attempt(() => remove(p))\nfn rmdir(p: string): string = attempt(() => removeDir(p))\nfn mv(a: string, b: string): string = attempt(() => rename(a, b))\nfn put(p: string): string = attempt(() => writeText(p, \"x\"))\n";
+
+fn entries(scope: string): Instance {
+    let inst = try! vmOf().load("t.lyrs", entrySource, [f"file={scope}"]);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn said(inst: Instance, name: string, args: string[]): string {
+    let values = List<Value>.new();
+    for (a in args) {
+        values.push(Value.Str(a));
+    }
+    return text(try! inst.call(name, values.toArray(), Budget { }));
+}
+
+// a link at `link` to `target`: a junction on Windows, which asks no right, else a symbolic link;
+// false where it could not be made
+fn linked(link: string, target: string): bool {
+    var command = Command { program = "ln", args = ["-s", target, link] };
+    if (platform() == Platform.Windows) {
+        command = Command {
+            program = "cmd",
+            args = ["/c", "mklink", "/J", link.replace("/", "\\"), target.replace("/", "\\")],
+        };
+    }
+    let made = try? command.output();
+    if (made == null || !made.status.success()) {
+        return false;
+    }
+    return true;
+}
+
+fn removalOf(inst: Instance, link: string): string {
+    return said(inst, if (platform() == Platform.Windows) "rmdir" else "rm", [link]);
+}
+
+@Test
+fn anOutsideLinkIntoTheScopeIsNotRemoved(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/in");
+    try! createDir(f"{dir}/in/real");
+    try! createDir(f"{dir}/out");
+    if (!linked(f"{dir}/out/link", f"{dir}/in/real")) {
+        try? removeAll(dir);
+        return;
+    }
+    let inst = entries(f"{dir}/in");
+    let r = removalOf(inst, f"{dir}/out/link");
+    assertTrue(r.contains("outside the scopes"), r);
+    assertTrue(exists(f"{dir}/out/link"), "the link was removed");
+    assertTrue(exists(f"{dir}/in/real"), "the target is gone");
+    try? removeAll(dir);
+}
+
+@Test
+fn anOutsideLinkIntoTheScopeIsNotRenamed(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/in");
+    try! createDir(f"{dir}/in/real");
+    try! createDir(f"{dir}/out");
+    if (!linked(f"{dir}/out/link", f"{dir}/in/real")) {
+        try? removeAll(dir);
+        return;
+    }
+    let inst = entries(f"{dir}/in");
+    let r = said(inst, "mv", [f"{dir}/out/link", f"{dir}/in/moved"]);
+    assertTrue(r.contains("outside the scopes"), r);
+    let t = said(inst, "mv", [f"{dir}/in/real", f"{dir}/out/link"]);
+    assertTrue(t.contains("outside the scopes"), t);
+    assertTrue(exists(f"{dir}/out/link"), "the link was renamed");
+    assertTrue(!exists(f"{dir}/in/moved"), "the link arrived inside");
+    try? removeAll(dir);
+}
+
+@Test
+fn ordinaryEntriesInTheScopeBehaveAsBefore(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/in");
+    try! writeText(f"{dir}/in/f.txt", "x");
+    let inst = entries(f"{dir}/in");
+    assertEq(said(inst, "put", [f"{dir}/in/new.txt"]), "done");
+    assertTrue(exists(f"{dir}/in/new.txt"), "a new file");
+    // a directory that is not there is the system's NotFound, not the scopes' refusal
+    let missing = said(inst, "put", [f"{dir}/in/nodir/x.txt"]);
+    assertTrue(!missing.contains("outside the scopes"), missing);
+    assertTrue(!missing.startsWith("permission denied"), missing);
+    assertEq(said(inst, "rm", [f"{dir}/in/f.txt"]), "done");
+    assertTrue(!exists(f"{dir}/in/f.txt"), "the file stays");
+    assertEq(said(inst, "mv", [f"{dir}/in/new.txt", f"{dir}/in/moved.txt"]), "done");
+    assertTrue(exists(f"{dir}/in/moved.txt"), "the rename");
     try? removeAll(dir);
 }

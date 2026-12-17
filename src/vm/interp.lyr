@@ -1158,20 +1158,60 @@ let scopeRefusal: int = 4242;
 
 /// A file native's job, run where every path lies within the run's file scopes (01 S1, S3; S8e):
 /// else it answers as the system's refusal does, `PermissionDenied`, marked as the scopes'. The
-/// paths are resolved when the job runs, with links followed and `..` gone.
-fn within(shared: RunShared, paths: string[], job: fn() -> WaitAnswer): fn() -> WaitAnswer {
+/// paths are resolved when the job runs, with links followed and `..` gone. A path that cannot be
+/// placed (a link that leads nowhere on the way) is outside every scope. A job of `entries` acts on
+/// the directory entry of each path, not on what a link there leads to (remove, rename): the
+/// entry's own place lies within the scopes too.
+fn within(
+    shared: RunShared,
+    paths: string[],
+    job: fn() -> WaitAnswer,
+    entries: bool = false
+): fn() -> WaitAnswer {
     let scopes = shared.scopes;
     if (scopes == null) {
         return job;
     }
     return () => {
         for (p in paths) {
-            if (!inScopes(scopes, resolvedPath(p))) {
+            let placed = resolvedPath(p);
+            if (!inScopes(scopes, placed)) {
                 return WaitAnswer { n = -((2 << 32) | scopeRefusal) };
+            }
+            if (entries) {
+                let place = entryPlace(p);
+                if (place != null && !inScopes(scopes, place)) {
+                    return WaitAnswer { n = -((2 << 32) | scopeRefusal) };
+                }
             }
         }
         return job();
     };
+}
+
+/// Where the directory entry `name` itself stands: its parent's resolved path and the entry's name,
+/// a link in it not followed. `null` where the resolved path alone counts — a path that ends in `.`
+/// or `..`, a root (no parent).
+fn entryPlace(name: string): ?string {
+    var abs = try fsAbsolute(name) catch (_) name;
+    while (abs.length() > 1 && (abs.endsWith("/") || abs.endsWith("\\"))) {
+        abs = abs[0..abs.length() - 1].toString();
+    }
+    let cut = lastSeparator(abs);
+    if (cut < 0) {
+        return null;
+    }
+    let last = abs[cut + 1..abs.length()].toString();
+    if (last.isEmpty() || last == "." || last == "..") {
+        return null;
+    }
+    // a root: `/x` has the parent `/`, which has none of its own to be asked
+    var parent = if (cut == 0) "/" else abs[0..cut].toString();
+    if (parent.endsWith(":")) {
+        parent = parent + "/";
+    }
+    let up = resolvedPath(parent);
+    return (if (up.endsWith("/")) up else up + "/") + last;
 }
 
 /// Whether the resolved path `target` lies at or below one of `scopes`.
@@ -5333,16 +5373,16 @@ fn waitJob(
         }
         .FsRemove => {
             let name = pathCharged(r[y], shared);
-            return within(shared, [name], () => pathDone(() => try fsRemove(name)));
+            return within(shared, [name], () => pathDone(() => try fsRemove(name)), true);
         }
         .FsRemoveDir => {
             let name = pathCharged(r[y], shared);
-            return within(shared, [name], () => pathDone(() => try fsRemoveDir(name)));
+            return within(shared, [name], () => pathDone(() => try fsRemoveDir(name)), true);
         }
         .FsRename => {
             let from = pathCharged(r[y], shared);
             let to = pathCharged(r[y + 1], shared);
-            return within(shared, [from, to], () => pathDone(() => try fsRename(from, to)));
+            return within(shared, [from, to], () => pathDone(() => try fsRename(from, to)), true);
         }
         .FsCanonicalize => {
             let name = pathCharged(r[y + 1], shared);
@@ -5897,9 +5937,11 @@ fn fileClose(file: File): WaitAnswer {
     return WaitAnswer { n = 0 };
 }
 
-/// What a path names, as `std.fs`'s `Metadata` reads it.
+/// The holder the process module's look for a program's file carries (it is no file call of the
+/// script's, so the scopes do not fence it).
 let programLook: string = "\u{0}program";
 
+/// What a path names, as `std.fs`'s `Metadata` reads it.
 fn pathLook(name: string): WaitAnswer {
     let m = try fsMetadata(name) catch (e: IoError) {
         return WaitAnswer { n = failureCode(e) };

@@ -642,6 +642,8 @@ class Checker {
     var aliasAsks: List<AliasAsk> = List<AliasAsk>.new(),
     // the type parameters a local function wrote, refused: their names stand for no type at all
     var silentNames: string[] = [],
+    // the places a fault is said of once, however often the place is read
+    var said: Map<string, bool> = Map<string, bool>.new(),
     var conformsKnown: bool = false,
     // an associated type's default and its bounds, by "<interface>.<name>"
     assocDefaults: Map<string, TypeExpr>,
@@ -5677,11 +5679,24 @@ class Checker {
             }
             this.typeParams = scope;
         }
+        let writtenIfaces = List<int>.new();
+        var written = 0;
         for (c in listed) {
             let ii = this.ifaceOf(c);
             if (ii < 0) {
+                written += 1;
                 continue;
             }
+            // each is written once: `I & I` (Lyric 5 03 §9.1 rule 1); `From<int> & From<string>` are two
+            if (written < conforms.length()) {
+                if (writtenIfaces.contains(ii)) {
+                    this.twice(c.name, c.span);
+                    written += 1;
+                    continue;
+                }
+                writtenIfaces.push(ii);
+            }
+            written += 1;
             let by = c.by;
             if (by != null) {
                 var field = -1;
@@ -6502,7 +6517,11 @@ class Checker {
                 for (c in tp.constraints) {
                     let ii = this.ifaceOf(c);
                     if (ii >= 0) {
-                        cs.push(ii);
+                        if (cs.contains(ii)) {
+                            this.twice(c.name, c.span);
+                        } else {
+                            cs.push(ii);
+                        }
                     }
                 }
                 for (x in this.impliedAt(cs.toArray(), Ty.Param(scope.get(tp.name) ?? 0))) {
@@ -9408,6 +9427,22 @@ class Checker {
         }
     }
 
+    /// An interface written twice in one list of bounds or conformances (`LYS-SEM0078`), said once
+    /// however often the list is read.
+    mut fn twice(name: string, at: Span): void {
+        let key = f"{at.file}:{at.start}";
+        if (this.said.containsKey(key)) {
+            return;
+        }
+        this.said.insert(key, true);
+        this.errorHelp(
+            "LYS-SEM0078",
+            f"'{name}' is written twice in this list",
+            "write each interface once; `From<int> & From<string>` are two",
+            at
+        );
+    }
+
     /// The type parameters of declaration `params` in scope by name; their constraints read.
     mut fn typeParamsOf(params: TypeParam[]): TypeParamInfo[] {
         let out = List<TypeParamInfo>.new();
@@ -9420,6 +9455,12 @@ class Checker {
             for (c in tp.constraints) {
                 let ii = this.ifaceOf(c);
                 if (ii < 0) {
+                    continue;
+                }
+                // a bound is written once (Lyric 5 03 §9.1 rule 1); `From<int>` and `From<string>`
+                // are two
+                if (cs.contains(ii)) {
+                    this.twice(c.name, c.span);
                     continue;
                 }
                 cs.push(ii);
@@ -19550,7 +19591,25 @@ class Checker {
                 // a type parameter has its constraints' members (03 §9.1 rule 1)
                 let g = this.genericFn;
                 if (g >= 0 && k < this.functions[g].typeParams.length()) {
+                    // two bounds of one generic interface give the member: the arguments choose
+                    // (Lyric 5 05 §3 rule 5)
+                    let holding = List<int>.new();
                     for (ii in this.functions[g].typeParams[k].constraints) {
+                        if (this.ifaceMember(ii, method) != null) {
+                            holding.push(ii);
+                        }
+                    }
+                    var chosen = -1;
+                    if (holding.length() > 1) {
+                        chosen = this.pickBound(k, holding.toArray(), method, args, at);
+                        if (chosen < 0) {
+                            return TExpr.Unknown;
+                        }
+                    }
+                    for (ii in this.functions[g].typeParams[k].constraints) {
+                        if (chosen >= 0 && ii != chosen) {
+                            continue;
+                        }
                         let found = this.ifaceMember(ii, method);
                         if (found != null) {
                             let (fi, slot) = found;
@@ -20171,7 +20230,25 @@ class Checker {
         let g = this.genericFn;
         let t = Ty.Param(k);
         if (g >= 0 && k < this.functions[g].typeParams.length()) {
+            // two bounds of one generic interface, `T :: From<int> & From<string>`: the arguments
+            // choose among them as on a type (Lyric 5 05 §3 rule 5)
+            let holding = List<int>.new();
             for (ii in this.functions[g].typeParams[k].constraints) {
+                if (this.ifaceMember(ii, method) != null) {
+                    holding.push(ii);
+                }
+            }
+            var chosen = -1;
+            if (holding.length() > 1) {
+                chosen = this.pickBound(k, holding.toArray(), method, args, at);
+                if (chosen < 0) {
+                    return TExpr.Unknown;
+                }
+            }
+            for (ii in this.functions[g].typeParams[k].constraints) {
+                if (chosen >= 0 && ii != chosen) {
+                    continue;
+                }
                 let found = this.ifaceMember(ii, method);
                 if (found != null) {
                     let (fi, slot) = found;
@@ -20210,6 +20287,78 @@ class Checker {
             at
         );
         return TExpr.Unknown;
+    }
+
+    /// Of several bounds of one parameter that each have static member `method`, the one the
+    /// arguments choose: the member whose parameters take them, and of several the one whose
+    /// parameters are the arguments' own types; -1 where none or several are left (`LYS-SEM0086`).
+    /// The arguments checked are kept for the call.
+    mut fn pickBound(k: int, bounds: int[], method: string, args: Arg[], at: Span): int {
+        let t = Ty.Param(k);
+        let checked = List<TExpr>.new();
+        for (a in args) {
+            let v = this.expr(a.value, null);
+            if (typeOf(v) == .Unknown) {
+                return -1;
+            }
+            checked.push(v);
+        }
+        let takers = List<int>.new();
+        let exact = List<int>.new();
+        for (ii in bounds) {
+            let found = this.ifaceMember(ii, method);
+            if (found == null) {
+                continue;
+            }
+            let (fi, _) = found;
+            let params = this.functions[fi].params;
+            let (low, high) = this.countRange(fi);
+            var takes = args.length() >= low && args.length() <= high;
+            var same = true;
+            let binds = this.bindsOf(fi, ii, t);
+            var j = 0;
+            for (a in args) {
+                var p = j;
+                if (let given = a.name) {
+                    p = -1;
+                    var q = 0;
+                    for (x in params) {
+                        if (x.name == given) {
+                            p = q;
+                        }
+                        q += 1;
+                    }
+                }
+                if (p < 0 || p >= params.length()) {
+                    takes = false;
+                } else if (takes) {
+                    let want = this.subst(params[p].ty, binds);
+                    same = same && typeOf(checked[j]) == want;
+                    takes = this.fit(checked[j], want) != null;
+                }
+                j += 1;
+            }
+            if (takes) {
+                takers.push(ii);
+                if (same) {
+                    exact.push(ii);
+                }
+            }
+        }
+        let pick = if (takers.length() == 1) takers[0]
+            else if (exact.length() == 1) exact[0] else -1;
+        if (pick < 0) {
+            this.error(
+                "LYS-SEM0086",
+                if (takers.length()
+                    == 0) f"no bound of {this.tyName(t)} has a member '{method}' that takes these arguments"
+                    else f"the arguments' types choose no one bound of {this.tyName(t)} for '{method}': write an argument as its type, `x as T`",
+                at
+            );
+            return -1;
+        }
+        this.preChecked = checked.toArray();
+        return pick;
     }
 
     mut fn staticCall(typeIndex: int, method: string, args: Arg[], at: Span): TExpr {

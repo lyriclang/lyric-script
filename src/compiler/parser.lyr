@@ -87,6 +87,30 @@ struct Parsed {
 /// leaves room (Lyric 5's floor of 128 is a thread's).
 let maxNesting: int = 64;
 
+/// What a name stands for, from what `expect` was asked for where a name is wanted: a binding's, a
+/// parameter's, a function's, a field's, a type's, an import alias's; empty for the other
+/// places, which keep their own wording (a module's path is the import syntax's).
+fn nameNoun(what: string): string {
+    return match (what) {
+        "a function's name" => "a function",
+        "a parameter's name" => "a parameter",
+        "the type's name" | "the enum's name" | "the alias's name" => "a type",
+        "an interface's name" | "the interface's name" => "an interface",
+        "a field's name" | "a field's name after '.'" | "the field it delegates to" => "a field",
+        "a type parameter's name" => "a type parameter",
+        "the constant's name" => "a constant",
+        "the associated type it fixes" => "an associated type",
+        "the clause's binding, or '_'" => "a binding",
+        "the name after 'as'" => "an import alias",
+        _ => "",
+    };
+}
+
+/// A reserved word where a name is wanted: `noun` is what it was to name.
+fn reservedName(word: string, noun: string): string {
+    return f"'{word}' is a reserved word: it cannot name {noun}";
+}
+
 /// Reads `source`, the program's file `file`, into its syntax tree: its spans and its diagnostics
 /// name the file (S5a) — 0 the entry, -1 the prelude.
 fn parse(source: string, file: int = 0): Parsed {
@@ -144,6 +168,8 @@ class Parser {
     var inGuard: bool = false,
     // in an interface's body, where a member without a body is abstract
     var inInterface: bool = false,
+    // a type a lambda's result or an arm's pattern names, which a `=>` may follow
+    var arrowEndsType: bool = false,
     // the program's file this one is (S5a)
     var file: int = 0,
     // the labels of the loops around, "" for one without (07 §1 rule 3), and the label written
@@ -265,6 +291,11 @@ class Parser {
     }
 
     /// Reports a fault and returns what gives up the statement: `throw this.failure(…)`.
+    mut fn failureHelp(code: string, message: string, help: string, t: Token): SyntaxError {
+        this.reportHelp(code, message, help, t);
+        return SyntaxError { };
+    }
+
     mut fn failure(code: string, message: string, t: Token): SyntaxError {
         this.report(code, message, t);
         return SyntaxError { };
@@ -275,6 +306,13 @@ class Parser {
             return this.advance();
         }
         let t = this.current();
+        // a reserved word where a name is expected says so (the place's own code stays)
+        if (kind == .Ident && t.kind == .Keyword) {
+            let noun = nameNoun(what);
+            if (noun != "") {
+                throw this.failure(code, reservedName(this.text(t), noun), t);
+            }
+        }
         throw this.failure(code, f"expected {what}, found {this.shown(t)}", t);
     }
 
@@ -1535,6 +1573,9 @@ class Parser {
             return Stmt.Destructure(isVar, p, value, otherwise, this.since(first));
         }
         let name = this.current();
+        if (name.kind == .Keyword) {
+            throw this.failure("LYS-PAR0020", reservedName(this.text(name), "a binding"), name);
+        }
         if (name.kind != .Ident) {
             throw this.failure(
                 "LYS-PAR0020",
@@ -1617,6 +1658,14 @@ class Parser {
         try this.expect(.LParen, "LYS-PAR0019", "'(' after 'for'");
         // `for ((k, v) in m)`: a pattern takes the item apart, where it cannot fail (Lyric 5 07 §2
         // rule 2; S7d2) — the loop over a name of its own, the pattern bound from it each turn
+        if (this.current().kind == .Keyword
+            && this.isWord(this.peek(1), "in")
+            && !this.isWord(this.current(), "true")
+            && !this.isWord(this.current(), "false")
+            && !this.isWord(this.current(), "null")) {
+            let t = this.current();
+            throw this.failure("LYS-PAR0020", reservedName(this.text(t), "a loop variable"), t);
+        }
         if (!(this.current().kind == .Ident && this.isWord(this.peek(1), "in"))) {
             let pattern = try this.parsePattern();
             if (!this.atWord("in")) {
@@ -2416,6 +2465,11 @@ class Parser {
         var result: ?TypeExpr = null;
         if (this.at(.Colon)) {
             this.advance();
+            let saved = this.arrowEndsType;
+            this.arrowEndsType = true;
+            defer {
+                this.arrowEndsType = saved;
+            }
             result = try this.parseType();
         }
         try this.expect(.FatArrow, "LYS-PAR0034", "'=>' before the lambda's body");
@@ -2908,6 +2962,11 @@ class Parser {
             if (this.peek(1).kind == .Colon) {
                 this.advance();
                 this.advance();
+                let saved = this.arrowEndsType;
+                this.arrowEndsType = true;
+                defer {
+                    this.arrowEndsType = saved;
+                }
                 let ty = try this.parseType();
                 return Pattern.Typed(if (name == "_") null else name, ty, this.since(first));
             }
@@ -3010,6 +3069,20 @@ class Parser {
             || this.isWord(t, "false")
             || this.isWord(t, "null");
         if (!literal) {
+            // a name stands where what follows is what follows a pattern; `else` is no name
+            let next = this.peek(1).kind;
+            if (t.kind == .Keyword
+                && !this.isWord(t, "else")
+                && (next == .FatArrow
+                    || next == .Comma
+                    || next == .RParen
+                    || next == .RBracket
+                    || next == .RBrace
+                    || next == .Colon
+                    || next == .Assign
+                    || next == .Pipe)) {
+                throw this.failure("LYS-PAR0002", reservedName(this.text(t), "a binding"), t);
+            }
             throw this.failure("LYS-PAR0002", f"a pattern is missing: found {this.shown(t)}", t);
         }
         return try this.parseUnary();
@@ -3024,6 +3097,34 @@ class Parser {
             ty = TypeExpr.List(boxedType(ty), this.since(first));
         }
         return ty;
+    }
+
+    /// `(A, B) => R` where a type is written: a function type is `fn(A, B) -> R`, said with what was
+    /// written. The result type is read to say it whole; what that reads wrong is not reported again.
+    mut fn notAFunctionType(first: Token, close: Token): SyntaxError {
+        let arrow = this.advance();
+        var result = "R";
+        if (!this.at(.Newline) && !this.at(.Eof)) {
+            let begin = this.current();
+            let kept = this.errors.length();
+            let saved = this.arrowEndsType;
+            this.arrowEndsType = true;
+            try {
+                this.parseType();
+                result = this.source[begin.start..this.tokens[this.pos - 1].end].toString();
+            } catch (_: SyntaxError) { }
+            this.arrowEndsType = saved;
+            while (this.errors.length() > kept) {
+                this.errors.pop();
+            }
+        }
+        let written = this.source[first.start..close.end].toString();
+        return this.failureHelp(
+            "LYS-PAR0015",
+            "a function type is written fn(A) -> R, not (A) => R",
+            f"write fn{written} -> {result}",
+            arrow
+        );
     }
 
     mut fn parseTypeAtom(): TypeExpr throws SyntaxError {
@@ -3070,7 +3171,10 @@ class Parser {
                 this.advance();
                 commas += 1;
             }
-            try this.expect(.RParen, "LYS-PAR0008", "')' to close the tuple type");
+            let close = try this.expect(.RParen, "LYS-PAR0008", "')' to close the tuple type");
+            if (this.at(.FatArrow) && !this.arrowEndsType) {
+                throw this.notAFunctionType(first, close);
+            }
             if (elements.length() == 1 && commas == 0 && labels[0] == "") {
                 return elements[0];
             }

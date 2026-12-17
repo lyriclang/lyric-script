@@ -6693,62 +6693,53 @@ class Checker {
             }
             _ => { }
         }
-        var rest = false;
+        var listOf: ?Ty = null;
         match (pi.ty) {
-            .List(e) => rest = e.value == Ty.Str,
+            .List(e) => listOf = e.value,
             _ => { }
         }
-        let unfit = f"the parameter '{p.name}' is of a type a command line does not read: a string, int, float, bool or char, an enum without values, ?T of these, or string[] for the rest";
-        if (rest) {
-            if (!last) {
-                this.error(
-                    "LYS-SEM0912",
-                    f"the rest '{p.name}', a string[], is the last parameter of 'main': what it takes is what follows the others",
-                    p.span
-                );
-                return null;
+        let unfit = f"the parameter '{p.name}' is of a type a command line does not read: a string, int, float, bool or char, an enum without values, ?T of these, or a list of these (not bool) for an option given several times";
+        // a list: the rest where it is a last `string[]` without a default, else an option that may
+        // be given several times (14 rule 5)
+        if (let elem = listOf) {
+            if (last && pi.default == null) {
+                if (elem != Ty.Str) {
+                    this.error(
+                        "LYS-SEM0021",
+                        f"the last parameter '{p.name}' is a list of another type than string: only a string[] is the rest; give it a default to make it an option that may be given several times",
+                        p.span
+                    );
+                    return null;
+                }
+                return MainParam {
+                    name = p.name,
+                    declared = kebab(p.name),
+                    role = "rest",
+                    kind = "text",
+                    ty = pi.ty,
+                    base = base,
+                    isOpt = false,
+                };
             }
-            if (pi.default != null) {
-                this.error(
-                    "LYS-SEM0021",
-                    f"the rest '{p.name}' takes no default: it is every argument the others leave",
-                    p.span
-                );
+            let (ek, eType, eChoices) = this.mainKind(elem);
+            if (ek == "" || elem == Ty.Bool) {
+                this.error("LYS-SEM0021", unfit, p.span);
                 return null;
             }
             return MainParam {
                 name = p.name,
                 declared = kebab(p.name),
-                role = "rest",
-                kind = "text",
+                role = "repeated",
+                kind = ek,
                 ty = pi.ty,
-                base = base,
+                base = elem,
                 isOpt = false,
+                enumType = eType,
+                choices = eChoices,
+                defaultText = if (pi.default == null) null else this.listDefaultText(pi.default),
             };
         }
-        var kind = "";
-        var enumType = -1;
-        var choices: string[] = [];
-        match (base) {
-            .Str => kind = "text",
-            .Int => kind = "int",
-            .Float => kind = "float",
-            .Bool => kind = "bool",
-            .Char => kind = "char",
-            .Named(i) => {
-                let t = this.types[i];
-                if (t.kind == .Enum && !t.payload && t.variants.length() > 0) {
-                    kind = "choice";
-                    enumType = i;
-                    let names = List<string>.new();
-                    for (v in t.variants) {
-                        names.push(kebab(v));
-                    }
-                    choices = names.toArray();
-                }
-            }
-            _ => { }
-        }
+        let (kind, enumType, choices) = this.mainKind(base);
         if (kind == "") {
             this.error("LYS-SEM0021", unfit, p.span);
             return null;
@@ -6788,6 +6779,61 @@ class Checker {
             enumType = enumType,
             choices = choices,
             defaultText = shown,
+        };
+    }
+
+    /// How a command line reads a value of type `t`: the word of its kind (`""` where it reads
+    /// none), the enum a `choice` picks a variant of, and the variants' names in kebab case.
+    mut fn mainKind(t: Ty): (string, int, string[]) {
+        var kind = "";
+        var enumType = -1;
+        var choices: string[] = [];
+        match (t) {
+            .Str => kind = "text",
+            .Int => kind = "int",
+            .Float => kind = "float",
+            .Bool => kind = "bool",
+            .Char => kind = "char",
+            .Named(i) => {
+                let ty = this.types[i];
+                if (ty.kind == .Enum && !ty.payload && ty.variants.length() > 0) {
+                    kind = "choice";
+                    enumType = i;
+                    let names = List<string>.new();
+                    for (v in ty.variants) {
+                        names.push(kebab(v));
+                    }
+                    choices = names.toArray();
+                }
+            }
+            _ => { }
+        }
+        return (kind, enumType, choices);
+    }
+
+    /// The text a command line's help shows for the default of a repeated option, written as a list
+    /// literal whose elements all show: them, with a comma between; `null` otherwise.
+    mut fn listDefaultText(e: ?TExpr): ?string {
+        if (e == null) {
+            return null;
+        }
+        return match (e) {
+            .Wrap(x, _) => this.listDefaultText(x.value),
+            .ListOp(op, xs, _) => {
+                if (op != ListOp.Lit || xs.length() == 0) {
+                    return null;
+                }
+                let shown = List<string>.new();
+                for (x in xs) {
+                    let one = this.defaultText(x);
+                    if (one == null) {
+                        return null;
+                    }
+                    shown.push(one);
+                }
+                shown.toArray().join(", ")
+            }
+            _ => null,
         };
     }
 
@@ -6890,7 +6936,7 @@ class Checker {
             if (c == null) {
                 continue;
             }
-            if (one.role != "flag" && one.role != "option") {
+            if (one.role != "flag" && one.role != "option" && one.role != "repeated") {
                 this.warn(
                     "LYS-SEM0911",
                     f"'{item.name}' is an argument and takes no short form: only a flag or an option has one",
@@ -6984,6 +7030,9 @@ class Checker {
         if (one.role == "rest") {
             return TExpr.Call(this.stdCli("__cliRest"), [cl], one.ty);
         }
+        if (one.role == "repeated") {
+            return this.repeatedValue(one, info, cl, name, line);
+        }
         if (one.role == "flag") {
             let on = TExpr.Call(this.stdCli("__cliFlag"), [cl, name], Ty.Bool);
             return if (one.negated) TExpr.Unary(UnaryOp.Not, boxE(on), Ty.Bool) else on;
@@ -7025,6 +7074,90 @@ class Checker {
             return TExpr.Coalesce(boxE(got), boxE(d), one.ty);
         }
         return got;
+    }
+
+    /// The value of a repeated option: every value given, read as the element type, in the order
+    /// given; the default where none was given, the empty list where it has none.
+    mut fn repeatedValue(
+        one: MainParam,
+        info: ParamInfo,
+        cl: TExpr,
+        name: TExpr,
+        line: int
+    ): TExpr {
+        let stmts = List<TStmt>.new();
+        let ints = Ty.List(boxTy(Ty.Int));
+        let getter = match (one.kind) {
+            "int" => "__cliAllInt",
+            "float" => "__cliAllFloat",
+            "char" => "__cliAllChar",
+            "choice" => "__cliAllChoice",
+            _ => "__cliAllText",
+        };
+        let readTy = if (one.kind == "choice") ints else one.ty;
+        let read = TExpr.Call(this.stdCli(getter), [cl, name], readTy);
+        var got: TExpr = TExpr.Unknown;
+        if (one.kind == "choice") {
+            // the variants' indexes, made the enum's values one at a time
+            let src = this.hidden(ints, nowhereSpan);
+            let res = this.hidden(one.ty, nowhereSpan);
+            let k = this.hidden(Ty.Int, nowhereSpan);
+            stmts.push(TStmt.SetLocal(src, read, line));
+            stmts.push(TStmt.SetLocal(res, TExpr.ListOp(ListOp.Lit, [], one.ty), line));
+            let source = TExpr.Local(src, ints);
+            stmts.push(
+                TStmt.ForRange(
+                    k,
+                    TExpr.Int(0),
+                    TExpr.ListOp(ListOp.Len, [source], Ty.Int),
+                    false,
+                    [
+                        TStmt.Expr(
+                            TExpr.ListOp(
+                                ListOp.Push,
+                                [
+                                    TExpr.Local(res, one.ty),
+                                    TExpr.Cast(
+                                        boxE(
+                                            TExpr.ListOp(
+                                                ListOp.Get,
+                                                [source, TExpr.Local(k, Ty.Int)],
+                                                Ty.Int
+                                            )
+                                        ),
+                                        one.base
+                                    ),
+                                ],
+                                Ty.Void
+                            ),
+                            line
+                        ),
+                    ],
+                    line
+                )
+            );
+            got = TExpr.Local(res, one.ty);
+        } else {
+            let res = this.hidden(one.ty, nowhereSpan);
+            stmts.push(TStmt.SetLocal(res, read, line));
+            got = TExpr.Local(res, one.ty);
+        }
+        if (let d = info.default) {
+            got = TExpr.If(
+                boxE(
+                    TExpr.Binary(
+                        boxE(TExpr.ListOp(ListOp.Len, [got], Ty.Int)),
+                        BinaryOp.Eq,
+                        boxE(TExpr.Int(0)),
+                        Ty.Bool
+                    )
+                ),
+                boxE(d),
+                boxE(got),
+                one.ty
+            );
+        }
+        return TExpr.Block(stmts.toArray(), boxE(got), one.ty);
     }
 
     mut fn checkBodies(): void {

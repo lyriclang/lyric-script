@@ -28,6 +28,7 @@ import lyric_script.compiler.ast {
     FnDecl,
     InterfaceDecl,
     ImportDecl,
+    ImportItem,
     Item,
     LambdaParam,
     MapEntry,
@@ -46,6 +47,7 @@ import lyric_script.compiler.ast {
     UnaryOp,
     WithField,
     binaryText,
+    importsOf,
     unaryText,
 };
 import lyric_script.compiler.diagnostic { Diagnostic };
@@ -902,8 +904,66 @@ class Checker {
     }
 
     /// An import (Lyric 5 04 §4 rules 1–2): a selective one's names into the module's view, a
-    /// qualified or aliased one's module under its name; `pub` passes them on.
+    /// qualified or aliased one's module under its name; `pub` passes them on. A grouped import
+    /// is each of its leaves.
     mut fn bindImport(im: ImportDecl): void {
+        for (x in importsOf(im)) {
+            this.bindOne(x);
+        }
+    }
+
+    /// Whether module `name` is one the program holds, or std.collections, whose names are the
+    /// prelude's.
+    mut fn holdsModule(name: string): bool {
+        return name == "std.collections" || this.modByName.containsKey(name);
+    }
+
+    /// A module bound under `bound`, at `at`, in the module's own view.
+    mut fn bindModule(bound: string, at: Span, isPub: bool, target: int): void {
+        if (!this.noteImport(bound, at, isPub)) {
+            return;
+        }
+        this.notASubmodule(bound, at);
+        let known = this.modAliases.get(this.mod);
+        let aliases = if (known != null) known
+            else ModuleNames { modules = Map<string, int>.new() };
+        aliases.modules.insert(bound, target);
+        this.modAliases.insert(this.mod, aliases);
+    }
+
+    mut fn bindOne(written: ImportDecl): void {
+        var im = written;
+        if (im.leaf) {
+            // a leaf is the module its whole path names, or else a name of the module before its
+            // last segment (04 §4 rule 1)
+            if (this.modByName.containsKey(im.path.join("."))) {
+                im = im with { leaf = false };
+            } else {
+                let last = im.path[im.path.length() - 1];
+                let parent = List<string>.new();
+                var k = 0;
+                while (k < im.path.length() - 1) {
+                    parent.push(im.path[k]);
+                    k += 1;
+                }
+                if (!this.holdsModule(parent.toArray().join("."))) {
+                    this.error(
+                        "LYS-RES0003",
+                        f"no module '{parent.toArray().join(".")}': '{last}' is neither a module nor a name of one",
+                        im.span
+                    );
+                    return;
+                }
+                im = ImportDecl {
+                    path = parent.toArray(),
+                    items = [ImportItem { name = last, alias = im.alias, span = im.span }],
+                    selective = true,
+                    alias = null,
+                    isPub = im.isPub,
+                    span = im.span,
+                };
+            }
+        }
         let path = im.path.join(".");
         // std.collections' names are the prelude's: an import of them, as Lyric 5's modules
         // write it, names what every module sees already (S7d4, P28)
@@ -936,11 +996,41 @@ class Checker {
         }
         let target = this.modByName.get(path);
         if (target == null) {
+            // `import std { io, fs }`: the names of a list may be modules, though the path is none
+            if (im.selective) {
+                var modules = 0;
+                for (it in im.items) {
+                    if (this.modByName.containsKey(f"{path}.{it.name}")) {
+                        modules += 1;
+                    }
+                }
+                if (modules > 0) {
+                    for (it in im.items) {
+                        let sub = this.modByName.get(f"{path}.{it.name}");
+                        if (sub != null) {
+                            this.bindModule(it.alias ?? it.name, it.span, im.isPub, sub);
+                        } else {
+                            this.error(
+                                "LYS-RES0003",
+                                f"no module '{path}': '{it.name}' is neither a module nor a name of one",
+                                it.span
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
             this.error("LYS-RES0003", f"no module '{path}'", im.span);
             return;
         }
         if (im.selective) {
             for (it in im.items) {
+                // a module of the module's folder: the item names it, `import app { util }`
+                let sub = this.modByName.get(f"{path}.{it.name}");
+                if (sub != null) {
+                    this.bindModule(it.alias ?? it.name, it.span, im.isPub, sub);
+                    continue;
+                }
                 // the prelude's since `readLine()` throws them (12 rule 19), and what the prelude has
                 // of the console (rule 20): as with std.collections
                 if (path == "std.io" && preludesOfStdIo(it.name)) {
@@ -969,30 +1059,20 @@ class Checker {
                 if (im.isPub) {
                     this.reexports.insert(this.declKey(bound), key);
                 }
-                this.imported.push(
-                    ImportCheck {
-                        key = key,
-                        name = it.name,
-                        bound = bound,
-                        path = path,
-                        from = this.mod,
-                        target = target,
-                        at = it.span,
-                    }
-                );
+                let check = ImportCheck {
+                    key = key,
+                    name = it.name,
+                    bound = bound,
+                    path = path,
+                    from = this.mod,
+                    target = target,
+                    at = it.span,
+                };
+                this.imported.push(check);
             }
             return;
         }
-        let bound = im.alias ?? im.path[im.path.length() - 1];
-        if (!this.noteImport(bound, im.span, im.isPub)) {
-            return;
-        }
-        this.notASubmodule(bound, im.span);
-        let known = this.modAliases.get(this.mod);
-        let aliases = if (known != null) known
-            else ModuleNames { modules = Map<string, int>.new() };
-        aliases.modules.insert(bound, target);
-        this.modAliases.insert(this.mod, aliases);
+        this.bindModule(im.alias ?? im.path[im.path.length() - 1], im.span, im.isPub, target);
     }
 
     /// What the selective imports name: a declaration of the module (`LYS-RES0004`) its file does
@@ -1009,30 +1089,35 @@ class Checker {
             }
         }
         for (c in this.imported) {
-            let known = this.typeIndex.containsKey(c.key)
-                || this.fnByName.containsKey(c.key)
-                || this.globalIndex.containsKey(c.key)
-                || this.aliases.containsKey(c.key);
-            let why = if (known) this.hiddenFrom(c.key, c.name, c.target, c.from) else null;
-            let wrong = !known || why != null;
-            if (!known) {
-                this.error("LYS-RES0004", f"the module '{c.path}' declares no '{c.name}'", c.at);
-            } else if (why != null) {
-                this.error("LYS-RES0009", why, c.at);
-            }
-            if (wrong) {
-                // an import said to be wrong is not also said to be unused
-                let use = this.importUses.get(f"{c.from}:{c.bound}");
-                if (use != null) {
-                    use.used = true;
-                }
+            this.verifyImport(c);
+        }
+    }
+
+    /// A selective import's name: a declaration of its module (`LYS-RES0004`) that module does not
+    /// keep to itself (`LYS-RES0009`).
+    mut fn verifyImport(c: ImportCheck): void {
+        let known = this.typeIndex.containsKey(c.key)
+            || this.fnByName.containsKey(c.key)
+            || this.globalIndex.containsKey(c.key)
+            || this.aliases.containsKey(c.key);
+        let why = if (known) this.hiddenFrom(c.key, c.name, c.target, c.from) else null;
+        let wrong = !known || why != null;
+        if (!known) {
+            this.error("LYS-RES0004", f"the module '{c.path}' declares no '{c.name}'", c.at);
+        } else if (why != null) {
+            this.error("LYS-RES0009", why, c.at);
+        }
+        if (wrong) {
+            // an import said to be wrong is not also said to be unused
+            let use = this.importUses.get(f"{c.from}:{c.bound}");
+            if (use != null) {
+                use.used = true;
             }
         }
     }
 
-    /// An import that binds `bound` in the current module: unused until a name reads it, unless
-    /// it passes the name on. `false` where an import of the module binds the name already
-    /// (`LYS-RES0001`).
+    /// An import that binds `bound`: unused until a name reads it, unless it passes the name on.
+    /// `false` where an import of the module binds the name already (`LYS-RES0001`).
     mut fn noteImport(bound: string, at: Span, isPub: bool): bool {
         let slot = f"{this.mod}:{bound}";
         if (this.importUses.containsKey(slot)) {

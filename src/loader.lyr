@@ -24,7 +24,7 @@ import std.os { pid };
 import std.process { Command };
 import std.path { fileName, join, normalize, parent, stem };
 import lyric_script { version };
-import lyric_script.compiler.ast { Decl, ImportDecl, Item, Module, Span };
+import lyric_script.compiler.ast { Decl, ImportDecl, Item, Module, Span, importsOf };
 import lyric_script.compiler.diagnostic { Diagnostic };
 import lyric_script.compiler.parser { Parsed, parse };
 import lyric_script.cache { cacheRoot };
@@ -225,107 +225,125 @@ fn loadProgram(path: string, text: string, how: LoadOptions = LoadOptions { }): 
             }
         }
         for (item in items) {
-            let im = match (item) {
+            let top = match (item) {
                 .Decl(.Import(im)) => im,
                 _ => {
                     continue;
                 }
             };
-            let name = im.path.join(".");
-            // a module of a class of rights asks for it, here (01 S1); one module of the standard
-            // library importing another asks for nothing: the table names each one's class (S7h3)
-            let right = classOf(name);
-            if (right != null && !l.names[i].startsWith("std.")) {
-                l.rights.push(
-                    RightUse {
-                        right = right,
-                        module = name,
-                        path = l.paths[i],
-                        line = im.span.line,
+            for (im in importsOf(top)) {
+                let where = Diagnostic {
+                    code = "LYS-RES0003",
+                    message = "",
+                    start = im.span.start,
+                    end = im.span.end,
+                    line = im.span.line,
+                    column = im.span.column,
+                    help = null,
+                    file = i,
+                };
+                var segs = im.path;
+                var j = -1;
+                // a leaf is the module its whole path names, or else a name of the module before
+                // its last segment
+                if (im.leaf) {
+                    j = moduleFor(l, i, folder, im.path, where, true);
+                    if (j < 0) {
+                        let up = List<string>.new();
+                        var k = 0;
+                        while (k < im.path.length() - 1) {
+                            up.push(im.path[k]);
+                            k += 1;
+                        }
+                        segs = up.toArray();
+                        if (segs.join(".") != "std.collections") {
+                            j = moduleFor(l, i, folder, segs, where, true);
+                            if (j == -1) {
+                                l.errors.push(
+                                    where with {
+                                        message = f"'{im.path.join(".")}' is neither a module nor a name of one: there is no module '{segs.join(".")}'",
+                                    }
+                                );
+                            }
+                            if (j < 0) {
+                                continue;
+                            }
+                        }
                     }
-                );
-            }
-            let where = Diagnostic {
-                code = "LYS-RES0003",
-                message = "",
-                start = im.span.start,
-                end = im.span.end,
-                line = im.span.line,
-                column = im.span.column,
-                help = null,
-                file = i,
-            };
-            var j = indexOf(l.names, name);
-            // std.collections' names are the prelude's (S7d2): its import loads no module of its
-            // own, it adds the module to the prelude (S7d4, P28)
-            if (name == "std.collections") {
-                l.collections = true;
-                continue;
-            }
-            if (j < 0 && (im.path[0] == "std" || l.pkgOf[i] == stdPackage)) {
-                // the standard library's modules come with the toolchain (S7a): `std` names no
-                // package of the program, and a module of it imports only its own
-                let text = if (im.path[0] == "std") stdSource(name) else null;
-                if (text == null) {
-                    l.errors.push(
-                        where with {
-                            message = f"no module '{name}': the standard library has none of that name",
+                }
+                let name = segs.join(".");
+                // a module of a class of rights asks for it, here (01 S1); one module of the standard
+                // library importing another asks for nothing: the table names each one's class (S7h3)
+                let right = classOf(name);
+                if (right != null && !l.names[i].startsWith("std.")) {
+                    l.rights.push(
+                        RightUse {
+                            right = right,
+                            module = name,
+                            path = l.paths[i],
+                            line = im.span.line,
                         }
                     );
+                }
+                // std.collections' names are the prelude's (S7d2): its import loads no module of its
+                // own, it adds the module to the prelude (S7d4, P28)
+                if (name == "std.collections") {
+                    l.collections = true;
                     continue;
                 }
-                j = l.paths.length();
-                l.paths.push(f"<{name}>");
-                l.texts.push(text);
-                l.names.push(name);
-                l.pkgOf.push(stdPackage);
-                l.subs.push(stdBelow(name));
-            }
-            if (j < 0) {
-                // a script's own modules keep the path rule; its dependencies, by their names
-                let byPath = l.pkgs.length() == 0
-                    || (l.script && l.pkgOf[i] == 0 && indexOf(l.pkgs[0].declared, im.path[0]) < 0);
-                let t = if (byPath) plainTarget(folder, im.path)
-                    else packageTarget(l, l.pkgOf[i], im.path);
-                if (t.code == "quiet") {
-                    continue;
+                if (j < 0) {
+                    j = moduleFor(l, i, folder, segs, where, im.selective);
                 }
-                if (t.code != "") {
-                    l.errors.push(where with { code = t.code, message = t.message });
-                    continue;
-                }
-                let rel = t.segments.join("/") + ".lyrs";
-                let file = below(t.src, rel);
-                let found = try? readText(file);
-                if (found == null) {
-                    l.errors.push(
-                        where with { message = f"no module '{name}': there is no file {t.shown}" }
-                    );
-                    continue;
-                }
-                // the path names its file exactly, where the file system would take another case
-                let differs = misnamed(t.src, t.segments);
-                if (differs != null) {
-                    l.errors.push(
-                        where with {
-                            message = f"no module '{name}': the file is named '{differs}', not '{rel}'",
+                if (j < 0) {
+                    // `import std { io, fs }`: the names of a list may be modules, though the
+                    // path is none
+                    if (im.selective && j == -1) {
+                        var named = 0;
+                        for (it in im.items) {
+                            let sub = withName(segs, it.name);
+                            let at2 = where with {
+                                start = it.span.start,
+                                end = it.span.end,
+                                line = it.span.line,
+                                column = it.span.column,
+                            };
+                            let m = moduleFor(l, i, folder, sub, at2, true);
+                            if (m >= 0) {
+                                named += 1;
+                                deps.push(m);
+                                at.push(at2);
+                                askFor(l, i, sub.join("."), it.span.line);
+                            }
                         }
-                    );
+                        if (named == 0) {
+                            moduleFor(l, i, folder, segs, where, false);
+                        }
+                    }
                     continue;
                 }
-                j = l.paths.length();
-                l.paths.push(file);
-                l.texts.push(found);
-                l.names.push(name);
-                l.pkgOf.push(t.pkg);
-                // a package's root module stands beside each of its modules (Lyric 5 04 §4 rule 7)
-                l.subs.push(
-                    if (t.isRoot) without(lyrsIn(t.src), "lib")
-                        else lyrsIn(below(t.src, t.segments.join("/")))
-                );
+                // a name of the list that is a module of the folder, `import app { util }`
+                if (im.selective) {
+                    for (it in im.items) {
+                        if (indexOf(subsOf(l, j), it.name) >= 0) {
+                            let sub = withName(segs, it.name);
+                            let at2 = where with {
+                                start = it.span.start,
+                                end = it.span.end,
+                                line = it.span.line,
+                                column = it.span.column,
+                            };
+                            let m = moduleFor(l, i, folder, sub, at2, true);
+                            if (m >= 0) {
+                                deps.push(m);
+                                at.push(at2);
+                                askFor(l, i, sub.join("."), it.span.line);
+                            }
+                        }
+                    }
+                }
+                deps.push(j);
+                at.push(where);
             }
-            deps.push(j);
-            at.push(where);
         }
         // a command literal asks for the class of std.process as its import does, at the line of the first one
         if (parsed.commandLine > 0 && !l.names[i].startsWith("std.")) {
@@ -454,6 +472,119 @@ fn loadProgram(path: string, text: string, how: LoadOptions = LoadOptions { }): 
     l.numbers = namesNumbers(l);
     l.bytes = namesBytes(l);
     return l;
+}
+
+/// The module `segs` names for module `i`, loaded where it is not yet: its place among the
+/// program's; -1 where there is none, its reason reported unless `probe` asks only whether there is
+/// one.
+fn moduleFor(
+    l: Loaded,
+    i: int,
+    folder: string,
+    segs: string[],
+    where: Diagnostic,
+    probe: bool
+): int {
+    let name = segs.join(".");
+    var j = indexOf(l.names, name);
+    if (j >= 0) {
+        return j;
+    }
+    if (segs[0] == "std" || l.pkgOf[i] == stdPackage) {
+        // the standard library's modules come with the toolchain (S7a): `std` names no
+        // package of the program, and a module of it imports only its own
+        let text = if (segs[0] == "std") stdSource(name) else null;
+        if (text == null) {
+            if (!probe) {
+                l.errors.push(
+                    where with {
+                        message = f"no module '{name}': the standard library has none of that name",
+                    }
+                );
+            }
+            return -1;
+        }
+        j = l.paths.length();
+        l.paths.push(f"<{name}>");
+        l.texts.push(text);
+        l.names.push(name);
+        l.pkgOf.push(stdPackage);
+        l.subs.push(stdBelow(name));
+        return j;
+    }
+    // a script's own modules keep the path rule; its dependencies, by their names
+    let byPath = l.pkgs.length() == 0
+        || (l.script && l.pkgOf[i] == 0 && indexOf(l.pkgs[0].declared, segs[0]) < 0);
+    let t = if (byPath) plainTarget(folder, segs) else packageTarget(l, l.pkgOf[i], segs);
+    if (t.code == "quiet") {
+        return -3;
+    }
+    if (t.code != "") {
+        if (!probe) {
+            l.errors.push(where with { code = t.code, message = t.message });
+        }
+        return -1;
+    }
+    let rel = t.segments.join("/") + ".lyrs";
+    let file = below(t.src, rel);
+    let found = try? readText(file);
+    if (found == null) {
+        if (!probe) {
+            l.errors.push(
+                where with { message = f"no module '{name}': there is no file {t.shown}" }
+            );
+        }
+        return -1;
+    }
+    // the path names its file exactly, where the file system would take another case
+    let differs = misnamed(t.src, t.segments);
+    if (differs != null) {
+        if (!probe) {
+            l.errors.push(
+                where with {
+                    message = f"no module '{name}': the file is named '{differs}', not '{rel}'",
+                }
+            );
+        }
+        return -1;
+    }
+    j = l.paths.length();
+    l.paths.push(file);
+    l.texts.push(found);
+    l.names.push(name);
+    l.pkgOf.push(t.pkg);
+    // a package's root module stands beside each of its modules (Lyric 5 04 §4 rule 7)
+    l.subs.push(
+        if (t.isRoot) without(lyrsIn(t.src), "lib") else lyrsIn(below(t.src, t.segments.join("/")))
+    );
+    return j;
+}
+
+/// `segs` and one more segment.
+fn withName(segs: string[], last: string): string[] {
+    let out = List<string>.new();
+    for (s in segs) {
+        out.push(s);
+    }
+    out.push(last);
+    return out.toArray();
+}
+
+/// The submodules of module `j`, the names of the modules in the folder of its name.
+fn subsOf(l: Loaded, j: int): List<string> {
+    let out = List<string>.new();
+    for (s in l.subs[j]) {
+        out.push(s);
+    }
+    return out;
+}
+
+/// The right the module `name` asks for, where module `i` is not the standard library's.
+fn askFor(l: Loaded, i: int, name: string, line: int): void {
+    let right = classOf(name);
+    if (right != null && !l.names[i].startsWith("std.")) {
+        l.rights.push(RightUse { right = right, module = name, path = l.paths[i], line = line });
+    }
 }
 
 /// The standard library's modules a text of the command line names by their last segment, `fs` for

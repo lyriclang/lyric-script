@@ -48,6 +48,7 @@ import lyric_script.compiler.ast {
     UnaryOp,
     Variant,
     WithField,
+    importsOf,
 };
 import lyric_script.compiler.diagnostic { Diagnostic };
 import lyric_script.compiler.lexer { lex, lexRange };
@@ -153,6 +154,17 @@ pub struct SyntaxError :: [Error] {
     pub fn message(): string {
         return "a syntax error";
     }
+}
+
+/// An item of an import's list as written: its path, its alias or its own list.
+struct ImportNode {
+    path: string[],
+    alias: ?string,
+    // the word `self` alone: the module the list's prefix names
+    isSelf: bool,
+    hasList: bool,
+    children: ImportNode[],
+    span: Span,
 }
 
 class Parser {
@@ -553,7 +565,9 @@ class Parser {
         return Item.Stmt(try this.parseStmt());
     }
 
-    /// `import a.b { x, y as z }`, `import a.b`, `import a.b as c` (Lyric 5 04 §4 rule 1).
+    /// `import a.b { x, y as z }`, `import a.b`, `import a.b as c` (Lyric 5 04 §4 rule 1), and the
+    /// grouped form, `import std { io { println }, fs as f, math.abs, self }`, whose leaves each
+    /// become an import of their own, held by the group.
     mut fn parseImport(isPub: bool, first: Token): ImportDecl throws SyntaxError {
         this.advance();
         let path = List<string>.new();
@@ -562,36 +576,37 @@ class Parser {
             this.advance();
             path.push(this.text(try this.expect(.Ident, "LYS-PAR0026", "the module's path")));
         }
-        let items = List<ImportItem>.new();
         var selective = false;
         var alias: ?string = null;
+        var nodes: ImportNode[] = [];
         if (this.at(.LBrace)) {
-            this.advance();
             selective = true;
-            this.skipNewlines();
-            while (!this.at(.RBrace)) {
-                let name = try this.expect(.Ident, "LYS-PAR0026", "a name the module declares");
-                var renamed: ?string = null;
-                if (this.atWord("as")) {
-                    this.advance();
-                    renamed = this.text(
-                        try this.expect(.Ident, "LYS-PAR0026", "the name after 'as'")
-                    );
-                }
-                items.push(
-                    ImportItem { name = this.text(name), alias = renamed, span = this.since(name) }
-                );
-                this.skipNewlines();
-                if (!this.at(.Comma)) {
-                    break;
-                }
-                this.advance();
-                this.skipNewlines();
-            }
-            try this.expect(.RBrace, "LYS-PAR0018", "'}' after the imported names");
+            nodes = try this.parseImportList();
         } else if (this.atWord("as")) {
             this.advance();
             alias = this.text(try this.expect(.Ident, "LYS-PAR0026", "the name after 'as'"));
+        }
+        let span = this.since(first);
+        var flat = true;
+        for (n in nodes) {
+            flat = flat && n.path.length() == 1 && !n.isSelf && !n.hasList;
+        }
+        if (!flat) {
+            let leaves = List<ImportDecl>.new();
+            this.importLeaves(path.toArray(), nodes, isPub, leaves);
+            return ImportDecl {
+                path = path.toArray(),
+                items = [],
+                selective = false,
+                alias = null,
+                isPub = isPub,
+                span = span,
+                group = leaves.toArray(),
+            };
+        }
+        let items = List<ImportItem>.new();
+        for (n in nodes) {
+            items.push(ImportItem { name = n.path[0], alias = n.alias, span = n.span });
         }
         return ImportDecl {
             path = path.toArray(),
@@ -599,8 +614,101 @@ class Parser {
             selective = selective,
             alias = alias,
             isPub = isPub,
-            span = this.since(first),
+            span = span,
         };
+    }
+
+    /// The `{ … }` of an import: its items, one path each, with `as`, or a list of its own.
+    mut fn parseImportList(): ImportNode[] throws SyntaxError {
+        this.advance();
+        this.skipNewlines();
+        let nodes = List<ImportNode>.new();
+        while (!this.at(.RBrace)) {
+            let name = try this.expect(.Ident, "LYS-PAR0026", "a name the module declares");
+            let segments = List<string>.new();
+            segments.push(this.text(name));
+            while (this.at(.Dot)) {
+                this.advance();
+                segments.push(
+                    this.text(try this.expect(.Ident, "LYS-PAR0026", "the name after the dot"))
+                );
+            }
+            var renamed: ?string = null;
+            var children: ImportNode[] = [];
+            var hasList = false;
+            if (this.at(.LBrace)) {
+                hasList = true;
+                children = try this.parseImportList();
+            } else if (this.atWord("as")) {
+                this.advance();
+                renamed = this.text(try this.expect(.Ident, "LYS-PAR0026", "the name after 'as'"));
+            }
+            nodes.push(
+                ImportNode {
+                    path = segments.toArray(),
+                    alias = renamed,
+                    isSelf = segments.length() == 1 && segments[0] == "self" && !hasList,
+                    hasList = hasList,
+                    children = children,
+                    span = this.since(name),
+                }
+            );
+            this.skipNewlines();
+            if (!this.at(.Comma)) {
+                break;
+            }
+            this.advance();
+            this.skipNewlines();
+        }
+        try this.expect(.RBrace, "LYS-PAR0018", "'}' after the imported names");
+        return nodes.toArray();
+    }
+
+    /// The leaves of a list below `prefix`: a `self` the prefix module itself, a path with a list
+    /// of its own descends, any other path is a leaf, a module or a name of one (04 §4 rule 1).
+    fn importLeaves(
+        prefix: string[],
+        nodes: ImportNode[],
+        isPub: bool,
+        out: List<ImportDecl>
+    ): void {
+        for (n in nodes) {
+            if (n.isSelf) {
+                out.push(
+                    ImportDecl {
+                        path = prefix,
+                        items = [],
+                        selective = false,
+                        alias = n.alias,
+                        isPub = isPub,
+                        span = n.span,
+                    }
+                );
+                continue;
+            }
+            let full = List<string>.new();
+            for (s in prefix) {
+                full.push(s);
+            }
+            for (s in n.path) {
+                full.push(s);
+            }
+            if (n.hasList) {
+                this.importLeaves(full.toArray(), n.children, isPub, out);
+                continue;
+            }
+            out.push(
+                ImportDecl {
+                    path = full.toArray(),
+                    items = [],
+                    selective = false,
+                    alias = n.alias,
+                    isPub = isPub,
+                    span = n.span,
+                    leaf = true,
+                }
+            );
+        }
     }
 
     /// `fn name(params): T { … }` or `fn name(params) = expr` (09 Ret).

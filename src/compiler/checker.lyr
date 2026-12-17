@@ -49,7 +49,7 @@ import lyric_script.compiler.ast {
     importsOf,
     unaryText,
 };
-import lyric_script.compiler.diagnostic { Diagnostic };
+import lyric_script.compiler.diagnostic { Diagnostic, lyric5FormCode };
 import lyric_script.compiler.mainform { MainParam, commandLineEntry, kebab, readDoc };
 import lyric_script.compiler.parser { Parsed, parse };
 import lyric_script.compiler.throws { ThrowSets, Thrown };
@@ -640,6 +640,8 @@ class Checker {
     var aliasInfos: Map<string, AliasInfo> = Map<string, AliasInfo>.new(),
     // the constraints an alias's use asks before the conformances are known, and whether they are
     var aliasAsks: List<AliasAsk> = List<AliasAsk>.new(),
+    // the type parameters a local function wrote, refused: their names stand for no type at all
+    var silentNames: string[] = [],
     var conformsKnown: bool = false,
     // an associated type's default and its bounds, by "<interface>.<name>"
     assocDefaults: Map<string, TypeExpr>,
@@ -6773,6 +6775,13 @@ class Checker {
     }
 
     mut fn resolveNamedType(name: string, args: TypeExpr[], at: Span): Ty {
+        if (args.length() == 0) {
+            for (s in this.silentNames) {
+                if (s == name) {
+                    return Ty.Unknown;
+                }
+            }
+        }
         // the placeholder stands only among a call's, an initializer's or a function value's type
         // arguments (Lyric 5 03 §9.2 rule 5; S7c6d)
         if (name == "_") {
@@ -6914,8 +6923,21 @@ class Checker {
         if (name == "StringView") {
             return Ty.Str;
         }
-        this.error("LYS-SEM0011", f"'{name}' names no type", at);
+        this.unnamed("LYS-SEM0011", name, f"'{name}' names no type", at);
         return Ty.Unknown;
+    }
+
+    /// A name nothing declares: said as Lyric 5 says it with `code` and `plain`, where the name is
+    /// one of Lyric 5's that Lyric-Script has not (design/v1 09 Cmp) by what it is and what to
+    /// write instead.
+    mut fn unnamed(code: string, name: string, plain: string, at: Span): void {
+        let known = lyric5Name(name);
+        if (known == null) {
+            this.error(code, plain, at);
+            return;
+        }
+        let (message, help) = known;
+        this.errorHelp(code, message, help, at);
     }
 
     /// Alias `a` declared as `key`, read once in its own module: its type parameters in scope,
@@ -13057,7 +13079,7 @@ class Checker {
             this.error("LYS-SEM0052", f"'{name}' is a type, not a value", at);
             return TExpr.Unknown;
         }
-        this.error("LYS-SEM0002", f"nothing in scope is named '{name}'", at);
+        this.unnamed("LYS-SEM0002", name, f"nothing in scope is named '{name}'", at);
         return TExpr.Unknown;
     }
 
@@ -18399,6 +18421,26 @@ class Checker {
                 this.callExpected = expected;
                 return this.methodCall(recv, method, args, at, memberAt);
             }
+            // `println!("x")`: Lyric 5's macro call — the `!` of a name no value holds
+            .Unwrap(inner, _) => {
+                match (inner.value) {
+                    .Name(n, nameAt) => {
+                        let bound = this.lookupLocal(n) != null
+                            || (this.ctx.isLambda && this.capture(this.ctx, n, nameAt) >= 0)
+                            || this.globalIndex.containsKey(this.q(n));
+                        if (!bound) {
+                            this.errorHelp(
+                                lyric5FormCode,
+                                f"'{n}!(…)' is Lyric 5's macro call: Lyric-Script has no macros",
+                                f"write the call, `{n}(…)`",
+                                nameAt
+                            );
+                            return TExpr.Unknown;
+                        }
+                    }
+                    _ => { }
+                }
+            }
             _ => { }
         }
         return this.callValue(this.expr(callee, null), args, at);
@@ -18934,6 +18976,28 @@ class Checker {
     /// `fn name(…) { … }` in a block (Lyric 5 03 §8.6): a named closure, bound as a `let` from
     /// here on; in its own body its name is itself.
     mut fn localFn(f: FnDecl): TStmt {
+        // a closure is one function (Lyric 5 03 §8.6 rule 2): said once, the parameters' names
+        // read on as types of no kind so that nothing else is said of them
+        let savedSilent = this.silentNames;
+        if (f.typeParams.length() > 0) {
+            this.errorHelp(
+                "LYS-PAR0060",
+                f"a local function takes no type parameters: '{f.name}' is one closure",
+                "write the function at the top level, where it may be generic, or name the types",
+                f.typeParams[0].span
+            );
+            let all = List<string>.new();
+            for (s in savedSilent) {
+                all.push(s);
+            }
+            for (tp in f.typeParams) {
+                all.push(tp.name);
+            }
+            this.silentNames = all.toArray();
+        }
+        defer {
+            this.silentNames = savedSilent;
+        }
         let names = List<string>.new();
         let tys = List<Ty>.new();
         for (p in f.params) {
@@ -19051,6 +19115,10 @@ class Checker {
         };
         let candidates = this.fnByName.get(this.q(name));
         if (candidates == null) {
+            if (lyric5Name(name) != null && !this.typeIndex.containsKey(this.q(name))) {
+                this.unnamed("LYS-SEM0002", name, "", at);
+                return TExpr.Unknown;
+            }
             this.error(
                 "LYS-SEM0013",
                 "type arguments are written after a generic function's name",
@@ -22631,6 +22699,48 @@ fn isThis(e: Expr): bool {
     return match (e) {
         .This(_) => true,
         _ => false,
+    };
+}
+
+/// What Lyric 5 has under `name` that Lyric-Script has not (design/v1 09 Cmp): what it is, and what
+/// to write instead; `null` for any other name. A name the script declares never reaches here.
+fn lyric5Name(name: string): ?(string, string) {
+    if (name.startsWith("Atomic") && name.length() > 6) {
+        return (
+            f"'{name}' is one of Lyric 5's atomics: Lyric-Script has none, as its tasks run one at a time",
+            "write a plain `var`: no other task reads it half-written"
+        );
+    }
+    return match (name) {
+        "Slice" => (
+            "'Slice<T>' is Lyric 5's view of an array: Lyric-Script has no such type",
+            "write the list, `T[]`; the part of one between two places is `xs[a..b]`"
+        ),
+        "Ptr" => (
+            "'Ptr<T>' is Lyric 5's pointer into foreign memory: Lyric-Script has no pointers",
+            "Lyric-Script has no foreign calls: run a program with a command literal, $`prog arg`, and read what it writes"
+        ),
+        "Box" => (
+            "'Box<T>' is Lyric 5's heap box: a class or a struct of Lyric-Script holds itself without one",
+            "write the type itself: a class is a reference, and a struct holds itself through an optional, `next: ?Node`"
+        ),
+        "Thread" => (
+            "'Thread' is Lyric 5's operating-system thread: Lyric-Script has tasks, on one scheduler",
+            "write `spawn { … }` for a task, and `t.await()` for its value"
+        ),
+        "Mutex" | "RwLock" => (
+            f"'{name}' is Lyric 5's lock: Lyric-Script has none, as its tasks run one at a time and no thread shares a value",
+            "write the plain value; a section that no two tasks may be in across a wait is guarded by `Semaphore.new(1)`, its `acquire()` and `release()`"
+        ),
+        "Once" => (
+            "'Once' is Lyric 5's run-once cell: Lyric-Script has none, as its tasks run one at a time",
+            "write a `let` of the script, which is set once where it is declared, or a `var` flag the code checks"
+        ),
+        "unsafe" => (
+            "'unsafe' marks Lyric 5's unchecked code: Lyric-Script has none",
+            "take `unsafe` out and write the statements as they are"
+        ),
+        _ => null,
     };
 }
 

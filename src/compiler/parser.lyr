@@ -50,7 +50,7 @@ import lyric_script.compiler.ast {
     WithField,
     importsOf,
 };
-import lyric_script.compiler.diagnostic { Diagnostic };
+import lyric_script.compiler.diagnostic { Diagnostic, lyric5FormCode };
 import lyric_script.compiler.lexer { lex, lexRange };
 import lyric_script.compiler.literal {
     bytesValue,
@@ -464,6 +464,19 @@ class Parser {
         }
         let items = List<Item>.new();
         this.skipTerminators();
+        // `module;`: Lyric 5's header of a file, which a Lyric-Script file is without
+        if (this.atWord("module") && this.peek(1).kind == .Semi) {
+            let head = this.current();
+            this.advance();
+            this.advance();
+            this.reportHelp(
+                lyric5FormCode,
+                "'module;' is Lyric 5's header of a file: a Lyric-Script file is a module without it",
+                "take the line out",
+                head
+            );
+            this.skipTerminators();
+        }
         while (!this.at(.Eof)) {
             let from = this.pos;
             try {
@@ -520,6 +533,21 @@ class Parser {
 
     mut fn parseItem(): Item throws SyntaxError {
         let first = this.current();
+        // `@Test` before a declaration (a block's statement is read as an expression)
+        if (this.at(.At)) {
+            if (let form = this.lyric5Form(first, 2)) {
+                throw form;
+            }
+        }
+        // `extern "C" fn f(): int`: Lyric 5's foreign function; `extern` is no word of a script
+        if (this.atWord("extern") && this.peek(1).kind == .Str) {
+            throw this.failureHelp(
+                lyric5FormCode,
+                "'extern' declares Lyric 5's foreign functions: Lyric-Script has no foreign calls",
+                "run a program with a command literal, $`prog arg`, and read what it writes",
+                first
+            );
+        }
         // visible beyond its file unless `private` (02 V); `pub` and `internal` are taken
         var isPub = true;
         var worded = false;
@@ -580,6 +608,9 @@ class Parser {
             return Item.Stmt(try this.parseStmt());
         }
         if (afterWord) {
+            if (let form = this.lyric5Form(this.current(), 2)) {
+                throw form;
+            }
             throw this.failure(
                 "LYS-PAR0053",
                 "a visibility word before something that is no declaration",
@@ -819,9 +850,22 @@ class Parser {
         try this.expect(.LParen, "LYS-PAR0008", "'(' before the parameters");
         let params = List<Param>.new();
         while (!this.at(.RParen)) {
+            if (this.at(.Amp)) {
+                throw this.lyric5Form(this.current(), 1) ?? this.missingExpr(this.current());
+            }
             let pt = try this.expect(.Ident, "LYS-PAR0026", "a parameter's name");
             try this.expect(.Colon, "LYS-PAR0031", "':' before the parameter's type");
             var ty = try this.parseType();
+            // `t: Task<int> throws E`, `f: fn(int) -> int throws E`: a type of Lyric 5 that carries
+            // its errors; one of Lyric-Script's carries none (design/v1 09 Cmp)
+            if (this.atWord("throws")) {
+                throw this.failureHelp(
+                    lyric5FormCode,
+                    "a type that carries errors, `Task<T> throws E`, `fn(A) -> R throws E`, is Lyric 5's: in Lyric-Script a function type, a 'Task' and a 'Coroutine' carry none",
+                    "take 'throws …' out; a call through a function value, and `await()`, may throw any Error",
+                    this.current()
+                );
+            }
             // `xs: int...`: the variadic parameter names its element, an array of it
             var variadic = false;
             if (this.at(.DotDotDot)) {
@@ -904,6 +948,9 @@ class Parser {
         statics: List<StaticLet>
     ): void throws SyntaxError {
         let first = this.current();
+        if (let form = this.lyric5Form(first, 2)) {
+            throw form;
+        }
         // `type Item = int`: the answer to an associated type (Lyric 5 05 §8 rule 3)
         if (this.atWord("type") && this.peek(1).kind == .Ident) {
             this.advance();
@@ -927,6 +974,9 @@ class Parser {
         if (this.atWord("static")) {
             isStatic = true;
             this.advance();
+        }
+        if (let form = this.lyric5Form(this.current(), 2)) {
+            throw form;
         }
         // `mut fn`: Lyric 5's mark of a method that writes `this`; the checker says where it fits
         var isMut = false;
@@ -2366,7 +2416,94 @@ class Parser {
     }
 
     mut fn missingExpr(t: Token): SyntaxError {
+        if (let form = this.lyric5Form(t, 0)) {
+            return form;
+        }
         return this.failure("LYS-PAR0002", f"an expression is missing: found {this.shown(t)}", t);
+    }
+
+    /// A form of Lyric 5 that Lyric-Script does not have (design/v1 09 Cmp), where `t` begins one:
+    /// a place, `&x`; an attribute, `@Name`; `comptime`, `quote`, `macro`, `inline`. The failure
+    /// says what it is and what to write instead, once; `null` for any other token. `site` says
+    /// where it stands: 0 where a value does, 1 where a parameter's name does, 2 where a
+    /// declaration begins.
+    mut fn lyric5Form(t: Token, site: int): ?SyntaxError {
+        if (t.kind == .Amp) {
+            let what = if (site == 1) "'&x: T' is Lyric 5's place parameter"
+                else "'&x' is Lyric 5's place argument";
+            return this.failureHelp(
+                lyric5FormCode,
+                f"{what}: Lyric-Script has no places to pass, a function takes values",
+                "write the plain parameter and argument; a function returns the new value, `x = bump(x)`, or takes a class, which it changes through the reference",
+                t
+            );
+        }
+        if (t.kind == .At) {
+            var name = "";
+            if (this.peek(1).kind == .Ident) {
+                name = this.text(this.peek(1));
+            }
+            if (name == "When") {
+                return this.failureHelp(
+                    lyric5FormCode,
+                    "'@When' is none of Lyric-Script's: it compiles a declaration only where a condition holds, and a script is compiled where it runs",
+                    "write the condition as an `if` in the code that runs",
+                    t
+                );
+            }
+            if (name == "Layout") {
+                return this.failureHelp(
+                    lyric5FormCode,
+                    "'@Layout' is none of Lyric-Script's: it fixes how a struct lies in memory for foreign calls, and Lyric-Script has none",
+                    "take it out",
+                    t
+                );
+            }
+            let shown = if (name == "") "an attribute" else f"the attribute '@{name}'";
+            return this.failureHelp(
+                lyric5FormCode,
+                f"{shown} is Lyric 5's: Lyric-Script has no attributes yet",
+                if (site == 2) "take it out; the declaration stands without it"
+                    else "take it out; where it stood for a value, write the value",
+                t
+            );
+        }
+        if (t.kind == .Keyword) {
+            let w = this.text(t);
+            if (w == "comptime") {
+                return this.failureHelp(
+                    lyric5FormCode,
+                    "'comptime' is Lyric 5's evaluation at compile time: Lyric-Script has none",
+                    "write the code as it is, it runs when the script runs; a value computed once is a `let` of the script",
+                    t
+                );
+            }
+            if (w == "quote") {
+                return this.failureHelp(
+                    lyric5FormCode,
+                    "'quote' is Lyric 5's code as a value, for macros: Lyric-Script has no macros",
+                    "write a function, or a lambda, `() => …`, and call it",
+                    t
+                );
+            }
+            if (w == "macro") {
+                return this.failureHelp(
+                    lyric5FormCode,
+                    "'macro' declares one of Lyric 5's macros: Lyric-Script has none",
+                    "write a function, `fn`, and call it",
+                    t
+                );
+            }
+            if (w == "inline") {
+                return this.failureHelp(
+                    lyric5FormCode,
+                    "'inline fn' is Lyric 5's function set into its caller: Lyric-Script has none",
+                    "write `fn`; a call costs the same",
+                    t
+                );
+            }
+        }
+        return null;
     }
 
     /// A literal token's value.
@@ -3328,6 +3465,17 @@ class Parser {
     mut fn parseType(): TypeExpr throws SyntaxError {
         let first = this.current();
         var ty = try this.parseTypeAtom();
+        // `int[4]`, `int[N]`: Lyric 5's inline array, its length part of the type
+        if (this.at(.LBracket)
+            && (this.peek(1).kind == .Int || this.peek(1).kind == .Ident)
+            && this.peek(2).kind == .RBracket) {
+            throw this.failureHelp(
+                lyric5FormCode,
+                "'T[N]' is Lyric 5's inline array, its length part of its type: Lyric-Script has lists only",
+                "write the list, `T[]`: `let a: int[] = [1, 2, 3, 4]`",
+                this.current()
+            );
+        }
         while (this.at(.LBracket) && this.peek(1).kind == .RBracket) {
             this.advance();
             this.advance();

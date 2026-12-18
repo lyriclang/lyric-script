@@ -2,7 +2,7 @@
 //! (S2) and the text assembler produce them and the interpreter runs them. `check` tests the
 //! structure of a module; it guards against faults of the toolchain, not against foreign
 //! bytecode, which is never loaded (design/v1, 01 S10).
-import std.collections { List };
+import std.collections { List, Set };
 import lyric_script.vm.native { nativeCount, nativeInfo, nativeOf, nativeWaits };
 import lyric_script.vm.op { Instr, Op, Operand, info };
 
@@ -114,6 +114,52 @@ pub class Module :: [Identity] {
     var hostStructs: HostStruct[] = [],
     /// The types of map the program names, for the boundary (S8g2).
     var maps: MapDesc[] = [],
+    /// S9a: the script's top-level bindings, with the slots of the globals that hold them — what a
+    /// later version of the script is compared with (design/v1, 01 S7). Empty for a module that
+    /// has none, and for one the assembler read.
+    var state: GlobalDecl[] = [],
+    /// S9a: the structs, classes and enums the script's own modules declare, with their fields.
+    var shapes: TypeShape[] = [],
+}
+
+/// A top-level `let` or `var` of the script (S9a): its name — that of the binding, `module.path.`
+/// before it for a module other than the entry —, whether it is a `var`, its type as canonical
+/// text (`typed.sigOf`) and the slots it takes among the module's globals: `countS` scalar ones
+/// from `firstS`, `countR` reference ones from `firstR`.
+pub struct GlobalDecl :: [Debug] {
+    pub name: string,
+    pub isVar: bool,
+    pub sig: string,
+    pub firstS: int,
+    pub countS: int,
+    pub firstR: int,
+    pub countR: int,
+}
+
+/// A field of a struct, a class or a variant (S9a), in declaration order: its type as canonical
+/// text, whether it is a `var`, whether it has a default, and its slots among its object's
+/// `scalars` and `refs` arrays, as `GlobalDecl` has them among the globals.
+pub struct FieldDecl :: [Debug] {
+    pub name: string,
+    pub sig: string,
+    pub isVar: bool,
+    pub hasDefault: bool,
+    pub firstS: int,
+    pub countS: int,
+    pub firstR: int,
+    pub countR: int,
+}
+
+/// A type the script declares (S9a): a struct or a class by its name, a variant with a payload as
+/// `Enum.Variant`, an enum as its name with its `variants` (empty for any other). `type` is the
+/// place of its descriptor among the module's `types`: -1 for an enum of no payloads, whose
+/// values are numbers, and for a generic with instances — each has a descriptor and a layout of
+/// its own —, whose fields then carry the slots -1 and 0.
+pub struct TypeShape :: [Debug] {
+    pub name: string,
+    pub type: int,
+    pub fields: FieldDecl[],
+    pub variants: string[] = [],
 }
 
 /// A function of a module of the host (S8f2; 11 Hst): its module's name after `host.`, its own,
@@ -207,7 +253,70 @@ pub fn check(module: Module): CheckError[] {
     for (f in module.functions) {
         checkFunction(module, f, errors);
     }
+    checkTables(module, errors);
     return errors.toArray();
+}
+
+/// S9a: the state table's and the shapes' slots lie within what holds them, their types are
+/// descriptors of the module, and no binding is named twice.
+fn checkTables(module: Module, errors: List<CheckError>): void {
+    var seen: Set<string> = [];
+    for (g in module.state) {
+        if (seen.contains(g.name)) {
+            errors.push(
+                CheckError { function = "state", pc = -1, message = f"'{g.name}' is bound twice" }
+            );
+        }
+        seen.insert(g.name);
+        if (!slotsFit(g.firstS, g.countS, module.globalsS)
+            || !slotsFit(g.firstR, g.countR, module.globalsR)) {
+            errors.push(
+                CheckError {
+                    function = "state",
+                    pc = -1,
+                    message = f"the slots of '{g.name}' lie outside the globals",
+                }
+            );
+        }
+    }
+    for (t in module.shapes) {
+        if (t.type < -1 || t.type >= module.types.length()) {
+            errors.push(
+                CheckError {
+                    function = "shapes",
+                    pc = -1,
+                    message = f"type {t.type} of {module.types.length()} in '{t.name}'",
+                }
+            );
+        }
+        for (f in t.fields) {
+            var fits = true;
+            if (t.type >= 0 && t.type < module.types.length()) {
+                let d = module.types[t.type];
+                fits = slotsFit(f.firstS, f.countS, d.scalarFields.length())
+                    && slotsFit(f.firstR, f.countR, d.refFields.length());
+            } else {
+                fits = f.countS >= 0 && f.countR >= 0;
+            }
+            if (!fits) {
+                errors.push(
+                    CheckError {
+                        function = "shapes",
+                        pc = -1,
+                        message = f"the slots of '{t.name}.{f.name}' lie outside its object",
+                    }
+                );
+            }
+        }
+    }
+}
+
+/// Whether `count` slots from `first` lie within `size`; none, where `first` is -1 or anything.
+fn slotsFit(first: int, count: int, size: int): bool {
+    if (count == 0) {
+        return true;
+    }
+    return count > 0 && first >= 0 && first + count <= size;
 }
 
 fn checkFunction(module: Module, f: Function, errors: List<CheckError>): void {

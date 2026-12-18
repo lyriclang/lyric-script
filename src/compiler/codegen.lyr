@@ -23,13 +23,16 @@ import lyric_script.compiler.typed {
     isScalar,
     slotsOf,
     tupleOf,
+    sigOf,
     tyKey,
     typeOf,
 };
 import lyric_script.vm.module {
     Boundary,
     Callable,
+    FieldDecl,
     FnBoundary,
+    GlobalDecl,
     MapBoundary,
     MapDesc,
     Function,
@@ -39,6 +42,7 @@ import lyric_script.vm.module {
     Module,
     ReturnKind,
     TypeDesc,
+    TypeShape,
     fnKind,
     optionalKind,
     tupleKind,
@@ -121,7 +125,149 @@ fn generate(p: Program, name: string): Module {
         hosts = hosts.toArray(),
         hostStructs = hostStructsOf(p, layout),
         maps = mapsOf(p, layout),
+        state = stateOf(p, layout),
+        shapes = shapesOf(p, layout),
     };
+}
+
+/// S9a: the state table — each top-level `let` and `var` of the script's own modules, in the order
+/// they are declared, with the slots its global takes. A binding's name is the module's dotted
+/// path and a `.` before it for a module other than the entry, as the checker names the module
+/// (its file's path below the root). The compiler's own globals (the constants of types) and the
+/// prelude's, the standard library's and the host's bindings are not in it.
+fn stateOf(p: Program, layout: Placement): GlobalDecl[] {
+    let out = List<GlobalDecl>.new();
+    var k = 0;
+    while (k < p.globals.length()) {
+        let g = p.globals[k];
+        if (g.mod >= 0 && p.ownMods.contains(g.mod)) {
+            let path = p.modPaths.get(g.mod) ?? "";
+            // the global's name is its key, "<path>::<name>"
+            let at = g.name.find("::");
+            let plain = if (let i = at) g.name[i + 2..g.name.length()].toString() else g.name;
+            let (ns, nr) = slotsOf(g.ty, p.types);
+            out.push(
+                GlobalDecl {
+                    name = if (path == "") plain else f"{path}.{plain}",
+                    isVar = g.isVar,
+                    sig = sigOf(g.ty, p, []),
+                    firstS = layout.globalLoc[k].s,
+                    countS = ns,
+                    firstR = layout.globalLoc[k].r,
+                    countR = nr,
+                }
+            );
+        }
+        k += 1;
+    }
+    return out.toArray();
+}
+
+/// S9a: the fields of a struct, class or variant as the module records them, `at` the place of
+/// each in its object; where `at` is empty — a generic whose instances each lay it out their own
+/// way — the slots are -1 and 0.
+fn fieldDecls(p: Program, fields: FieldInfo[], at: Loc[], params: string[]): FieldDecl[] {
+    let out = List<FieldDecl>.new();
+    var k = 0;
+    for (f in fields) {
+        let (ns, nr) = slotsOf(f.ty, p.types);
+        let placed = k < at.length();
+        out.push(
+            FieldDecl {
+                name = f.name,
+                sig = sigOf(f.ty, p, params),
+                isVar = f.isVar,
+                hasDefault = f.default != null,
+                firstS = if (placed) at[k].s else -1,
+                countS = if (placed) ns else 0,
+                firstR = if (placed) at[k].r else -1,
+                countR = if (placed) nr else 0,
+            }
+        );
+        k += 1;
+    }
+    return out.toArray();
+}
+
+/// S9a: the shapes of the types the script's own modules declare: a struct or a class, an enum
+/// with its variants and each variant with a payload as `Enum.Variant`. A generic with instances
+/// has one shape, `type` -1 and its fields' slots unplaced, as each instance has a descriptor of
+/// its own; one without has its template's.
+fn shapesOf(p: Program, layout: Placement): TypeShape[] {
+    let out = List<TypeShape>.new();
+    var i = 0;
+    while (i < p.types.length()) {
+        let t = p.types[i];
+        let declared = t.kind == .Struct || t.kind == .Class || t.kind == .Enum;
+        if (declared
+            && (t.template < 0 || t.template == i)
+            && !t.vmHeld
+            && t.host == ""
+            && t.mod >= 0
+            && p.ownMods.contains(t.mod)) {
+            let path = p.modPaths.get(t.mod) ?? "";
+            let name = if (path == "") t.name else f"{path}.{t.name}";
+            let names = List<string>.new();
+            for (tp in t.typeParams) {
+                names.push(tp.name);
+            }
+            let params = names.toArray();
+            var copies = 0;
+            // a generic's own entry has itself as its template; its instances are the others
+            var j = 0;
+            while (j < p.types.length()) {
+                if (p.types[j].template == i && j != i) {
+                    copies += 1;
+                }
+                j += 1;
+            }
+            let placed = copies == 0;
+            if (t.kind == .Enum) {
+                var enumType = -1;
+                if (t.payload && placed) {
+                    enumType = layout.typeDescOf[i];
+                }
+                out.push(
+                    TypeShape { name = name, type = enumType, fields = [], variants = t.variants }
+                );
+                var k = 0;
+                for (fields in t.variantFields) {
+                    if (fields.length() > 0) {
+                        var vt = -1;
+                        var locs: Loc[] = [];
+                        if (placed) {
+                            vt = layout.variantType[i][k];
+                            locs = layout.variantLoc[i][k];
+                        }
+                        out.push(
+                            TypeShape {
+                                name = f"{name}.{t.variants[k]}",
+                                type = vt,
+                                fields = fieldDecls(p, fields, locs, params),
+                            }
+                        );
+                    }
+                    k += 1;
+                }
+            } else {
+                var vt = -1;
+                var locs: Loc[] = [];
+                if (placed) {
+                    vt = layout.moduleType[i];
+                    locs = layout.fieldLoc[i];
+                }
+                out.push(
+                    TypeShape {
+                        name = name,
+                        type = vt,
+                        fields = fieldDecls(p, t.fields, locs, params),
+                    }
+                );
+            }
+        }
+        i += 1;
+    }
+    return out.toArray();
 }
 
 /// The types of map at the boundary (S8g2): each instance of `Map` whose keys and values cross, with

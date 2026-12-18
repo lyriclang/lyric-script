@@ -3786,6 +3786,27 @@ Ein Teil, **S8i**:
   Schreiben über einen Link ins Leere verließ sie (01 S3); ein abgebrochenes Befehlsliteral ließ sein Kind
   laufen (P54).
 
+## S9 — Slices (Plan, 2026-12-18)
+
+Entscheidungen: 01 S7a–d und der Ablauf „Reload" dort; 11 (Umbau am Ort); 12 Optionen (`run --watch`).
+Gelesen gegen den Code: Das Modul (`Module`, Format 54) trägt weder die Namen noch die Typen seiner
+Top-Level-Bindungen, und ein `TypeDesc` kennt die Namen seiner Felder, nicht ihre Typen. Ein Deskriptor
+gehört seinem Modul; nach einem Reload zeigen alle übernommenen Objekte auf Deskriptoren des alten.
+`ScriptObject.version` und `CallResult.Stale` stehen seit S1e und S8a bereit und sind unbenutzt.
+
+| Slice | Inhalt | Prüfung |
+|---|---|---|
+| **S9a Zustandstabelle** | das Modul trägt je Top-Level-Bindung Name (mit Modul), `var`/`let`, Typ als kanonischer Text und ihre Slots; je deklariertem Typ die Felder mit Name, Typtext und Slot; Format 55; keine Wirkung auf einen Lauf | Unit-Tests der Tabelle; Kodieren und Dekodieren; die Suite bleibt grün |
+| **S9b Vergleich und Plan** | reine Funktion alt/neu → Übernahmeplan: je Bindung *übernommen* (`var`, gleicher Typ), *neu berechnet* (`let`, neue `var`), *zurückgesetzt* (Typ geändert), *weggefallen*; je Typ *gleich* oder *umgebaut* mit Feldern neu/entfernt/geändert; der Bericht als Wert (01 S7a) | Unit-Tests je Zeile der Tabelle |
+| **S9c `reload`** | `inst.reload(quelle)` nur im Ruhezustand: übersetzen (Fehler: nichts ändert sich), Tasks mit `Cancelled` abbrechen, `defer` läuft auf altem Code (S7b), Code und Globals tauschen, `var` nach Plan übernehmen, Top-Level neu ausführen ohne die Initialisierer übernommener `var` (S7d); alle übernommenen Objekte auf die Deskriptoren des neuen Moduls umhängen; Callbacks und Registrierungen der Instanz verwerfen, ein alter Funktionswert ist `.Stale` (S7c) | Unit-Tests: Zähler überlebt, `let` neu, Anweisungen erneut, Task abgebrochen mit `defer`, Übersetzungsfehler lässt alles stehen, `.Stale` |
+| **S9d Umbau am Ort** | Objekte umgebauter Typen, erreicht über Globals und Host-Referenzen: dieselbe Identität, neue Felder mit ihrem Default, entfernte fallen weg, ein Feld mit geändertem Typ auf den Default (ohne Default: die Bindung wird zurückgesetzt); Enums mit neuen oder entfernten Varianten | Unit-Tests je Fall, Identität über eine Host-Referenz geprüft |
+| **S9e `@Migrate`** | das Attribut in der geschlossenen Liste: `@Migrate fn score(old: int): float` für eine Bindung, deren Typ sich ändert; geprüft gegen den alten Typ beim Reload; die Hooks rechnen auf Kopien vor dem Tausch; wirft einer, bleibt die alte Version, ohne ihre Tasks (01, „nicht ganz atomar") | Unit-Tests: Hook läuft, Hook wirft, Hook passt nicht |
+| **S9f Werkzeug und Grenze** | `run --watch`: Reload bei geänderter Datei, Bericht auf stderr, ein Übersetzungsfehler zeigt die Diagnosen und lässt den Lauf stehen; C-ABI `lyrs_instance_reload` mit dem Bericht; Spec 17 und 13, Konformanzfälle (die Form eines Falls mit zwei Quellen entscheidet dieser Slice) | CLI-Test; C-Test; Fälle |
+| **Abschluss** | die Beispiel-Hosts laden einen Mod neu und behalten seinen Zustand, in der CI; STATUS, CHANGELOG, Tag `s9-complete` | Reload-Testsuite; Beispiel-Hosts |
+
+Reihenfolge: a vor b vor c; d und e nach c; f nach e. Austrittskriterium: ein Mod lädt neu und behält
+Zustand; die Reload-Testsuite läuft in der CI.
+
 ## Uhren aus der Runde „Script-Charakter" (2026-11-18, neu gestellt 2026-12-10)
 
 Bereich 15 entschied am 2026-11-18 fünf Punkte und stellte sie auf S10 (C5, C4, C2), S11 (C1) und

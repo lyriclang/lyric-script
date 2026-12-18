@@ -8,6 +8,7 @@ import lyric_script.compiler.codegen { generate };
 import lyric_script.compiler.parser { parse };
 import lyric_script.vm.asm { disassemble };
 import lyric_script.vm.bytecode { decode, encode };
+import lyric_script.vm.op { info };
 import lyric_script.vm.module { CheckError, FieldDecl, GlobalDecl, Module, TypeShape, check };
 
 let source: string = "struct Player {\n    name: string\n    score: int = 0\n}\nclass Game {\n    var round: int\n}\nenum Phase {\n    Idle\n    Running { since: int }\n}\nvar count = 0\nlet limit: int = 10\nvar names: string[] = []\nvar best: ?Player = null\n";
@@ -17,10 +18,18 @@ fn compiledWith(text: string, mods: (string, string)[]): Module {
     var k = 0;
     while (k < mods.length()) {
         let (name, body) = mods[k];
-        units.push(ProgramUnit { name = name, module = parse(body, k + 1).module, file = k + 1 });
+        let unit = parse(body, k + 1);
+        for (e in unit.errors) {
+            assertEq(e.message, "", "the module parses");
+        }
+        units.push(ProgramUnit { name = name, module = unit.module, file = k + 1 });
         k += 1;
     }
-    let c = checkModule(parse(text).module, units.toArray());
+    let parsed = parse(text);
+    for (e in parsed.errors) {
+        assertEq(e.message, "", "the program parses");
+    }
+    let c = checkModule(parsed.module, units.toArray());
     for (e in c.errors) {
         assertEq(e.message, "", "the program checks");
     }
@@ -161,7 +170,10 @@ fn aTypeHasItsFieldsInOrderWithTheirSlots(): void {
     assertEq(m.types[running.type].name, "Phase.Running");
     // the tag is the first scalar of the variant's object
     assertEq(fieldOf(running, "since").firstS, 1);
-    assertEq(m.shapes.length(), 4);
+    // a variant without fields is an object with its tag, too
+    assertEq(shapeOf(m, "Phase.Idle").fields.length(), 0);
+    assertEq(m.types[shapeOf(m, "Phase.Idle").type].name, "Phase.Idle");
+    assertEq(m.shapes.length(), 5);
 }
 
 @Test
@@ -213,44 +225,176 @@ fn theTypeTextsOfTheStructuralTypes(): void {
     assertEq(stateOf(m, "f").sig, "P[][]");
 }
 
+/// How many shapes have descriptor `k`.
+fn shapesOfType(m: Module, k: int): int {
+    var n = 0;
+    for (t in m.shapes) {
+        if (t.type == k) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// That a shape's fields lie within its descriptor and do not overlap.
+fn assertPlaced(m: Module, t: TypeShape): void {
+    assertTrue(t.type >= 0, f"'{t.name}' has a descriptor");
+    let d = m.types[t.type];
+    var s: Set<int> = [];
+    var r: Set<int> = [];
+    for (f in t.fields) {
+        var k = 0;
+        while (k < f.countS) {
+            assertTrue(f.firstS + k >= 0 && f.firstS + k < d.scalarFields.length(), t.name);
+            assertTrue(!s.contains(f.firstS + k), f"{t.name}.{f.name} overlaps");
+            s.insert(f.firstS + k);
+            k += 1;
+        }
+        k = 0;
+        while (k < f.countR) {
+            assertTrue(f.firstR + k >= 0 && f.firstR + k < d.refFields.length(), t.name);
+            assertTrue(!r.contains(f.firstR + k), f"{t.name}.{f.name} overlaps");
+            r.insert(f.firstR + k);
+            k += 1;
+        }
+    }
+}
+
 @Test
-fn aGenericInstanceIsNamedWithItsArguments(): void {
+fn aGenericInstanceHasAShapeOfItsOwn(): void {
     let m = compiled(
         "struct Pair<A, B> {\n    a: A\n    b: B\n}\nvar p = Pair { a = 1, b = \"x\" }\n"
     );
     assertEq(stateOf(m, "p").sig, "Pair<int, string>");
-    // the declaration has one shape; with an instance its descriptor is the instance's, so none
-    let pair = shapeOf(m, "Pair");
-    assertEq(pair.type, -1);
-    assertEq(col(pair.fields, (it: FieldDecl) => it.sig), ["A", "B"]);
-    assertEq(col(pair.fields, (it: FieldDecl) => it.countS + it.countR), [0, 0]);
-    assertEq(m.shapes.length(), 1);
+    assertEq(col(m.shapes, (it: TypeShape) => it.name), ["Pair<int, string>"]);
+    let pair = shapeOf(m, "Pair<int, string>");
+    assertEq(col(pair.fields, (it: FieldDecl) => it.sig), ["int", "string"]);
+    assertEq(m.types[pair.type].name, "Pair<int, string>");
+    assertEq(fieldOf(pair, "a").countS, 1);
+    assertEq(fieldOf(pair, "b").countR, 1);
+    assertPlaced(m, pair);
     assertEq(check(m).length(), 0);
 }
 
 @Test
-fn aGenericNamesItsOwnParametersInItsFields(): void {
+fn aGenericNobodyInstantiatesHasNoShape(): void {
     let m = compiled(
         "struct Node<T> {\n    v: T\n    next: ?Node<T>\n}\nenum Tree<T> {\n    Leaf(T)\n    Fork { left: Tree<T>, right: Tree<T> }\n}\n"
     );
-    assertEq(col(shapeOf(m, "Node").fields, (it: FieldDecl) => it.sig), ["T", "?Node<T>"]);
-    // a variant by position names its payload "0", "1", …
-    assertEq(col(shapeOf(m, "Tree.Leaf").fields, (it: FieldDecl) => it.name), ["0"]);
-    assertEq(col(shapeOf(m, "Tree.Leaf").fields, (it: FieldDecl) => it.sig), ["T"]);
+    assertEq(m.shapes.length(), 0);
+    assertEq(check(m).length(), 0);
+}
+
+let probe: string = "struct Pair<A, B> {\n    a: A\n    b: B\n}\nenum Tree<T> {\n    Leaf\n    Node { v: T, kids: Tree<T>[] }\n}\nclass Box {\n    var p: Pair<int, string>\n    var q: ?Pair<float, float> = null\n}\nfn bump(x: int): int {\n    return x + 1\n}\nvar a: Pair<int, string> = Pair { a = 1, b = \"x\" }\nvar t: Tree<int> = .Leaf\nvar boxes: Box[] = []\nvar f: fn(int) -> int = bump\nlet g = (x: int) => x + 1\nvar tup: (int, string, ?Box) = (1, \"a\", null)\n";
+
+@Test
+fn everyInstanceOfAGenericHasItsShapePlaced(): void {
+    let m = compiled(probe);
     assertEq(
-        col(shapeOf(m, "Tree.Fork").fields, (it: FieldDecl) => it.sig),
-        ["Tree<T>", "Tree<T>"]
+        col(m.shapes, (it: TypeShape) => it.name),
+        [
+            "Box",
+            "Pair<int, string>",
+            "Pair<float, float>",
+            "Tree<int>",
+            "Tree<int>.Leaf",
+            "Tree<int>.Node",
+        ]
     );
-    assertEq(shapeOf(m, "Tree").variants, ["Leaf", "Fork"]);
+    let ints = shapeOf(m, "Pair<int, string>");
+    assertEq(col(ints.fields, (it: FieldDecl) => it.sig), ["int", "string"]);
+    assertEq(col(ints.fields, (it: FieldDecl) => it.name), ["a", "b"]);
+    let floats = shapeOf(m, "Pair<float, float>");
+    assertEq(col(floats.fields, (it: FieldDecl) => it.sig), ["float", "float"]);
+    assertEq(col(floats.fields, (it: FieldDecl) => it.countS), [1, 1]);
+    assertEq(shapeOf(m, "Tree<int>").variants, ["Leaf", "Node"]);
+    let node = shapeOf(m, "Tree<int>.Node");
+    assertEq(col(node.fields, (it: FieldDecl) => it.sig), ["int", "Tree<int>[]"]);
+    assertEq(col(node.fields, (it: FieldDecl) => it.name), ["v", "kids"]);
+    assertEq(m.types[node.type].name, "Tree<int>.Node");
+    // the declarations themselves have none
+    for (t in m.shapes) {
+        assertTrue(t.name != "Pair" && t.name != "Tree" && t.name != "Tree.Node", t.name);
+        if (t.type >= 0 && t.name != "Tree<int>") {
+            assertPlaced(m, t);
+        }
+    }
+    // each descriptor of these types is the type of one shape, but the declarations' own
+    var k = 0;
+    for (d in m.types) {
+        let own = d.name == "Box" || d.name.startsWith("Pair<") || d.name.startsWith("Tree<");
+        if (own) {
+            assertEq(shapesOfType(m, k), 1, d.name);
+        }
+        if (d.name == "Pair" || d.name == "Tree.Node" || d.name == "Tree.Leaf") {
+            assertEq(shapesOfType(m, k), 0, d.name);
+        }
+        k += 1;
+    }
     assertEq(check(m).length(), 0);
 }
 
 @Test
-fn aGenericWithNoInstanceHasItsTemplatesDescriptor(): void {
-    let m = compiled("struct Box<T> {\n    v: T\n}\n");
-    let box = shapeOf(m, "Box");
-    assertTrue(box.type >= 0, "a descriptor");
-    assertEq(m.types[box.type].name, "Box");
+fn theBindingsOfFunctionsAndClosuresInTheProbe(): void {
+    let m = compiled(probe);
+    // a top-level `fn` is a function of the module, no global: it has no entry
+    assertEq(col(m.state, (it: GlobalDecl) => it.name), ["a", "t", "boxes", "f", "g", "tup"]);
+    assertEq(stateOf(m, "f").sig, "fn(int) -> int");
+    assertTrue(stateOf(m, "f").isVar, "var");
+    // a `let` holding a closure is a global like any other `let`
+    assertEq(stateOf(m, "g").sig, "fn(int) -> int");
+    assertTrue(!stateOf(m, "g").isVar, "let");
+    assertEq(stateOf(m, "g").countR, 1);
+    assertEq(stateOf(m, "tup").sig, "(int, string, ?Box)");
+}
+
+/// The descriptors that instructions name as a type operand.
+fn namedTypes(m: Module): Set<int> {
+    var out: Set<int> = [];
+    for (f in m.functions) {
+        for (ins in f.code) {
+            let kinds = info(ins.op).operands;
+            var n = 0;
+            while (n < kinds.length()) {
+                if (kinds[n] == .Type) {
+                    out.insert(
+                        match (n) {
+                            0 => ins.a as int,
+                            1 => ins.b as int,
+                            _ => ins.c as int,
+                        }
+                    );
+                }
+                n += 1;
+            }
+        }
+    }
+    return out;
+}
+
+@Test
+fn anInstanceThatNamesATypeParameterIsNoDescriptorOfAnObject(): void {
+    // `mk` runs as one copy for each concrete instance, and as one shared copy that takes the
+    // instance's descriptor as a hidden argument; `Pair<T, int>` of its body is built by none
+    let m = compiled(
+        "struct Pair<A, B> {\n    a: A\n    b: B\n}\nfn mk<T>(x: T): Pair<T, int> {\n    return Pair { a = x, b = 1 }\n}\nvar a = mk(\"s\")\nvar b = mk(2.5)\nvar c = mk(\"t\")\nvar d = mk((1, 2))\nvar e = mk(a)\n"
+    );
+    var generic = false;
+    var k = 0;
+    let named = namedTypes(m);
+    for (d in m.types) {
+        if (d.name == "Pair<T, int>") {
+            generic = true;
+            assertTrue(!named.contains(k), "no instruction names Pair<T, int>");
+            assertEq(shapesOfType(m, k), 0);
+        }
+        // every descriptor of an instance that an instruction names has one shape
+        if (d.name.startsWith("Pair<") && d.name != "Pair<T, int>" && named.contains(k)) {
+            assertEq(shapesOfType(m, k), 1, d.name);
+        }
+        k += 1;
+    }
+    assertTrue(generic, "the instance with a parameter is among the descriptors");
     assertEq(check(m).length(), 0);
 }
 
@@ -291,7 +435,6 @@ fn theTablesReadBackAsTheyWereWritten(): void {
     assertEq(tables(back), tables(m));
     assertEq(disassemble(back), disassemble(m));
     assertTrue(disassemble(m).contains("# state best var ?Player"), disassemble(m));
-    // a generic's unplaced slots (-1) come back as -1
     let g = compiled(
         "struct Pair<A, B> {\n    a: A\n    b: B\n}\nvar p = Pair { a = 1, b = \"x\" }\n"
     );
@@ -335,7 +478,7 @@ fn aShapeWithATypeOrAFieldOutOfItsObjectIsRefused(): void {
     let player = shapeOf(m, "Player");
     let name = fieldOf(player, "name");
     m.shapes = [
-        TypeShape { name = "Player", type = m.types.length(), fields = [] },
+        TypeShape { name = "Broken", type = m.types.length(), fields = [] },
         TypeShape {
             name = "Player",
             type = player.type,
@@ -356,8 +499,24 @@ fn aShapeWithATypeOrAFieldOutOfItsObjectIsRefused(): void {
     assertEq(
         col(check(m), (it: CheckError) => it.message),
         [
-            f"type {m.types.length()} of {m.types.length()} in 'Player'",
+            f"type {m.types.length()} of {m.types.length()} in 'Broken'",
             "the slots of 'Player.name' lie outside its object",
         ]
     );
+}
+
+@Test
+fn twoShapesOfOneNameOrOneDescriptorAreRefused(): void {
+    let m = compiled(source);
+    let player = shapeOf(m, "Player");
+    let game = shapeOf(m, "Game");
+    m.shapes = [player, TypeShape { name = "Player", type = -1, fields = [] }];
+    assertEq(col(check(m), (it: CheckError) => it.message), ["two shapes are named 'Player'"]);
+    m.shapes = [player, TypeShape { name = "Other", type = player.type, fields = [] }];
+    assertEq(
+        col(check(m), (it: CheckError) => it.message),
+        [f"type {player.type} is the descriptor of two shapes ('Other')"]
+    );
+    m.shapes = [player, game];
+    assertEq(check(m).length(), 0);
 }

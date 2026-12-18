@@ -134,7 +134,10 @@ fn generate(p: Program, name: string): Module {
 /// they are declared, with the slots its global takes. A binding's name is the module's dotted
 /// path and a `.` before it for a module other than the entry, as the checker names the module
 /// (its file's path below the root). The compiler's own globals (the constants of types) and the
-/// prelude's, the standard library's and the host's bindings are not in it.
+/// prelude's, the standard library's and the host's bindings are not in it. A top-level `fn` is a
+/// function of the module and no global, so it has no entry; a `let` or `var` holding a closure
+/// (`let g = (x: int) => x + 1`, `var f: fn(int) -> int = bump`) is a global like any other and has
+/// one, its `sig` the function type.
 fn stateOf(p: Program, layout: Placement): GlobalDecl[] {
     let out = List<GlobalDecl>.new();
     var k = 0;
@@ -164,24 +167,23 @@ fn stateOf(p: Program, layout: Placement): GlobalDecl[] {
 }
 
 /// S9a: the fields of a struct, class or variant as the module records them, `at` the place of
-/// each in its object; where `at` is empty — a generic whose instances each lay it out their own
-/// way — the slots are -1 and 0.
-fn fieldDecls(p: Program, fields: FieldInfo[], at: Loc[], params: string[]): FieldDecl[] {
+/// each in its object; `defaults` are the fields as the declaration has them, an instance's
+/// carrying none.
+fn fieldDecls(p: Program, fields: FieldInfo[], at: Loc[], defaults: FieldInfo[]): FieldDecl[] {
     let out = List<FieldDecl>.new();
     var k = 0;
     for (f in fields) {
         let (ns, nr) = slotsOf(f.ty, p.types);
-        let placed = k < at.length();
         out.push(
             FieldDecl {
                 name = f.name,
-                sig = sigOf(f.ty, p, params),
+                sig = sigOf(f.ty, p, []),
                 isVar = f.isVar,
-                hasDefault = f.default != null,
-                firstS = if (placed) at[k].s else -1,
-                countS = if (placed) ns else 0,
-                firstR = if (placed) at[k].r else -1,
-                countR = if (placed) nr else 0,
+                hasDefault = k < defaults.length() && defaults[k].default != null,
+                firstS = at[k].s,
+                countS = ns,
+                firstR = at[k].r,
+                countR = nr,
             }
         );
         k += 1;
@@ -189,78 +191,96 @@ fn fieldDecls(p: Program, fields: FieldInfo[], at: Loc[], params: string[]): Fie
     return out.toArray();
 }
 
-/// S9a: the shapes of the types the script's own modules declare: a struct or a class, an enum
-/// with its variants and each variant with a payload as `Enum.Variant`. A generic with instances
-/// has one shape, `type` -1 and its fields' slots unplaced, as each instance has a descriptor of
-/// its own; one without has its template's.
+/// Whether `t` names a type parameter anywhere, also through the arguments of an instance.
+fn mentionsParam(t: Ty, types: TypeInfo[]): bool {
+    return match (t) {
+        .Param(_) => true,
+        .Assoc(_, _, _) => true,
+        .Named(i) => {
+            var found = false;
+            for (a in types[i].args) {
+                found = found || mentionsParam(a, types);
+            }
+            found
+        }
+        .List(e) | .Optional(e) | .Cell(e) => mentionsParam(e.value, types),
+        .Map(k, v) => mentionsParam(k.value, types) || mentionsParam(v.value, types),
+        .Tuple(tt) => {
+            var found = false;
+            for (e in tt.elements) {
+                found = found || mentionsParam(e, types);
+            }
+            found
+        }
+        .Fn(ft) => {
+            var found = mentionsParam(ft.result.value, types);
+            for (x in ft.params) {
+                found = found || mentionsParam(x, types);
+            }
+            found
+        }
+        _ => false,
+    };
+}
+
+/// S9a: the shapes of the types the script's own modules declare, one for each descriptor an
+/// object of them can carry: a struct or a class, and each variant of an enum with payloads as
+/// `Enum.Variant`; an enum also has a shape for itself with its `variants`. A generic has a shape
+/// for each of its instances, named as `sigOf` writes the instance (`Pair<int, string>`), laid
+/// out as that instance is — the bare declaration has none, and neither has an instance that
+/// still names a type parameter (a generic's own body, which runs only as copies of concrete
+/// instances or through descriptors the run builds).
 fn shapesOf(p: Program, layout: Placement): TypeShape[] {
     let out = List<TypeShape>.new();
     var i = 0;
     while (i < p.types.length()) {
         let t = p.types[i];
         let declared = t.kind == .Struct || t.kind == .Class || t.kind == .Enum;
+        let base = if (t.template >= 0) p.types[t.template] else t;
+        let isTemplate = t.template == i;
         if (declared
-            && (t.template < 0 || t.template == i)
+            && !isTemplate
             && !t.vmHeld
             && t.host == ""
-            && t.mod >= 0
-            && p.ownMods.contains(t.mod)) {
-            let path = p.modPaths.get(t.mod) ?? "";
-            let name = if (path == "") t.name else f"{path}.{t.name}";
-            let names = List<string>.new();
-            for (tp in t.typeParams) {
-                names.push(tp.name);
-            }
-            let params = names.toArray();
-            var copies = 0;
-            // a generic's own entry has itself as its template; its instances are the others
-            var j = 0;
-            while (j < p.types.length()) {
-                if (p.types[j].template == i && j != i) {
-                    copies += 1;
-                }
-                j += 1;
-            }
-            let placed = copies == 0;
+            && base.mod >= 0
+            && p.ownMods.contains(base.mod)
+            && !mentionsParam(Ty.Named(i), p.types)) {
+            let name = sigOf(Ty.Named(i), p, []);
             if (t.kind == .Enum) {
-                var enumType = -1;
-                if (t.payload && placed) {
-                    enumType = layout.typeDescOf[i];
-                }
                 out.push(
-                    TypeShape { name = name, type = enumType, fields = [], variants = t.variants }
+                    TypeShape {
+                        name = name,
+                        type = if (t.payload) layout.typeDescOf[i] else -1,
+                        fields = [],
+                        variants = t.variants,
+                    }
                 );
                 var k = 0;
                 for (fields in t.variantFields) {
-                    if (fields.length() > 0) {
-                        var vt = -1;
-                        var locs: Loc[] = [];
-                        if (placed) {
-                            vt = layout.variantType[i][k];
-                            locs = layout.variantLoc[i][k];
-                        }
+                    // every variant of an enum with payloads is an object with its tag
+                    if (t.payload) {
+                        let declaredFields = if (t.template >= 0) base.variantFields[k] else fields;
                         out.push(
                             TypeShape {
                                 name = f"{name}.{t.variants[k]}",
-                                type = vt,
-                                fields = fieldDecls(p, fields, locs, params),
+                                type = layout.variantType[i][k],
+                                fields = fieldDecls(
+                                    p,
+                                    fields,
+                                    layout.variantLoc[i][k],
+                                    declaredFields
+                                ),
                             }
                         );
                     }
                     k += 1;
                 }
             } else {
-                var vt = -1;
-                var locs: Loc[] = [];
-                if (placed) {
-                    vt = layout.moduleType[i];
-                    locs = layout.fieldLoc[i];
-                }
                 out.push(
                     TypeShape {
                         name = name,
-                        type = vt,
-                        fields = fieldDecls(p, t.fields, locs, params),
+                        type = layout.moduleType[i],
+                        fields = fieldDecls(p, t.fields, layout.fieldLoc[i], base.fields),
                     }
                 );
             }

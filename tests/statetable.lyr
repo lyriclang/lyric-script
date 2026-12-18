@@ -1,0 +1,363 @@
+// The state table of a module (S9a): each top-level binding with its kind, its type as canonical
+// text and its slots; each struct, class and enum the script declares with its fields. A later
+// version of the script is compared with it. Nothing of it changes how a script runs.
+import std.collections { List, Set };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { Checked, ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.vm.asm { disassemble };
+import lyric_script.vm.bytecode { decode, encode };
+import lyric_script.vm.module { CheckError, FieldDecl, GlobalDecl, Module, TypeShape, check };
+
+let source: string = "struct Player {\n    name: string\n    score: int = 0\n}\nclass Game {\n    var round: int\n}\nenum Phase {\n    Idle\n    Running { since: int }\n}\nvar count = 0\nlet limit: int = 10\nvar names: string[] = []\nvar best: ?Player = null\n";
+
+fn compiledWith(text: string, mods: (string, string)[]): Module {
+    let units = List<ProgramUnit>.new();
+    var k = 0;
+    while (k < mods.length()) {
+        let (name, body) = mods[k];
+        units.push(ProgramUnit { name = name, module = parse(body, k + 1).module, file = k + 1 });
+        k += 1;
+    }
+    let c = checkModule(parse(text).module, units.toArray());
+    for (e in c.errors) {
+        assertEq(e.message, "", "the program checks");
+    }
+    return generate(c.program, "t");
+}
+
+fn compiled(text: string): Module {
+    return compiledWith(text, []);
+}
+
+fn stateOf(m: Module, name: string): GlobalDecl {
+    for (g in m.state) {
+        if (g.name == name) {
+            return g;
+        }
+    }
+    assertTrue(false, f"a binding '{name}'");
+    return m.state[0];
+}
+
+fn shapeOf(m: Module, name: string): TypeShape {
+    for (t in m.shapes) {
+        if (t.name == name) {
+            return t;
+        }
+    }
+    assertTrue(false, f"a shape '{name}'");
+    return m.shapes[0];
+}
+
+fn fieldOf(t: TypeShape, name: string): FieldDecl {
+    for (f in t.fields) {
+        if (f.name == name) {
+            return f;
+        }
+    }
+    assertTrue(false, f"a field '{name}'");
+    return t.fields[0];
+}
+
+/// What `f` makes of each of `xs`.
+fn col<T, R>(xs: T[], f: fn(T) -> R): R[] {
+    let out = List<R>.new();
+    for (x in xs) {
+        out.push(f(x));
+    }
+    return out.toArray();
+}
+
+/// Both tables as text, for comparing two modules'.
+fn tables(m: Module): string {
+    let out = List<string>.new();
+    for (g in m.state) {
+        out.push(f"{g.name} {g.isVar} {g.sig} s{g.firstS}+{g.countS} r{g.firstR}+{g.countR}");
+    }
+    for (t in m.shapes) {
+        out.push(f"{t.name} {t.type} {t.variants.join(",")}");
+        for (f in t.fields) {
+            out.push(
+                f"  {f.name} {f.sig} {f.isVar} {f.hasDefault} s{f.firstS}+{f.countS} r{f.firstR}+{f.countR}"
+            );
+        }
+    }
+    return out.toArray().join("\n");
+}
+
+@Test
+fn theBindingsHaveTheirNamesKindsTypesAndSlots(): void {
+    let m = compiled(source);
+    assertEq(col(m.state, (it: GlobalDecl) => it.name), ["count", "limit", "names", "best"]);
+    assertEq(col(m.state, (it: GlobalDecl) => it.isVar), [true, false, true, true]);
+    assertEq(col(m.state, (it: GlobalDecl) => it.sig), ["int", "int", "string[]", "?Player"]);
+    // `count` and `limit` are scalars, `names` and `best` references; the ranges are disjoint, lie
+    // in the globals, and the compiler's own globals (the prelude's) take the slots left over
+    var s = 0;
+    var r = 0;
+    let usedS = List<int>.new();
+    let usedR = List<int>.new();
+    for (g in m.state) {
+        var k = 0;
+        while (k < g.countS) {
+            usedS.push(g.firstS + k);
+            k += 1;
+        }
+        k = 0;
+        while (k < g.countR) {
+            usedR.push(g.firstR + k);
+            k += 1;
+        }
+        s += g.countS;
+        r += g.countR;
+    }
+    var seenS: Set<int> = [];
+    for (slot in usedS) {
+        assertTrue(slot >= 0 && slot < m.globalsS, f"scalar slot {slot}");
+        assertTrue(!seenS.contains(slot), f"scalar slot {slot} twice");
+        seenS.insert(slot);
+    }
+    var seenR: Set<int> = [];
+    for (slot in usedR) {
+        assertTrue(slot >= 0 && slot < m.globalsR, f"reference slot {slot}");
+        assertTrue(!seenR.contains(slot), f"reference slot {slot} twice");
+        seenR.insert(slot);
+    }
+    assertEq(s, 2);
+    assertEq(r, 2);
+    assertTrue(m.globalsS >= s && m.globalsR >= r, "the globals hold them");
+    assertEq(stateOf(m, "count").countS, 1);
+    assertEq(stateOf(m, "names").countR, 1);
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn aTypeHasItsFieldsInOrderWithTheirSlots(): void {
+    let m = compiled(source);
+    let player = shapeOf(m, "Player");
+    assertEq(col(player.fields, (it: FieldDecl) => it.name), ["name", "score"]);
+    assertEq(col(player.fields, (it: FieldDecl) => it.sig), ["string", "int"]);
+    assertEq(col(player.fields, (it: FieldDecl) => it.isVar), [false, false]);
+    assertEq(col(player.fields, (it: FieldDecl) => it.hasDefault), [false, true]);
+    assertEq(fieldOf(player, "name").firstR, 0);
+    assertEq(fieldOf(player, "name").countR, 1);
+    assertEq(fieldOf(player, "score").firstS, 0);
+    assertEq(fieldOf(player, "score").countS, 1);
+    assertEq(m.types[player.type].name, "Player");
+    let game = shapeOf(m, "Game");
+    assertEq(col(game.fields, (it: FieldDecl) => it.sig), ["int"]);
+    // a struct's fields are never `var`; a class's may be
+    assertTrue(fieldOf(game, "round").isVar, "var");
+    assertEq(m.types[game.type].name, "Game");
+    // an enum: its variants, and a shape for each variant with a payload
+    let phase = shapeOf(m, "Phase");
+    assertEq(phase.variants, ["Idle", "Running"]);
+    assertEq(phase.fields.length(), 0);
+    let running = shapeOf(m, "Phase.Running");
+    assertEq(col(running.fields, (it: FieldDecl) => it.name), ["since"]);
+    assertEq(col(running.fields, (it: FieldDecl) => it.sig), ["int"]);
+    assertEq(m.types[running.type].name, "Phase.Running");
+    // the tag is the first scalar of the variant's object
+    assertEq(fieldOf(running, "since").firstS, 1);
+    assertEq(m.shapes.length(), 4);
+}
+
+@Test
+fn anEnumWithoutPayloadsHasItsVariantsAndNoDescriptor(): void {
+    let m = compiled("enum Mode {\n    Off,\n    On,\n}\nvar mode = Mode.Off\n");
+    let mode = shapeOf(m, "Mode");
+    assertEq(mode.variants, ["Off", "On"]);
+    assertEq(mode.type, -1);
+    assertEq(m.shapes.length(), 1);
+    assertEq(stateOf(m, "mode").sig, "Mode");
+    assertEq(stateOf(m, "mode").countS, 1);
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn theSameSourceGivesTheSameTables(): void {
+    assertEq(tables(compiled(source)), tables(compiled(source)));
+    assertTrue(tables(compiled(source)).length() > 0, "tables");
+}
+
+@Test
+fn declarationsInAnotherOrderGiveTheSameTypeTexts(): void {
+    let other = "var best: ?Player = null\nvar names: string[] = []\nlet limit: int = 10\nvar count = 0\nenum Phase {\n    Idle\n    Running { since: int }\n}\nclass Game {\n    var round: int\n}\nstruct Player {\n    name: string\n    score: int = 0\n}\n";
+    let a = compiled(source);
+    let b = compiled(other);
+    assertEq(a.state.length(), b.state.length());
+    for (g in a.state) {
+        assertEq(stateOf(b, g.name).sig, g.sig, g.name);
+        assertEq(stateOf(b, g.name).isVar, g.isVar, g.name);
+    }
+    for (t in a.shapes) {
+        let o = shapeOf(b, t.name);
+        assertEq(col(o.fields, (it: FieldDecl) => it.sig), col(t.fields, (it) => it.sig), t.name);
+        assertEq(o.variants, t.variants, t.name);
+    }
+}
+
+@Test
+fn theTypeTextsOfTheStructuralTypes(): void {
+    let m = compiled(
+        "struct P {\n    x: int\n}\nvar a: (int, string) = (1, \"a\")\nvar b: (n: int, s: string) = (1, \"a\")\nvar c: fn(int, P) -> ?P = (n: int, p: P) => null\nvar d: ?int[] = null\nvar e: (?int)[] = []\nvar f: P[][] = []\n"
+    );
+    assertEq(stateOf(m, "a").sig, "(int, string)");
+    // a label is no part of the type
+    assertEq(stateOf(m, "b").sig, "(int, string)");
+    assertEq(stateOf(m, "c").sig, "fn(int, P) -> ?P");
+    assertEq(stateOf(m, "d").sig, "?int[]");
+    assertEq(stateOf(m, "e").sig, "(?int)[]");
+    assertEq(stateOf(m, "f").sig, "P[][]");
+}
+
+@Test
+fn aGenericInstanceIsNamedWithItsArguments(): void {
+    let m = compiled(
+        "struct Pair<A, B> {\n    a: A\n    b: B\n}\nvar p = Pair { a = 1, b = \"x\" }\n"
+    );
+    assertEq(stateOf(m, "p").sig, "Pair<int, string>");
+    // the declaration has one shape; with an instance its descriptor is the instance's, so none
+    let pair = shapeOf(m, "Pair");
+    assertEq(pair.type, -1);
+    assertEq(col(pair.fields, (it: FieldDecl) => it.sig), ["A", "B"]);
+    assertEq(col(pair.fields, (it: FieldDecl) => it.countS + it.countR), [0, 0]);
+    assertEq(m.shapes.length(), 1);
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn aGenericNamesItsOwnParametersInItsFields(): void {
+    let m = compiled(
+        "struct Node<T> {\n    v: T\n    next: ?Node<T>\n}\nenum Tree<T> {\n    Leaf(T)\n    Fork { left: Tree<T>, right: Tree<T> }\n}\n"
+    );
+    assertEq(col(shapeOf(m, "Node").fields, (it: FieldDecl) => it.sig), ["T", "?Node<T>"]);
+    // a variant by position names its payload "0", "1", …
+    assertEq(col(shapeOf(m, "Tree.Leaf").fields, (it: FieldDecl) => it.name), ["0"]);
+    assertEq(col(shapeOf(m, "Tree.Leaf").fields, (it: FieldDecl) => it.sig), ["T"]);
+    assertEq(
+        col(shapeOf(m, "Tree.Fork").fields, (it: FieldDecl) => it.sig),
+        ["Tree<T>", "Tree<T>"]
+    );
+    assertEq(shapeOf(m, "Tree").variants, ["Leaf", "Fork"]);
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn aGenericWithNoInstanceHasItsTemplatesDescriptor(): void {
+    let m = compiled("struct Box<T> {\n    v: T\n}\n");
+    let box = shapeOf(m, "Box");
+    assertTrue(box.type >= 0, "a descriptor");
+    assertEq(m.types[box.type].name, "Box");
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn aModuleOfTheScriptIsInTheTableUnderItsPath(): void {
+    let m = compiledWith(
+        "import util.cfg { level }\nvar own = level\n",
+        [
+            (
+                "util.cfg",
+                "pub var level = 1\nlet scale: float = 2.0\nstruct Knob {\n    v: int\n}\n"
+            ),
+            ("std.fake", "var hidden = 1\nstruct Hidden {\n    v: int\n}\n"),
+        ]
+    );
+    assertEq(
+        col(m.state, (it: GlobalDecl) => it.name),
+        ["util.cfg.level", "util.cfg.scale", "own"]
+    );
+    assertEq(stateOf(m, "util.cfg.scale").sig, "float");
+    assertEq(col(m.shapes, (it: TypeShape) => it.name), ["util.cfg.Knob"]);
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn aTypeOfAnotherModuleIsNamedWithItsPath(): void {
+    let m = compiledWith(
+        "import util.cfg { Knob }\nvar k: ?Knob = null\n",
+        [("util.cfg", "pub struct Knob {\n    v: int\n}\n")]
+    );
+    assertEq(stateOf(m, "k").sig, "?util.cfg.Knob");
+}
+
+@Test
+fn theTablesReadBackAsTheyWereWritten(): void {
+    let m = compiled(source);
+    let back = try! decode(encode(m, 3, "1.0.0-test", "abc"), 3, "1.0.0-test", "abc");
+    assertEq(tables(back), tables(m));
+    assertEq(disassemble(back), disassemble(m));
+    assertTrue(disassemble(m).contains("# state best var ?Player"), disassemble(m));
+    // a generic's unplaced slots (-1) come back as -1
+    let g = compiled(
+        "struct Pair<A, B> {\n    a: A\n    b: B\n}\nvar p = Pair { a = 1, b = \"x\" }\n"
+    );
+    let gback = try! decode(encode(g, 3, "1.0.0-test", "abc"), 3, "1.0.0-test", "abc");
+    assertEq(tables(gback), tables(g));
+}
+
+@Test
+fn aSlotRangeOutOfTheGlobalsIsRefused(): void {
+    let m = compiled(source);
+    let back = try! decode(encode(m, 3, "1.0.0-test", "abc"), 3, "1.0.0-test", "abc");
+    assertEq(check(back).length(), 0);
+    let g = stateOf(back, "count");
+    back.state = [
+        GlobalDecl {
+            name = g.name,
+            isVar = g.isVar,
+            sig = g.sig,
+            firstS = back.globalsS,
+            countS = 1,
+            firstR = 0,
+            countR = 0,
+        },
+    ];
+    let errors = check(back);
+    assertEq(errors.length(), 1);
+    assertEq(errors[0].message, "the slots of 'count' lie outside the globals");
+}
+
+@Test
+fn aTableWithTwoBindingsOfOneNameIsRefused(): void {
+    let m = compiled(source);
+    let g = stateOf(m, "count");
+    m.state = [g, g];
+    assertEq(col(check(m), (it: CheckError) => it.message), ["'count' is bound twice"]);
+}
+
+@Test
+fn aShapeWithATypeOrAFieldOutOfItsObjectIsRefused(): void {
+    let m = compiled(source);
+    let player = shapeOf(m, "Player");
+    let name = fieldOf(player, "name");
+    m.shapes = [
+        TypeShape { name = "Player", type = m.types.length(), fields = [] },
+        TypeShape {
+            name = "Player",
+            type = player.type,
+            fields = [
+                FieldDecl {
+                    name = "name",
+                    sig = "string",
+                    isVar = false,
+                    hasDefault = false,
+                    firstS = 0,
+                    countS = 0,
+                    firstR = name.firstR + 5,
+                    countR = 1,
+                },
+            ],
+        },
+    ];
+    assertEq(
+        col(check(m), (it: CheckError) => it.message),
+        [
+            f"type {m.types.length()} of {m.types.length()} in 'Player'",
+            "the slots of 'Player.name' lie outside its object",
+        ]
+    );
+}

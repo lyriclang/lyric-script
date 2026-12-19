@@ -1,0 +1,398 @@
+//! The comparison of two versions of a script (S9b; design/v1, 01 S7): what a reload carries over,
+//! recomputes, resets or drops of the top-level bindings, and which types stay as they were,
+//! are rebuilt, or come and go, with what happens to each field. Pure: it reads the state tables
+//! and the shapes of two modules (S9a) and returns values; it touches no instance and no heap.
+import std.collections { List, Map, Set };
+import lyric_script.vm.module { FieldDecl, GlobalDecl, Module, TypeShape };
+
+/// What a reload does with a top-level binding.
+pub enum BindingFate :: Equatable & Debug {
+    /// a `var` of the same type: its value stays
+    Carried,
+    /// a `let`, or a `var` that is new or was a `let`: its initializer runs again
+    Recomputed,
+    /// a `var` whose type changed: it starts over with its initializer
+    Reset,
+    /// a binding the new version no longer has
+    Dropped,
+}
+
+pub struct BindingPlan :: [Debug] {
+    pub name: string,
+    pub fate: BindingFate,
+    /// index in old.state, -1 if none
+    pub old: int,
+    /// index in new.state, -1 if none
+    pub new: int,
+    /// names of the plan's types with a fate other than `Same` that this binding's value can
+    /// hold, sorted; empty unless both sides exist
+    pub reaches: string[],
+}
+
+/// What a reload does with a field of a type that is in both versions.
+pub enum FieldFate :: Equatable & Debug {
+    /// in both with the same type, wherever its slots moved
+    Kept,
+    Added,
+    Removed,
+    /// in both, with another type
+    Changed,
+}
+
+pub struct FieldPlan :: [Debug] {
+    pub name: string,
+    pub fate: FieldFate,
+    /// index in the old shape's fields, -1 if none
+    pub old: int,
+    /// index in the new shape's fields, -1 if none
+    pub new: int,
+}
+
+pub enum TypeFate :: Equatable & Debug {
+    /// same fields and variants, in the same order and slots
+    Same,
+    Rebuilt,
+    Gone,
+    New,
+}
+
+pub struct TypePlan :: [Debug] {
+    pub name: string,
+    pub fate: TypeFate,
+    /// index in old.shapes, -1 if none
+    pub old: int,
+    /// index in new.shapes, -1 if none
+    pub new: int,
+    /// new's fields in new's order, then the removed ones in old's order; empty for a type that
+    /// is only in one version
+    pub fields: FieldPlan[],
+    /// for an enum in both versions: per old variant its index in new, -1 if it is gone
+    pub variants: int[],
+}
+
+pub struct ReloadPlan :: [Debug] {
+    /// new's bindings in new's order, then the dropped ones in old's order
+    pub bindings: BindingPlan[],
+    /// new's shapes in new's order, then the gone ones in old's order. A name is twice in it
+    /// where its kind changed: once `New`, once `Gone`.
+    pub types: TypePlan[],
+}
+
+/// The plan for replacing the script of `old` with that of `new`.
+pub fn planReload(old: Module, new: Module): ReloadPlan {
+    let types = typePlans(old, new);
+    let changed: Set<string> = [];
+    for (t in types) {
+        if (t.fate != .Same) {
+            changed.insert(t.name);
+        }
+    }
+    return ReloadPlan { bindings = bindingPlans(old, new, changed), types = types };
+}
+
+fn indexOfState(state: GlobalDecl[]): Map<string, int> {
+    let out = Map<string, int>.new();
+    var k = 0;
+    while (k < state.length()) {
+        out[state[k].name] = k;
+        k += 1;
+    }
+    return out;
+}
+
+fn indexOfShapes(shapes: TypeShape[]): Map<string, int> {
+    let out = Map<string, int>.new();
+    var k = 0;
+    while (k < shapes.length()) {
+        out[shapes[k].name] = k;
+        k += 1;
+    }
+    return out;
+}
+
+fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
+    let out = List<BindingPlan>.new();
+    let inOld = indexOfState(old.state);
+    let inNew = indexOfState(new.state);
+    var k = 0;
+    while (k < new.state.length()) {
+        let n = new.state[k];
+        let at = inOld.get(n.name) ?? -1;
+        var fate = BindingFate.Recomputed;
+        var reaches: string[] = [];
+        if (at >= 0) {
+            let o = old.state[at];
+            if (n.isVar && o.isVar) {
+                fate = if (n.sig == o.sig) BindingFate.Carried else BindingFate.Reset;
+            }
+            let sigs = if (fate == .Reset) [n.sig, o.sig] else [n.sig];
+            reaches = reachesOf(old, new, sigs, changed);
+        }
+        out.push(BindingPlan { name = n.name, fate = fate, old = at, new = k, reaches = reaches });
+        k += 1;
+    }
+    k = 0;
+    while (k < old.state.length()) {
+        let o = old.state[k];
+        if (!inNew.contains(o.name)) {
+            out.push(
+                BindingPlan {
+                    name = o.name,
+                    fate = .Dropped,
+                    old = k,
+                    new = -1,
+                    reaches = [],
+                }
+            );
+        }
+        k += 1;
+    }
+    return out.toArray();
+}
+
+fn sameField(a: FieldDecl, b: FieldDecl): bool {
+    return a.name == b.name
+        && a.sig == b.sig
+        && a.isVar == b.isVar
+        && a.firstS == b.firstS
+        && a.countS == b.countS
+        && a.firstR == b.firstR
+        && a.countR == b.countR;
+}
+
+fn sameShape(a: TypeShape, b: TypeShape): bool {
+    if (a.fields.length() != b.fields.length() || a.variants != b.variants) {
+        return false;
+    }
+    var k = 0;
+    while (k < a.fields.length()) {
+        if (!sameField(a.fields[k], b.fields[k])) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+fn fieldIndex(fields: FieldDecl[], name: string): int {
+    var k = 0;
+    while (k < fields.length()) {
+        if (fields[k].name == name) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+fn fieldPlans(o: TypeShape, n: TypeShape): FieldPlan[] {
+    let out = List<FieldPlan>.new();
+    var k = 0;
+    while (k < n.fields.length()) {
+        let f = n.fields[k];
+        let at = fieldIndex(o.fields, f.name);
+        let fate = if (at < 0) {
+            FieldFate.Added
+        } else if (o.fields[at].sig == f.sig) {
+            FieldFate.Kept
+        } else {
+            FieldFate.Changed
+        };
+        out.push(FieldPlan { name = f.name, fate = fate, old = at, new = k });
+        k += 1;
+    }
+    k = 0;
+    while (k < o.fields.length()) {
+        let f = o.fields[k];
+        if (fieldIndex(n.fields, f.name) < 0) {
+            out.push(FieldPlan { name = f.name, fate = .Removed, old = k, new = -1 });
+        }
+        k += 1;
+    }
+    return out.toArray();
+}
+
+fn variantMap(o: TypeShape, n: TypeShape): int[] {
+    let out = List<int>.new();
+    for (v in o.variants) {
+        var at = -1;
+        var k = 0;
+        while (k < n.variants.length()) {
+            if (n.variants[k] == v) {
+                at = k;
+            }
+            k += 1;
+        }
+        out.push(at);
+    }
+    return out.toArray();
+}
+
+fn typePlans(old: Module, new: Module): TypePlan[] {
+    let out = List<TypePlan>.new();
+    let inOld = indexOfShapes(old.shapes);
+    let inNew = indexOfShapes(new.shapes);
+    var k = 0;
+    while (k < new.shapes.length()) {
+        let n = new.shapes[k];
+        let at = inOld.get(n.name) ?? -1;
+        if (at < 0 || old.shapes[at].kind != n.kind) {
+            out.push(
+                TypePlan {
+                    name = n.name,
+                    fate = .New,
+                    old = -1,
+                    new = k,
+                    fields = [],
+                    variants = [],
+                }
+            );
+        } else {
+            let o = old.shapes[at];
+            out.push(
+                TypePlan {
+                    name = n.name,
+                    fate = if (sameShape(o, n)) TypeFate.Same else TypeFate.Rebuilt,
+                    old = at,
+                    new = k,
+                    fields = fieldPlans(o, n),
+                    variants = if (n.kind == "enum") variantMap(o, n) else [],
+                }
+            );
+        }
+        k += 1;
+    }
+    k = 0;
+    while (k < old.shapes.length()) {
+        let o = old.shapes[k];
+        let at = inNew.get(o.name) ?? -1;
+        if (at < 0 || new.shapes[at].kind != o.kind) {
+            out.push(
+                TypePlan {
+                    name = o.name,
+                    fate = .Gone,
+                    old = k,
+                    new = -1,
+                    fields = [],
+                    variants = [],
+                }
+            );
+        }
+        k += 1;
+    }
+    return out.toArray();
+}
+
+fn isIdentChar(c: char): bool {
+    return (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c > '\u{7f}';
+}
+
+/// Whether the type text `sig` names the type `name`: `name` occurs in it with no identifier
+/// character and no `.` directly before it and no identifier character directly after it. `Box` is
+/// not mentioned by `BoxList` nor by `util.Box`; `Pair<int, string>` is mentioned by
+/// `Map<string, Pair<int, string>>` and by `?Pair<int, string>[]`.
+///
+/// A value typed by an interface or `Any` can hold objects the text does not name, so what is
+/// found through it (`reaches` of a binding) is a lower bound: the walk of the heap, in S9c and
+/// S9d, decides.
+pub fn mentions(sig: string, name: string): bool {
+    let s = sig.chars().toArray();
+    let t = name.chars().toArray();
+    if (t.length() == 0) {
+        return false;
+    }
+    var at = 0;
+    while (at + t.length() <= s.length()) {
+        var same = true;
+        var k = 0;
+        while (same && k < t.length()) {
+            same = s[at + k] == t[k];
+            k += 1;
+        }
+        if (same) {
+            let before = at == 0 || (!isIdentChar(s[at - 1]) && s[at - 1] != '.');
+            let end = at + t.length();
+            let after = end == s.length() || !isIdentChar(s[end]);
+            if (before && after) {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    return false;
+}
+
+/// The names of `changed` that a value typed by one of `sigs` can hold: those the texts mention,
+/// then those mentioned by the field types of what is reached (the old shape's and the new one's)
+/// and, for an enum, the shapes of its variants, transitively. Sorted.
+fn reachesOf(old: Module, new: Module, sigs: string[], changed: Set<string>): string[] {
+    let known = List<string>.new();
+    let seen: Set<string> = [];
+    for (t in new.shapes) {
+        if (!seen.contains(t.name)) {
+            seen.insert(t.name);
+            known.push(t.name);
+        }
+    }
+    for (t in old.shapes) {
+        if (!seen.contains(t.name)) {
+            seen.insert(t.name);
+            known.push(t.name);
+        }
+    }
+    let inOld = indexOfShapes(old.shapes);
+    let inNew = indexOfShapes(new.shapes);
+    let reached: Set<string> = [];
+    let work = List<string>.new();
+    var texts = List<string>.new();
+    for (s in sigs) {
+        texts.push(s);
+    }
+    var round = 0;
+    while (true) {
+        for (text in texts.toArray()) {
+            for (name in known.toArray()) {
+                if (!reached.contains(name) && mentions(text, name)) {
+                    reached.insert(name);
+                    work.push(name);
+                }
+            }
+        }
+        texts = List<string>.new();
+        if (round >= work.length()) {
+            break;
+        }
+        let name = work[round];
+        round += 1;
+        let shapes = List<TypeShape>.new();
+        let o = inOld.get(name) ?? -1;
+        if (o >= 0) {
+            shapes.push(old.shapes[o]);
+        }
+        let n = inNew.get(name) ?? -1;
+        if (n >= 0) {
+            shapes.push(new.shapes[n]);
+        }
+        for (t in shapes.toArray()) {
+            for (f in t.fields) {
+                texts.push(f.sig);
+            }
+            for (v in t.variants) {
+                texts.push(f"{name}.{v}");
+            }
+        }
+    }
+    let out = List<string>.new();
+    for (name in reached.toArray()) {
+        if (changed.contains(name)) {
+            out.push(name);
+        }
+    }
+    let sorted = out.toArray();
+    sorted.sort();
+    return sorted;
+}

@@ -1,0 +1,505 @@
+// The plan of a reload (S9b): two versions of a script, compared by their state tables and shapes.
+// The comparison is a pure function; nothing here runs a script.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.vm.module { Module };
+import lyric_script.vm.reload {
+    BindingFate,
+    BindingPlan,
+    FieldFate,
+    FieldPlan,
+    ReloadPlan,
+    ReloadReport,
+    TypeFate,
+    TypePlan,
+    mentions,
+    planReload,
+    reportOf,
+    reportText,
+};
+
+fn compiledWith(text: string, mods: (string, string)[]): Module {
+    let units = List<ProgramUnit>.new();
+    var k = 0;
+    while (k < mods.length()) {
+        let (name, body) = mods[k];
+        let unit = parse(body, k + 1);
+        for (e in unit.errors) {
+            assertEq(e.message, "", "the module parses");
+        }
+        units.push(ProgramUnit { name = name, module = unit.module, file = k + 1 });
+        k += 1;
+    }
+    let parsed = parse(text);
+    for (e in parsed.errors) {
+        assertEq(e.message, "", "the program parses");
+    }
+    let c = checkModule(parsed.module, units.toArray());
+    for (e in c.errors) {
+        assertEq(e.message, "", "the program checks");
+    }
+    return generate(c.program, "t");
+}
+
+fn compiled(text: string): Module {
+    return compiledWith(text, []);
+}
+
+fn planOf(old: string, new: string): ReloadPlan {
+    return planReload(compiled(old), compiled(new));
+}
+
+fn binding(p: ReloadPlan, name: string): BindingPlan {
+    for (b in p.bindings) {
+        if (b.name == name) {
+            return b;
+        }
+    }
+    assertTrue(false, f"a binding '{name}'");
+    return p.bindings[0];
+}
+
+fn type(p: ReloadPlan, name: string): TypePlan {
+    for (t in p.types) {
+        if (t.name == name) {
+            return t;
+        }
+    }
+    assertTrue(false, f"a type '{name}'");
+    return p.types[0];
+}
+
+fn field(t: TypePlan, name: string): FieldPlan {
+    for (f in t.fields) {
+        if (f.name == name) {
+            return f;
+        }
+    }
+    assertTrue(false, f"a field '{name}'");
+    return t.fields[0];
+}
+
+fn fatesOf(p: ReloadPlan): BindingFate[] {
+    let out = List<BindingFate>.new();
+    for (b in p.bindings) {
+        out.push(b.fate);
+    }
+    return out.toArray();
+}
+
+fn namesOf(p: ReloadPlan): string[] {
+    let out = List<string>.new();
+    for (b in p.bindings) {
+        out.push(b.name);
+    }
+    return out.toArray();
+}
+
+fn fieldFates(t: TypePlan): FieldFate[] {
+    let out = List<FieldFate>.new();
+    for (f in t.fields) {
+        out.push(f.fate);
+    }
+    return out.toArray();
+}
+
+fn fieldNames(t: TypePlan): string[] {
+    let out = List<string>.new();
+    for (f in t.fields) {
+        out.push(f.name);
+    }
+    return out.toArray();
+}
+
+@Test
+fn aVarOfTheSameTypeIsCarried(): void {
+    let p = planOf("var n = 1\n", "var n = 5\n");
+    assertEq(binding(p, "n").fate, BindingFate.Carried);
+    assertEq(binding(p, "n").old, 0);
+    assertEq(binding(p, "n").new, 0);
+}
+
+@Test
+fn aLetIsRecomputed(): void {
+    let p = planOf("let n = 1\n", "let n = 1\n");
+    assertEq(binding(p, "n").fate, BindingFate.Recomputed);
+    assertEq(binding(p, "n").old, 0);
+}
+
+@Test
+fn aNewVarIsRecomputed(): void {
+    let p = planOf("var a = 1\n", "var a = 1\nvar b = 2\n");
+    assertEq(binding(p, "b").fate, BindingFate.Recomputed);
+    assertEq(binding(p, "b").old, -1);
+    assertEq(binding(p, "b").new, 1);
+}
+
+@Test
+fn aLetThatBecameAVarIsRecomputed(): void {
+    let p = planOf("let n = 1\n", "var n = 1\n");
+    assertEq(binding(p, "n").fate, BindingFate.Recomputed);
+}
+
+@Test
+fn aVarThatBecameALetIsRecomputed(): void {
+    let p = planOf("var n = 1\n", "let n = 1\n");
+    assertEq(binding(p, "n").fate, BindingFate.Recomputed);
+}
+
+@Test
+fn aVarWhoseTypeChangedIsReset(): void {
+    let p = planOf("var n = 1\n", "var n = 1.5\n");
+    assertEq(binding(p, "n").fate, BindingFate.Reset);
+    assertEq(binding(p, "n").old, 0);
+    assertEq(binding(p, "n").new, 0);
+}
+
+@Test
+fn aRemovedBindingIsDropped(): void {
+    let p = planOf("var a = 1\nlet b = 2\n", "var a = 1\n");
+    assertEq(binding(p, "b").fate, BindingFate.Dropped);
+    assertEq(binding(p, "b").old, 1);
+    assertEq(binding(p, "b").new, -1);
+    assertEq(binding(p, "b").reaches, []);
+}
+
+@Test
+fn theBindingsStandInNewsOrderThenTheDropped(): void {
+    let p = planOf("var a = 1\nvar b = 2\nvar c = 3\n", "var c = 3\nvar d = 4\nvar a = 1\n");
+    assertEq(namesOf(p), ["c", "d", "a", "b"]);
+    assertEq(
+        fatesOf(p),
+        [BindingFate.Carried, BindingFate.Recomputed, BindingFate.Carried, BindingFate.Dropped]
+    );
+    assertEq(binding(p, "c").old, 2);
+    assertEq(binding(p, "c").new, 0);
+}
+
+@Test
+fn aBindingOfAnImportedModuleIsMatchedUnderItsDottedName(): void {
+    let own = "import util.cfg { level }\nvar mine = level\n";
+    let a = compiledWith(own, [("util.cfg", "pub var level = 1\nlet scale = 2\n")]);
+    let b = compiledWith(own, [("util.cfg", "pub var level = 7\nlet scale = 2\n")]);
+    let p = planReload(a, b);
+    assertEq(namesOf(p), ["util.cfg.level", "util.cfg.scale", "mine"]);
+    assertEq(binding(p, "util.cfg.level").fate, BindingFate.Carried);
+    assertEq(binding(p, "util.cfg.scale").fate, BindingFate.Recomputed);
+    let c = compiledWith(own, [("util.cfg", "pub var level = 1.5\nlet scale = 2\n")]);
+    assertEq(binding(planReload(a, c), "util.cfg.level").fate, BindingFate.Reset);
+}
+
+let pair: string = "struct P {\n    a: int\n    b: string\n}\n";
+let aOfP: string = "var x: P = P { a = 1, b = \"s\" }\n";
+
+@Test
+fn aTypeWithEqualFieldsIsSameWhateverTheOrderOfDeclarations(): void {
+    let other = "struct Q {\n    n: int\n}\n";
+    let p = planOf(pair + other + aOfP, other + aOfP + pair);
+    assertEq(type(p, "P").fate, TypeFate.Same);
+    assertEq(type(p, "Q").fate, TypeFate.Same);
+    assertEq(fieldFates(type(p, "P")), [FieldFate.Kept, FieldFate.Kept]);
+    assertEq(type(p, "P").old, 0);
+    assertEq(type(p, "P").new, 1);
+    assertEq(type(p, "P").fields[1].old, 1);
+}
+
+@Test
+fn aFieldAddedWithADefaultRebuildsTheType(): void {
+    let p = planOf(pair, pair.replace("b: string\n", "b: string\n    c: int = 3\n"));
+    assertEq(type(p, "P").fate, TypeFate.Rebuilt);
+    assertEq(fieldNames(type(p, "P")), ["a", "b", "c"]);
+    assertEq(fieldFates(type(p, "P")), [FieldFate.Kept, FieldFate.Kept, FieldFate.Added]);
+    assertEq(field(type(p, "P"), "c").old, -1);
+    assertEq(field(type(p, "P"), "c").new, 2);
+}
+
+@Test
+fn aFieldAddedWithoutADefaultRebuildsTheType(): void {
+    let p = planOf(pair, pair.replace("b: string\n", "b: string\n    c: int\n"));
+    assertEq(type(p, "P").fate, TypeFate.Rebuilt);
+    assertEq(field(type(p, "P"), "c").fate, FieldFate.Added);
+}
+
+@Test
+fn aFieldRemovedRebuildsTheTypeAndStandsLast(): void {
+    let p = planOf(pair, "struct P {\n    b: string\n}\n");
+    assertEq(type(p, "P").fate, TypeFate.Rebuilt);
+    assertEq(fieldNames(type(p, "P")), ["b", "a"]);
+    assertEq(fieldFates(type(p, "P")), [FieldFate.Kept, FieldFate.Removed]);
+    assertEq(field(type(p, "P"), "a").old, 0);
+    assertEq(field(type(p, "P"), "a").new, -1);
+    assertEq(field(type(p, "P"), "b").old, 1);
+    assertEq(field(type(p, "P"), "b").new, 0);
+}
+
+@Test
+fn aFieldWhoseTypeChangedRebuildsTheType(): void {
+    let p = planOf(pair, pair.replace("a: int", "a: float"));
+    assertEq(type(p, "P").fate, TypeFate.Rebuilt);
+    assertEq(fieldFates(type(p, "P")), [FieldFate.Changed, FieldFate.Kept]);
+}
+
+@Test
+fn twoFieldsSwappedAreBothKeptAndTheTypeIsRebuilt(): void {
+    let p = planOf(pair, "struct P {\n    b: string\n    a: int\n}\n");
+    assertEq(type(p, "P").fate, TypeFate.Rebuilt);
+    assertEq(fieldNames(type(p, "P")), ["b", "a"]);
+    assertEq(fieldFates(type(p, "P")), [FieldFate.Kept, FieldFate.Kept]);
+    assertEq(field(type(p, "P"), "a").old, 0);
+    assertEq(field(type(p, "P"), "a").new, 1);
+}
+
+@Test
+fn aDefaultThatAppearsOrGoesDoesNotRebuildTheType(): void {
+    let with = "struct P {\n    a: int = 1\n}\n";
+    let without = "struct P {\n    a: int\n}\n";
+    assertEq(type(planOf(with, without), "P").fate, TypeFate.Same);
+    assertEq(type(planOf(without, with), "P").fate, TypeFate.Same);
+}
+
+@Test
+fn aFieldThatBecameAVarIsKeptAndTheClassIsRebuilt(): void {
+    let p = planOf("class C {\n    n: int\n}\n", "class C {\n    var n: int\n}\n");
+    assertEq(type(p, "C").fate, TypeFate.Rebuilt);
+    assertEq(fieldFates(type(p, "C")), [FieldFate.Kept]);
+}
+
+@Test
+fn anEnumWithAVariantAddedAtTheFrontMapsTheOldVariantsToTheShiftedOnes(): void {
+    let p = planOf(
+        "enum M {\n    A, B\n}\nvar m = M.A\n",
+        "enum M {\n    Z, A, B\n}\nvar m = M.A\n"
+    );
+    assertEq(type(p, "M").fate, TypeFate.Rebuilt);
+    assertEq(type(p, "M").variants, [1, 2]);
+    assertEq(binding(p, "m").reaches, ["M"]);
+}
+
+@Test
+fn anEnumWithAVariantRemovedMapsItToMinusOne(): void {
+    let p = planOf("enum M {\n    A, B, C\n}\n", "enum M {\n    A, C\n}\n");
+    assertEq(type(p, "M").fate, TypeFate.Rebuilt);
+    assertEq(type(p, "M").variants, [0, -1, 1]);
+}
+
+@Test
+fn anEnumWithTheSameVariantsIsSameAndMapsThemToThemselves(): void {
+    let p = planOf("enum M {\n    A, B\n}\n", "enum M {\n    A, B\n}\n");
+    assertEq(type(p, "M").fate, TypeFate.Same);
+    assertEq(type(p, "M").variants, [0, 1]);
+    assertEq(type(planOf(pair, pair), "P").variants, []);
+}
+
+@Test
+fn aVariantThatGainsAFieldRebuildsItsShapeAndNotTheEnum(): void {
+    let old = "enum E {\n    Idle\n    Run { since: int }\n}\nvar e: E = .Idle\n";
+    let new = "enum E {\n    Idle\n    Run { since: int, by: string }\n}\nvar e: E = .Idle\n";
+    let p = planOf(old, new);
+    assertEq(type(p, "E.Run").fate, TypeFate.Rebuilt);
+    assertEq(fieldFates(type(p, "E.Run")), [FieldFate.Kept, FieldFate.Added]);
+    assertEq(type(p, "E").fate, TypeFate.Same);
+    assertEq(type(p, "E.Idle").fate, TypeFate.Same);
+    // the enum is itself unchanged, but a value of it can be a rebuilt variant
+    assertEq(binding(p, "e").reaches, ["E.Run"]);
+}
+
+@Test
+fn aStructThatBecameAClassWithTheSameFieldsIsGoneAndNew(): void {
+    let p = planOf("struct T {\n    n: int\n}\n", "class T {\n    n: int\n}\n");
+    assertEq(p.types.length(), 2);
+    assertEq(p.types[0].name, "T");
+    assertEq(p.types[0].fate, TypeFate.New);
+    assertEq(p.types[0].old, -1);
+    assertEq(p.types[0].new, 0);
+    assertEq(p.types[1].name, "T");
+    assertEq(p.types[1].fate, TypeFate.Gone);
+    assertEq(p.types[1].old, 0);
+    assertEq(p.types[1].new, -1);
+}
+
+@Test
+fn aTypeOnlyInOneVersionIsNewOrGoneAndTheGoneStandLast(): void {
+    let p = planOf(
+        pair + "struct Old {\n    n: int\n}\n",
+        "struct Fresh {\n    n: int\n}\n" + pair
+    );
+    assertEq(col(p), ["Fresh", "P", "Old"]);
+    assertEq(type(p, "Fresh").fate, TypeFate.New);
+    assertEq(type(p, "Old").fate, TypeFate.Gone);
+    assertEq(type(p, "Old").fields.length(), 0);
+    assertEq(type(p, "P").fate, TypeFate.Same);
+}
+
+fn col(p: ReloadPlan): string[] {
+    let out = List<string>.new();
+    for (t in p.types) {
+        out.push(t.name);
+    }
+    return out.toArray();
+}
+
+let generic: string = "struct Pair<A, B> {\n    a: A\n    b: B\n}\nvar p: Pair<int, string> = Pair { a = 1, b = \"x\" }\n";
+
+@Test
+fn anInstanceOfAGenericIsRebuiltWhenTheGenericGainsAField(): void {
+    let p = planOf(
+        generic,
+        generic.replace("b: B\n", "b: B\n    c: int = 0\n")
+    );
+    assertEq(type(p, "Pair<int, string>").fate, TypeFate.Rebuilt);
+    assertEq(field(type(p, "Pair<int, string>"), "c").fate, FieldFate.Added);
+    assertEq(binding(p, "p").reaches, ["Pair<int, string>"]);
+}
+
+@Test
+fn anInstanceOnlyTheNewVersionUsesIsNew(): void {
+    let p = planOf(generic, generic + "var q: Pair<float, float> = Pair { a = 1.0, b = 2.0 }\n");
+    assertEq(type(p, "Pair<int, string>").fate, TypeFate.Same);
+    assertEq(type(p, "Pair<float, float>").fate, TypeFate.New);
+}
+
+let boxes: string = "class Box {\n    var p: Pair<int, string>\n}\nvar boxes: Box[] = []\nvar n: int = 0\nvar plain: Plain[] = []\nstruct Plain {\n    n: int\n}\n";
+
+@Test
+fn aBindingReachesTheChangedTypeAMemberOfItsTypeHolds(): void {
+    let p = planOf(generic + boxes, generic.replace("b: B\n", "b: B\n    c: int = 0\n") + boxes);
+    assertEq(type(p, "Box").fate, TypeFate.Same);
+    assertEq(type(p, "Pair<int, string>").fate, TypeFate.Rebuilt);
+    assertEq(binding(p, "boxes").fate, BindingFate.Carried);
+    assertEq(binding(p, "boxes").reaches, ["Pair<int, string>"]);
+}
+
+@Test
+fn aBindingOfAnUnrelatedTypeOrOfAnIntReachesNothing(): void {
+    let p = planOf(generic + boxes, generic.replace("b: B\n", "b: B\n    c: int = 0\n") + boxes);
+    assertEq(binding(p, "n").reaches, []);
+    assertEq(binding(p, "plain").reaches, []);
+}
+
+@Test
+fn aBindingReachesTheTypesItsOwnTypeChangedToAndFrom(): void {
+    let old = "struct S {\n    n: int\n}\nstruct T {\n    n: int\n}\nvar x: S = S { n = 1 }\n";
+    let new = "struct S {\n    n: int\n}\nstruct T {\n    n: int\n}\nvar x: T = T { n = 1 }\n";
+    let p = planOf(old, new);
+    assertEq(binding(p, "x").fate, BindingFate.Reset);
+    // both are the same by their fields; the binding changed its type, not the types
+    assertEq(binding(p, "x").reaches, []);
+    let gone = planOf(
+        "struct S {\n    n: int\n}\nvar x: S = S { n = 1 }\n",
+        "struct T {\n    n: int\n}\nvar x: T = T { n = 1 }\n"
+    );
+    assertEq(binding(gone, "x").fate, BindingFate.Reset);
+    assertEq(binding(gone, "x").reaches, ["S", "T"]);
+}
+
+@Test
+fn theReachesAreSortedAndHaveEachNameOnce(): void {
+    let old = "struct B {\n    n: int\n}\nstruct A {\n    n: int\n}\nvar x: (B, A, B) = (B { n = 1 }, A { n = 1 }, B { n = 2 })\n";
+    let new = old
+        .replace("n: int", "n: float")
+        .replace("n = 1", "n = 1.0")
+        .replace("n = 2", "n = 2.0");
+    let p = planOf(old, new);
+    assertEq(binding(p, "x").reaches, ["A", "B"]);
+}
+
+@Test
+fn aValueNamedByAnotherModulesTypeIsReachedByTheDottedName(): void {
+    let own = "import util.cfg { Knob }\nvar k: ?Knob = null\n";
+    let a = compiledWith(own, [("util.cfg", "pub struct Knob {\n    v: int\n}\n")]);
+    let b = compiledWith(own, [("util.cfg", "pub struct Knob {\n    v: int\n    w: int = 0\n}\n")]);
+    let p = planReload(a, b);
+    assertEq(type(p, "util.cfg.Knob").fate, TypeFate.Rebuilt);
+    assertEq(binding(p, "k").reaches, ["util.cfg.Knob"]);
+}
+
+@Test
+fn mentionsFindsANameOnlyAsAWholeName(): void {
+    assertTrue(mentions("Box", "Box"), "itself");
+    assertTrue(mentions("Box[]", "Box"), "in a list");
+    assertTrue(!mentions("BoxList", "Box"), "a longer name after");
+    assertTrue(!mentions("MyBox", "Box"), "a longer name before");
+    assertTrue(!mentions("util.Box", "Box"), "another module's");
+    assertTrue(mentions("util.Box", "util.Box"), "by its dotted name");
+    assertTrue(mentions("Map<string, Pair<int, string>>", "Pair<int, string>"), "in a map");
+    assertTrue(mentions("?Pair<int, string>[]", "Pair<int, string>"), "optional list");
+    assertTrue(!mentions("Pair<int, float>", "Pair<int, string>"), "another instance");
+    assertTrue(mentions("(int, Box)", "Box"), "in a tuple");
+    assertTrue(mentions("fn(Box) -> int", "Box"), "in a function type");
+    assertTrue(mentions("Box2 | Box", "Box"), "after a longer one");
+    assertTrue(!mentions("int", ""), "no name");
+    assertTrue(!mentions("", "Box"), "no text");
+    assertTrue(!mentions("Bo", "Box"), "a prefix");
+}
+
+@Test
+fn aModuleComparedWithItselfCarriesEveryVarAndChangesNoType(): void {
+    let more = "let k = 3\nenum E {\n    A\n    B { n: int }\n}\nvar e: E = .A\n";
+    let m = compiled(generic + boxes + more);
+    let p = planReload(m, m);
+    for (b in p.bindings) {
+        assertEq(b.fate, if (b.name == "k") BindingFate.Recomputed else BindingFate.Carried);
+        assertEq(b.reaches, []);
+    }
+    assertTrue(p.types.length() > 0, "types");
+    for (t in p.types) {
+        assertEq(t.fate, TypeFate.Same);
+    }
+    assertEq(p.bindings.length(), m.state.length());
+}
+
+fn onePerList(): ReloadReport {
+    return reportOf(
+        planOf(
+            "var a = 1\nlet b = 1\nvar c = 1\nvar d = 1\nstruct R {\n    n: int\n}\nstruct G {\n    n: int\n}\n",
+            "var a = 2\nlet b = 1\nvar c = 1.5\nstruct R {\n    n: int\n    m: int\n}\n"
+        )
+    );
+}
+
+@Test
+fn theReportHasTheNamesByFate(): void {
+    let r = onePerList();
+    assertEq(r.carried, ["a"]);
+    assertEq(r.recomputed, ["b"]);
+    assertEq(r.reset, ["c"]);
+    assertEq(r.dropped, ["d"]);
+    assertEq(r.rebuilt, ["R"]);
+    assertEq(r.gone, ["G"]);
+}
+
+@Test
+fn theReportTextHasOneLinePerNonEmptyList(): void {
+    assertEq(
+        reportText(onePerList()),
+        "carried: a\nrecomputed: b\nreset: c\ndropped: d\nrebuilt: R\ngone: G"
+    );
+    let two = ReloadReport {
+        carried = ["a", "b"],
+        recomputed = [],
+        reset = [],
+        dropped = [],
+        rebuilt = [],
+        gone = ["X", "Y"],
+    };
+    assertEq(reportText(two), "carried: a, b\ngone: X, Y");
+}
+
+@Test
+fn theEmptyReportIsTheEmptyText(): void {
+    let m = compiled("let k = 1\n");
+    assertEq(reportText(reportOf(planReload(m, m))), "recomputed: k");
+    let e = ReloadReport {
+        carried = [],
+        recomputed = [],
+        reset = [],
+        dropped = [],
+        rebuilt = [],
+        gone = [],
+    };
+    assertEq(reportText(e), "");
+    assertEq(reportText(reportOf(planReload(compiled(""), compiled("")))), "");
+}

@@ -14,7 +14,11 @@ import lyric_script.vm.reload {
     ReloadPlan,
     ReloadReport,
     TypeFate,
+    CarryPlan,
+    Rebuild,
     TypePlan,
+    carryOf,
+    defaultUsable,
     demoted,
     mentions,
     planReload,
@@ -540,4 +544,282 @@ fn aDemotedBindingTakesItsDeclarationsOtherNamesWithIt(): void {
     assertEq(reportOf(d).carried, ["c"]);
     // the plan it was made from is as it was
     assertEq(binding(p, "b").fate, BindingFate.Carried);
+}
+
+// S9d: what the plan lets a reload do with the objects of the old version
+
+fn carryOfSources(old: string, new: string): CarryPlan {
+    let o = compiled(old);
+    let n = compiled(new);
+    return carryOf(o, n, planReload(o, n));
+}
+
+fn rebuildOf(c: CarryPlan, name: string): Rebuild {
+    for (r in c.rebuilds) {
+        if (r.name == name) {
+            return r;
+        }
+    }
+    assertTrue(false, f"a rebuild of '{name}'");
+    return c.rebuilds[0];
+}
+
+fn rebuildNames(c: CarryPlan): string[] {
+    let out = List<string>.new();
+    for (r in c.rebuilds) {
+        out.push(r.name);
+    }
+    return out.toArray();
+}
+
+fn sortedNames(s: Set<string>): string[] {
+    let out = List<string>.new();
+    for (n in s) {
+        out.push(n);
+    }
+    let a = out.toArray();
+    a.sort();
+    return a;
+}
+
+fn initOf(m: Module, shape: string, field: string): int {
+    for (t in m.shapes) {
+        if (t.name == shape) {
+            for (f in t.fields) {
+                if (f.name == field) {
+                    return f.init;
+                }
+            }
+        }
+    }
+    assertTrue(false, f"a field '{shape}.{field}'");
+    return -1;
+}
+
+@Test
+fn aDefaultThatReadsNoGlobalCanRun(): void {
+    let m = compiled(
+        "fn twice(x: int): int = x * 2\nclass C {\n    var a: int = 3\n    var b: int = twice(4)\n    var l: int[] = []\n}\n"
+    );
+    assertTrue(defaultUsable(m, initOf(m, "C", "a")), "a constant");
+    assertTrue(defaultUsable(m, initOf(m, "C", "b")), "a call of a function that reads none");
+    assertTrue(defaultUsable(m, initOf(m, "C", "l")), "a list");
+    assertTrue(!defaultUsable(m, -1), "no function");
+    assertTrue(!defaultUsable(m, m.functions.length()), "no function past the end");
+}
+
+@Test
+fn aDefaultThatReadsOrWritesAGlobalCannotRun(): void {
+    let m = compiled(
+        "var g = 1\nfn read(): int = g\nfn write(): int {\n    g = 2\n    return 0\n}\nfn deep(): int = read() + 1\nclass C {\n    var a: int = read()\n    var b: int = write()\n    var c: int = deep()\n}\n"
+    );
+    assertTrue(!defaultUsable(m, initOf(m, "C", "a")), "a read");
+    assertTrue(!defaultUsable(m, initOf(m, "C", "b")), "a write");
+    assertTrue(!defaultUsable(m, initOf(m, "C", "c")), "a read two calls down");
+}
+
+@Test
+fn aDefaultThatCallsThroughAFunctionValueCountsAsReadingAGlobal(): void {
+    let m = compiled(
+        "fn apply(f: fn(int) -> int): int = f(1)\nclass C {\n    var a: int = apply((x: int) => x + 1)\n}\n"
+    );
+    assertTrue(!defaultUsable(m, initOf(m, "C", "a")), "a call of an unknown function");
+}
+
+@Test
+fn aDefaultThatCallsAnInterfaceMethodCountsAsReadingAGlobal(): void {
+    let m = compiled(
+        "interface S {\n    fn n(): int\n}\nstruct T :: [S] {\n    fn n(): int = 1\n}\nfn boxed(): S = T { }\nfn ask(s: S): int = s.n()\nclass C {\n    var a: int = ask(boxed())\n}\n"
+    );
+    assertTrue(!defaultUsable(m, initOf(m, "C", "a")), "an interface call");
+}
+
+let cOld: string = "class C {\n    var a: int\n    var b: string\n}\n";
+
+@Test
+fn aClassThatGainsAFieldWithADefaultIsRebuilt(): void {
+    let c = carryOfSources(cOld, "class C {\n    var a: int\n    var n: int = 7\n    var b: string\n}\n");
+    assertEq(sortedNames(c.blocked).length(), 0);
+    assertEq(rebuildNames(c), ["C"]);
+    assertTrue(!c.same.contains("C"), "its descriptor is not taken as it is");
+    let r = rebuildOf(c, "C");
+    assertEq(r.tag, -1);
+    // `a` and `b` are copied to where they lie now, `n` comes from its default
+    assertEq(r.moves.length(), 3);
+    assertEq(r.moves[0].fromS, 0);
+    assertEq(r.moves[0].toS, 0);
+    assertEq(r.moves[0].init, -1);
+    assertEq(r.moves[1].fromS, -1);
+    assertEq(r.moves[1].toS, 1);
+    assertTrue(r.moves[1].init >= 0, "a default");
+    assertEq(r.moves[2].fromR, 0);
+    assertEq(r.moves[2].toR, 0);
+}
+
+@Test
+fn aClassThatGainsAFieldWithoutADefaultIsBlocked(): void {
+    let c = carryOfSources(cOld, "class C {\n    var a: int\n    var b: string\n    var z: int\n}\n");
+    assertEq(sortedNames(c.blocked), ["C"]);
+    assertEq(c.rebuilds.length(), 0);
+}
+
+@Test
+fn aFieldThatChangedItsTypeNeedsADefaultToo(): void {
+    let with = carryOfSources(cOld, "class C {\n    var a: float = 1.5\n    var b: string\n}\n");
+    assertEq(rebuildNames(with), ["C"]);
+    let without = carryOfSources(cOld, "class C {\n    var a: float\n    var b: string\n}\n");
+    assertEq(sortedNames(without.blocked), ["C"]);
+}
+
+@Test
+fn aDefaultThatReadsAGlobalMakesTheFieldNoDefault(): void {
+    let c = carryOfSources(
+        cOld,
+        "var g = 4\nfn read(): int = g\nclass C {\n    var a: int\n    var b: string\n    var n: int = read()\n}\n"
+    );
+    assertEq(sortedNames(c.blocked), ["C"]);
+    assertEq(c.rebuilds.length(), 0);
+}
+
+@Test
+fn reorderedFieldsAreCopiedFromWhereTheyWere(): void {
+    let c = carryOfSources(
+        "class C {\n    var a: int\n    var b: int\n    var s: string\n    var t: string\n}\n",
+        "class C {\n    var t: string\n    var b: int\n    var s: string\n    var a: int\n}\n"
+    );
+    let r = rebuildOf(c, "C");
+    // new order t, b, s, a: t from reference 1 to 0, b from scalar 1 to 0, s 0 to 1, a 0 to 1
+    assertEq((r.moves[0].fromR, r.moves[0].toR), (1, 0));
+    assertEq((r.moves[1].fromS, r.moves[1].toS), (1, 0));
+    assertEq((r.moves[2].fromR, r.moves[2].toR), (0, 1));
+    assertEq((r.moves[3].fromS, r.moves[3].toS), (0, 1));
+}
+
+@Test
+fn aRemovedFieldHasNoMove(): void {
+    let c = carryOfSources(cOld, "class C {\n    var b: string\n}\n");
+    let r = rebuildOf(c, "C");
+    assertEq(r.moves.length(), 1);
+    assertEq(r.moves[0].fromR, 0);
+}
+
+@Test
+fn aTypeThatHoldsABlockedTypeInAKeptFieldIsBlockedToo(): void {
+    let old = "class B {\n    var n: int\n}\nclass A {\n    var b: B\n    var k: int\n}\nstruct S {\n    a: ?A\n}\nstruct U {\n    k: int\n}\n";
+    let c = carryOfSources(
+        old,
+        "class B {\n    var n: int\n    var m: int\n}\nclass A {\n    var b: B\n    var k: int\n}\nstruct S {\n    a: ?A\n}\nstruct U {\n    k: int\n}\n"
+    );
+    assertEq(sortedNames(c.blocked), ["A", "B", "S"]);
+    assertEq(c.rebuilds.length(), 0);
+    assertEq(sortedNames(c.same), ["U"]);
+}
+
+@Test
+fn aTypeThatHoldsARebuildableTypeIsCarriedAsItIs(): void {
+    let old = "class B {\n    var n: int\n}\nclass A {\n    var b: B\n    var k: int\n}\n";
+    let c = carryOfSources(
+        old,
+        "class B {\n    var n: int\n    var m: int = 2\n}\nclass A {\n    var b: B\n    var k: int\n}\n"
+    );
+    assertEq(c.blocked.length(), 0);
+    assertEq(rebuildNames(c), ["B"]);
+    assertEq(sortedNames(c.same), ["A"]);
+}
+
+@Test
+fn aTypeThatHoldsItselfIsRebuiltWhereItsOtherFieldsAreRight(): void {
+    let c = carryOfSources(
+        "class N {\n    var next: ?N\n    var v: int\n}\n",
+        "class N {\n    var next: ?N\n    var v: int\n    var w: int = 1\n}\n"
+    );
+    assertEq(c.blocked.length(), 0);
+    assertEq(rebuildNames(c), ["N"]);
+    let d = carryOfSources(
+        "class N {\n    var next: ?N\n    var v: int\n}\n",
+        "class N {\n    var next: ?N\n    var v: int\n    var w: int\n}\n"
+    );
+    assertEq(sortedNames(d.blocked), ["N"]);
+}
+
+@Test
+fn aGoneOrNewTypeIsBlocked(): void {
+    let c = carryOfSources("struct P {\n    x: int\n}\nstruct Q {\n    x: int\n}\n", "class P {\n    var x: int\n}\nstruct R {\n    x: int\n}\n");
+    assertEq(sortedNames(c.blocked), ["P", "Q", "R"]);
+}
+
+let modeOld: string = "enum Mode {\n    Off,\n    On,\n}\n";
+
+@Test
+fn anEnumWithoutPayloadsIsCarriedWhereTheOldVariantsAreAPrefix(): void {
+    assertEq(carryOfSources(modeOld, modeOld).blocked.length(), 0);
+    let more = carryOfSources(modeOld, "enum Mode {\n    Off,\n    On,\n    Auto,\n}\n");
+    assertEq(more.blocked.length(), 0);
+    assertEq(more.rebuilds.length(), 0);
+}
+
+@Test
+fn anEnumWithoutPayloadsThatWasReorderedOrLostAVariantIsBlocked(): void {
+    let swapped = carryOfSources(modeOld, "enum Mode {\n    On,\n    Off,\n}\n");
+    assertEq(sortedNames(swapped.blocked), ["Mode"]);
+    let inserted = carryOfSources(modeOld, "enum Mode {\n    Off,\n    Auto,\n    On,\n}\n");
+    assertEq(sortedNames(inserted.blocked), ["Mode"]);
+    let lost = carryOfSources(modeOld, "enum Mode {\n    Off,\n}\n");
+    assertEq(sortedNames(lost.blocked), ["Mode"]);
+    let renamed = carryOfSources(modeOld, "enum Mode {\n    Off,\n    Active,\n}\n");
+    assertEq(sortedNames(renamed.blocked), ["Mode"]);
+}
+
+@Test
+fn aTypeHoldingAnEnumWithoutPayloadsThatWasReorderedIsBlocked(): void {
+    let c = carryOfSources(
+        "enum Mode {\n    Off,\n    On,\n}\nstruct S {\n    m: Mode\n}\n",
+        "enum Mode {\n    On,\n    Off,\n}\nstruct S {\n    m: Mode\n}\n"
+    );
+    assertEq(sortedNames(c.blocked), ["Mode", "S"]);
+}
+
+let eOld: string = "enum E {\n    A { x: int },\n    B { y: int },\n    C,\n}\n";
+
+@Test
+fn aVariantThatKeepsItsPlaceIsTakenAsItIsAndOneThatMovesIsRebuiltWithItsTag(): void {
+    let c = carryOfSources(eOld, "enum E {\n    A { x: int },\n    B { y: int },\n    C,\n    D { z: int },\n}\n");
+    assertEq(c.blocked.length(), 0);
+    assertEq(c.rebuilds.length(), 0);
+    assertTrue(c.same.contains("E"), "the enum's descriptor");
+    assertTrue(c.same.contains("E.A") && c.same.contains("E.B") && c.same.contains("E.C"), "the variants");
+    let moved = carryOfSources(eOld, "enum E {\n    C,\n    B { y: int },\n    A { x: int },\n}\n");
+    assertEq(moved.blocked.length(), 0);
+    assertEq(rebuildNames(moved), ["E.C", "E.A"]);
+    assertEq(rebuildOf(moved, "E.A").tag, 2);
+    assertTrue(moved.same.contains("E.B"), "B stays at 1");
+    assertTrue(moved.same.contains("E.C") == false, "C moves to 0");
+}
+
+@Test
+fn aVariantTheNewEnumLacksHasNoPlace(): void {
+    let c = carryOfSources(eOld, "enum E {\n    A { x: int },\n    C,\n}\n");
+    assertEq(c.blocked.length(), 0);
+    assertTrue(c.same.contains("E.A"), "A stays");
+    assertEq(rebuildNames(c), ["E.C"]);
+    assertEq(rebuildOf(c, "E.C").tag, 1);
+    assertTrue(!c.same.contains("E.B"), "B has none");
+    assertTrue(rebuildNames(c).length() == 1, "nor a rebuild");
+}
+
+@Test
+fn aVariantWithAFieldAddedWithADefaultIsRebuiltAndOneWithoutIsNot(): void {
+    let with = carryOfSources(eOld, "enum E {\n    A { x: int, w: int = 5 },\n    B { y: int },\n    C,\n}\n");
+    assertEq(rebuildNames(with), ["E.A"]);
+    let r = rebuildOf(with, "E.A");
+    assertEq(r.tag, 0);
+    // the tag is the first scalar; `x` stays at 1, `w` comes from its default at 2
+    assertEq((r.moves[0].fromS, r.moves[0].toS), (1, 1));
+    assertEq(r.moves[1].toS, 2);
+    assertTrue(r.moves[1].init >= 0, "a default");
+    let without = carryOfSources(eOld, "enum E {\n    A { x: int, w: int },\n    B { y: int },\n    C,\n}\n");
+    assertEq(without.rebuilds.length(), 0);
+    assertTrue(!without.same.contains("E.A"), "A has no place");
+    assertTrue(without.same.contains("E.B"), "B has");
+    assertEq(without.blocked.length(), 0);
 }

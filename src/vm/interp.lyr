@@ -107,6 +107,7 @@ import lyric_script.vm.module {
     Callable,
     FnBoundary,
     Function,
+    GlobalDecl,
     Handler,
     HostDecl,
     Module,
@@ -149,6 +150,15 @@ import lyric_script.vm.heap {
     sameRef,
 };
 import lyric_script.vm.descriptor { Interning, conforms };
+import lyric_script.vm.reload {
+    ReloadPlan,
+    ReloadReport,
+    TypeFate,
+    BindingFate,
+    demoted,
+    planReload,
+    reportOf,
+};
 import lyric_script.rights { scopesOf, splitGrant };
 import lyric_script.vm.native { NativeFn, nativeCancels, nativeOf };
 
@@ -439,7 +449,7 @@ fn coroutineStart(module: Module, env: HeapRef): ?Context {
 
 /// A task as the script holds it (07 N4): its state, what it ended with once it has, and the
 /// tasks that wait for it.
-pub class ScriptTask :: [HeapRef] {
+pub class ScriptTask :: HeapRef & Identity {
     state: TaskState,
     var result: ?Outcome = null,
     waiters: List<TaskState>,
@@ -462,7 +472,7 @@ class Item {
 
 /// A channel (Lyric 5 10 §6): its buffer, the tasks waiting to receive and to send — a sender's
 /// value with it —, whether it is closed; `ns` and `nr` the slots of a value (S6d1).
-pub class ScriptChannel :: [HeapRef] {
+pub class ScriptChannel :: HeapRef & Identity {
     capacity: int,
     ns: int,
     nr: int,
@@ -492,7 +502,7 @@ pub class ScriptSemaphore :: [HeapRef] {
 
 /// A task scope (Lyric 5 10 §4): its tasks, the first of them to fail, whether it has closed
 /// (S6c2).
-pub class ScriptScope :: [HeapRef] {
+pub class ScriptScope :: HeapRef & Identity {
     tasks: List<ScriptTask>,
     var failed: ?ScriptTask = null,
     var closed: bool = false,
@@ -504,10 +514,11 @@ pub class ScriptScope :: [HeapRef] {
 
 /// What every task of one run shares: the module, its globals, the descriptors made, the budget.
 class RunShared {
-    module: Module,
-    gs: uint64[],
-    gr: HeapRef[],
-    interning: Interning,
+    // a reload swaps the module, the globals and the descriptors together (S9c)
+    var module: Module,
+    var gs: uint64[],
+    var gr: HeapRef[],
+    var interning: Interning,
     var budget: int,
     // what a native that the budget did not cover left of it: `resume` adds to it (P34; S8b1)
     var carry: int = 0,
@@ -714,6 +725,10 @@ pub class Instance {
     // whether an entry of the host's runs (S8g3)
     busy: Atomic<bool>,
     var at: InstancePhase = InstancePhase.Fresh,
+    // the rights the host gave it when it was loaded (`allow`, `all`), which a reload checks the
+    // new version against (S9c)
+    pub var allowed: string[] = [],
+    pub var allowedAll: bool = false,
     // the type of the result of the call in flight, which a `resume` ends (S8b1)
     var pending: Boundary = Boundary.Void,
 
@@ -1001,6 +1016,10 @@ pub class Instance {
                 reason = f"a callback's call on an instance that is {phaseName(this.at)}",
             };
         }
+        // a callback of an earlier version of the script is gone (S9c; 01 S7c)
+        if (cb.instance == this.shared.serial && cb.id < this.shared.firstCallback) {
+            return CallResult.Stale;
+        }
         let e = try entryOf(this.shared, cb);
         if (!e.kept) {
             throw InstanceMisuse { reason = "a callback the host did not keep" };
@@ -1017,11 +1036,159 @@ pub class Instance {
         defer {
             this.give();
         }
+        // a callback of an earlier version of the script is gone already (S9c)
+        if (cb.instance == this.shared.serial && cb.id < this.shared.firstCallback) {
+            return;
+        }
         let e = try entryOf(this.shared, cb);
         if (!e.kept) {
             throw InstanceMisuse { reason = "a callback the host did not keep" };
         }
         this.shared.callbacks.remove(cb.id);
+    }
+
+    /// Replaces the script with `next` (S9c; design/v1, 01 S7): only in the phase `Ready`, with no
+    /// native nor signal feed waited for. The script's tasks end with `Cancelled`, their `defer`s
+    /// running on the old code and the old globals, within `budget` — what the budget leaves is
+    /// dropped as `abort` drops it, counted in `abandoned`; then the `var`s of the same name and
+    /// type, and what they hold, are carried over — a value that holds a function value, an object
+    /// of a type that changed, or one the new version has no descriptor for, makes its binding
+    /// `Reset` —; the callbacks the host kept are gone, and `invoke` of one gives `Stale`; then the
+    /// new top level runs, as `init`'s does, but for the initializers of the carried `var`s. Its end
+    /// is `result`; the instance stays on the new version whatever the end is.
+    pub mut fn reload(
+        next: Module,
+        hosts: HostCall[],
+        budget: Budget
+    ): Reloaded throws InstanceMisuse {
+        try this.take("reload");
+        defer {
+            this.give();
+        }
+        if (this.at != InstancePhase.Ready) {
+            throw InstanceMisuse { reason = f"reload on an instance that is {phaseName(this.at)}" };
+        }
+        let shared = this.shared;
+        if (shared.pendingNatives > 0 || shared.openFeeds > 0) {
+            throw InstanceMisuse {
+                reason = "reload on an instance whose script waits for a native or a signal",
+            };
+        }
+        let top = functionIndex(next, topLevelName(next));
+        if (top < 0) {
+            throw InstanceMisuse { reason = "the module has no top level" };
+        }
+        let old = shared.module;
+        // a: what the two versions share
+        var plan = planReload(old, next);
+        // c: the tasks end where they stand, with `Cancelled`, on the old code and the old data
+        this.at = InstancePhase.Running;
+        let fuel = budget.fuel;
+        let deadline = nanosOf(budget);
+        let alloc = budget.alloc;
+        let ended = onOwnTask(() => cancelAll(shared, fuel, deadline, alloc));
+        var abandoned = 0;
+        for (h in shared.tasks) {
+            if (h.result == null) {
+                abandoned += 1;
+            }
+        }
+        shared.queue = List<TaskState>.new();
+        shared.head = 0;
+        shared.tasks = List<ScriptTask>.new();
+        shared.timers = List<TimerEntry>.new();
+        shared.pendingNatives = 0;
+        shared.first = null;
+        shared.failed = null;
+        shared.exitCode = null;
+        match (ended) {
+            // the script ended its instance, or the VM failed: nothing is swapped
+            .Exit(_) | .Panic(_) => {
+                this.settle(ended);
+                let none = ReloadPlan { bindings = [], types = [] };
+                return Reloaded {
+                    report = reportOf(none),
+                    abandoned = abandoned,
+                    result = resultOf(ended, Boundary.Void, old),
+                };
+            }
+            _ => { }
+        }
+        // b: what is really carried — decided now, after the `defer`s, which may have changed the
+        // data or stored a function value in it
+        let interning = Interning.of(next);
+        let remap = remapOf(old, next, plan, interning);
+        let fallen: Set<string> = [];
+        for (b in plan.bindings) {
+            if (b.fate == BindingFate.Carried) {
+                let o = old.state[b.old];
+                let n = next.state[b.new];
+                var ok = o.countS == n.countS && o.countR == n.countR;
+                if (ok) {
+                    let w = Walk.of(shared, o);
+                    ok = carriable(w, remap);
+                }
+                if (!ok) {
+                    fallen.insert(b.name);
+                }
+            }
+        }
+        if (fallen.length() > 0) {
+            plan = demoted(plan, next, fallen);
+        }
+        // d: the swap, no script code between its parts
+        let gs = [0 as uint64] * next.globalsS;
+        let gr = refArray(next.globalsR);
+        let carried: Set<int> = [];
+        let w = Walk.new();
+        for (b in plan.bindings) {
+            if (b.fate == BindingFate.Carried) {
+                let o = old.state[b.old];
+                let n = next.state[b.new];
+                var k = 0;
+                while (k < o.countS) {
+                    gs[n.firstS + k] = shared.gs[o.firstS + k];
+                    k += 1;
+                }
+                k = 0;
+                while (k < o.countR) {
+                    gr[n.firstR + k] = shared.gr[o.firstR + k];
+                    w.follow(shared.gr[o.firstR + k]);
+                    k += 1;
+                }
+                if (n.decl >= 0) {
+                    carried.insert(n.decl);
+                }
+            }
+        }
+        w.run();
+        for (o in w.objects) {
+            if (let d = remap.map(o.typeDesc)) {
+                o.typeDesc = d;
+            }
+        }
+        for (v in w.values) {
+            if (let d = remap.map(v.d)) {
+                v.d = d;
+            }
+        }
+        shared.module = next;
+        shared.gs = gs;
+        shared.gr = gr;
+        shared.interning = interning;
+        shared.hosts = hosts;
+        shared.carriedDecls = carried;
+        shared.callbacks.clear();
+        shared.firstCallback = shared.nextCallback;
+        // e: the new top level, as `init` runs it
+        this.pending = Boundary.Void;
+        shared.pumping = true;
+        let out = this.enter(top, [], [], budget);
+        return Reloaded {
+            report = reportOf(plan),
+            abandoned = abandoned,
+            result = resultOf(out, Boundary.Void, next),
+        };
     }
 
     // the phase a call's end leaves the instance in
@@ -1038,6 +1205,389 @@ pub class Instance {
             }
         }
     }
+}
+
+/// What a reload did (S9c): the report of what it carried, recomputed, reset or dropped; how many
+/// tasks the budget left standing — dropped without their `defer`s —; and how the new top level
+/// ended, as `init`'s end is told.
+pub struct Reloaded {
+    pub report: ReloadReport,
+    pub abandoned: int,
+    pub result: CallResult,
+}
+
+/// Cancels every task of the script that has not ended, and runs the scheduler until each has: their
+/// waits throw `Cancelled`, their `defer`s run, what they throw is not told (S9c; 01 S7b). A task
+/// that a `defer` spawns is cancelled too. `Suspended` where the budget ended first; `Void` where
+/// nothing is left to run — a task still standing then waits for what nothing can give.
+fn cancelAll(shared: RunShared, fuel: int, deadline: int, alloc: int): Outcome {
+    startBudget(shared, fuel, deadline, alloc);
+    shared.pumping = true;
+    shared.first = null;
+    shared.failed = null;
+    forgetEnded(shared);
+    while (true) {
+        var fresh = 0;
+        for (h in shared.tasks.toArray()) {
+            if (h.result == null && !h.cancelled) {
+                cancelTask(h, shared);
+                fresh += 1;
+            }
+        }
+        if (fresh == 0) {
+            return Outcome.Void;
+        }
+        let out = schedule(shared);
+        match (out) {
+            .Suspended | .Exit(_) => {
+                return out;
+            }
+            .Panic(p) => {
+                // the scheduler's end with no task to end it, and a detached task's panic, are
+                // told to nobody; a failure of the VM is told
+                if (p.code == "LYS-ICE0001") {
+                    return out;
+                }
+            }
+            _ => { }
+        }
+    }
+}
+
+/// Whether `d` is the descriptor of a function value: old code, with what it captured.
+fn isClosure(d: TypeDesc): bool {
+    return d.scalarFields.length() > 0 && d.scalarFields[0] == "fn" && d.name.startsWith("<");
+}
+
+/// The objects of the heap reached from some references, once each (S9c): the walk of a reload
+/// from the globals it carries. It meets every class that is a `HeapRef` and follows the references
+/// of those that hold some: an object's `refs`; a list's elements; the errors an error's record
+/// holds as suppressed; a finished task's result, what it threw and its record; the values a
+/// channel buffers; the tasks of a scope. Strings, builders, numbers, bytes, handles of the host,
+/// files, children, directories, generators of random numbers, patterns, zones, map indices and
+/// semaphores hold none. A function value, a coroutine (frames of old code) and a task that has
+/// not ended are old code: `oldCode`.
+class Walk {
+    objects: List<ScriptObject> = List<ScriptObject>.new(),
+    values: List<TypeValue> = List<TypeValue>.new(),
+    objectsSeen: Set<ScriptObject> = Set<ScriptObject>.new(),
+    arraysSeen: Set<ScriptArray> = Set<ScriptArray>.new(),
+    recordsSeen: Set<ErrorRecord> = Set<ErrorRecord>.new(),
+    tasksSeen: Set<ScriptTask> = Set<ScriptTask>.new(),
+    channelsSeen: Set<ScriptChannel> = Set<ScriptChannel>.new(),
+    scopesSeen: Set<ScriptScope> = Set<ScriptScope>.new(),
+    todo: List<HeapRef> = List<HeapRef>.new(),
+    var done: int = 0,
+    var oldCode: bool = false,
+
+    static fn new(): Walk {
+        return Walk { };
+    }
+
+    /// The walk from the reference globals of binding `g`, of the run `shared`.
+    static fn of(shared: RunShared, g: GlobalDecl): Walk {
+        let w = Walk { };
+        var k = 0;
+        while (k < g.countR) {
+            w.follow(shared.gr[g.firstR + k]);
+            k += 1;
+        }
+        w.run();
+        return w;
+    }
+
+    mut fn follow(x: HeapRef): void {
+        if (!(x is Nil) && !(x is ScriptString)) {
+            this.todo.push(x);
+        }
+    }
+
+    mut fn run(): void {
+        while (this.done < this.todo.length()) {
+            let h = this.todo[this.done];
+            this.done += 1;
+            this.visit(h);
+        }
+    }
+
+    mut fn visit(h: HeapRef): void {
+        if (h is ScriptObject) {
+            if (this.objectsSeen.contains(h)) {
+                return;
+            }
+            this.objectsSeen.insert(h);
+            this.objects.push(h);
+            if (isClosure(h.typeDesc)) {
+                this.oldCode = true;
+            }
+            for (x in h.refs) {
+                this.follow(x);
+            }
+        } else if (h is ScriptArray) {
+            if (this.arraysSeen.contains(h)) {
+                return;
+            }
+            this.arraysSeen.insert(h);
+            for (x in h.r) {
+                this.follow(x);
+            }
+        } else if (h is TypeValue) {
+            this.values.push(h);
+        } else if (h is ErrorRecord) {
+            if (this.recordsSeen.contains(h)) {
+                return;
+            }
+            this.recordsSeen.insert(h);
+            for (x in h.suppressed) {
+                this.follow(x);
+            }
+        } else if (h is ScriptTask) {
+            if (this.tasksSeen.contains(h)) {
+                return;
+            }
+            this.tasksSeen.insert(h);
+            match (h.result) {
+                null => {
+                    this.oldCode = true;
+                }
+                .Ref(x) => {
+                    this.follow(x);
+                }
+                .Slots(_, rs) => {
+                    for (x in rs) {
+                        this.follow(x);
+                    }
+                }
+                _ => { }
+            }
+            this.follow(h.state.thrown);
+            this.follow(h.state.record);
+        } else if (h is ScriptChannel) {
+            if (this.channelsSeen.contains(h)) {
+                return;
+            }
+            this.channelsSeen.insert(h);
+            for (item in h.buffer) {
+                for (x in item.r) {
+                    this.follow(x);
+                }
+            }
+        } else if (h is ScriptScope) {
+            if (this.scopesSeen.contains(h)) {
+                return;
+            }
+            this.scopesSeen.insert(h);
+            for (t in h.tasks) {
+                this.follow(t);
+            }
+            if (let f = h.failed) {
+                this.follow(f);
+            }
+        } else if (h is ScriptCoroutine) {
+            this.oldCode = true;
+        }
+    }
+}
+
+/// Whether what `w` reached can go to the new version: no old code among it, and every descriptor
+/// it holds has a counterpart there.
+fn carriable(w: Walk, remap: Remap): bool {
+    if (w.oldCode) {
+        return false;
+    }
+    for (o in w.objects) {
+        if (remap.map(o.typeDesc) == null) {
+            return false;
+        }
+    }
+    for (v in w.values) {
+        if (remap.map(v.d) == null) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Where the descriptors of the old version go in the new one (S9c): a type the script declares
+/// by its shape — only where the plan says it is `Same`, the variant of an enum only with its enum
+/// —; any other of the module's descriptors (the prelude's, the standard library's, a box, a
+/// tuple) by its name, which must be the only one of it in each module, with the same field names
+/// in the same order; one the old run built (`Interning`) is built again by the new run, from the
+/// counterparts of its arguments, where the new module has one generic of that name and layout.
+class Remap {
+    old: Module,
+    next: Module,
+    interning: Interning,
+    // old type index to new type index, for each declared type the plan keeps as it was
+    same: Map<int, int> = Map<int, int>.new(),
+    // the old type indices of every declared type, whatever its fate
+    declared: Set<int> = Set<int>.new(),
+    oldCount: Map<string, int> = Map<string, int>.new(),
+    newCount: Map<string, int> = Map<string, int>.new(),
+    newAt: Map<string, int> = Map<string, int>.new(),
+    found: Map<TypeDesc, TypeDesc> = Map<TypeDesc, TypeDesc>.new(),
+    refused: Set<TypeDesc> = Set<TypeDesc>.new(),
+
+    /// The counterpart of `d` in the new version, `null` for none.
+    mut fn map(d: TypeDesc): ?TypeDesc {
+        if (let known = this.found.get(d)) {
+            return known;
+        }
+        if (this.refused.contains(d)) {
+            return null;
+        }
+        let to = this.find(d);
+        if (let t = to) {
+            this.found.insert(d, t);
+        } else {
+            this.refused.insert(d);
+        }
+        return to;
+    }
+
+    mut fn find(d: TypeDesc): ?TypeDesc {
+        let at = d.id;
+        if (at >= 0 && at < this.old.types.length() && same(this.old.types[at], d)) {
+            if (this.declared.contains(at)) {
+                if (let n = this.same.get(at)) {
+                    return this.next.types[n];
+                }
+                return null;
+            }
+            return this.named(d);
+        }
+        return this.built(d);
+    }
+
+    // a descriptor of the module that no shape of the script owns, by its name
+    fn named(d: TypeDesc): ?TypeDesc {
+        if ((this.oldCount.get(d.name) ?? 0) != 1 || (this.newCount.get(d.name) ?? 0) != 1) {
+            return null;
+        }
+        let n = this.next.types[this.newAt.get(d.name) ?? 0];
+        if (n.scalarFields != d.scalarFields
+            || n.refFields != d.refFields
+            || n.isInterface != d.isInterface) {
+            return null;
+        }
+        return n;
+    }
+
+    // a descriptor the old run built: the new run builds the same, where its module has the generic
+    mut fn built(d: TypeDesc): ?TypeDesc {
+        if (let p = d.parent) {
+            // a variant of a generic enum's instance: the same place among the variants
+            let np = this.map(p);
+            if (np == null) {
+                return null;
+            }
+            var k = 0;
+            while (k < p.variants.length()) {
+                if (same(p.variants[k], d)) {
+                    break;
+                }
+                k += 1;
+            }
+            if (k >= p.variants.length() || k >= np.variants.length()) {
+                return null;
+            }
+            let nv = np.variants[k];
+            if (nv.base != d.base
+                || nv.scalarFields != d.scalarFields
+                || nv.refFields != d.refFields) {
+                return null;
+            }
+            return nv;
+        }
+        if (d.template == -1) {
+            return null;
+        }
+        let args = List<TypeDesc>.new();
+        for (a in d.args) {
+            let na = this.map(a);
+            if (na == null) {
+                return null;
+            }
+            args.push(na);
+        }
+        // the generic's descriptor in the new module: its name, its layout and its arity
+        var shape: ?TypeDesc = null;
+        for (t in this.next.types) {
+            if (t.template != -1
+                && t.base == d.base
+                && t.args.length() == d.args.length()
+                && t.scalarFields == d.scalarFields
+                && t.refFields == d.refFields) {
+                if (let s = shape) {
+                    if (s.template != t.template) {
+                        return null;
+                    }
+                } else {
+                    shape = t;
+                }
+            }
+        }
+        if (let s = shape) {
+            return this.interning.instance(s, args.toArray());
+        }
+        return null;
+    }
+}
+
+fn countNames(types: TypeDesc[]): Map<string, int> {
+    let out = Map<string, int>.new();
+    for (t in types) {
+        out[t.name] = (out.get(t.name) ?? 0) + 1;
+    }
+    return out;
+}
+
+/// The map of descriptors for a reload from `old` to `next` under `plan`; `interning` is the new
+/// run's, in which what the old run built is built again.
+fn remapOf(old: Module, next: Module, plan: ReloadPlan, interning: Interning): Remap {
+    let r = Remap {
+        old = old,
+        next = next,
+        interning = interning,
+        oldCount = countNames(old.types),
+        newCount = countNames(next.types),
+    };
+    var k = 0;
+    for (t in next.types) {
+        if (!r.newAt.containsKey(t.name)) {
+            r.newAt.insert(t.name, k);
+        }
+        k += 1;
+    }
+    for (s in old.shapes) {
+        if (s.type >= 0) {
+            r.declared.insert(s.type);
+        }
+    }
+    // a variant is carried only with its enum: its tag is its place among the enum's variants
+    let enumOf = Map<string, string>.new();
+    for (s in old.shapes) {
+        for (v in s.variants) {
+            enumOf.insert(f"{s.name}.{v}", s.name);
+        }
+    }
+    let kept: Set<string> = [];
+    for (t in plan.types) {
+        if (t.fate == TypeFate.Same && t.old >= 0) {
+            kept.insert(t.name);
+        }
+    }
+    for (t in plan.types) {
+        if (t.fate == TypeFate.Same && t.old >= 0 && t.new >= 0) {
+            let o = old.shapes[t.old];
+            let n = next.shapes[t.new];
+            let owner = enumOf.get(o.name);
+            if (o.type >= 0 && n.type >= 0 && (owner == null || kept.contains(owner))) {
+                r.same.insert(o.type, n.type);
+            }
+        }
+    }
+    return r;
 }
 
 /// A started call's state after a step (07 Wait; S8d): it waits — every task of it does — or it

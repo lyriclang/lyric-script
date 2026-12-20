@@ -72,6 +72,7 @@ import lyric_script.compiler.typed {
     FixedTy,
     FnInfo,
     GlobalInfo,
+    InitFn,
     ListOp,
     Native,
     ParamInfo,
@@ -88,6 +89,7 @@ import lyric_script.compiler.typed {
     isScalar,
     TupleTy,
     TypeParamInfo,
+    sigOf,
     tupleOf,
     tyKey,
     typeOf,
@@ -668,6 +670,8 @@ class Checker {
     staticInits: List<StaticInit>,
     // a generic function's copy as a value: its thunk holding the descriptors, by copy
     descThunks: Map<string, int>,
+    // S9d: the functions that give the defaults of fields
+    fieldInits: List<InitFn>,
     // while a generic block's conformances are checked: its parameters (05 §13 rule 3)
     var blockCond: TypeParamInfo[] = [],
     // the entries of the built-in types that have methods or conformances, by name
@@ -705,6 +709,7 @@ class Checker {
             fixedForms = Map<string, int>.new(),
             staticInits = List<StaticInit>.new(),
             descThunks = Map<string, int>.new(),
+            fieldInits = List<InitFn>.new(),
             ctx = FnCtx.new(-1, Ty.Void, false, false),
         };
     }
@@ -727,6 +732,7 @@ class Checker {
             map = this.typeIndex.get("Map") ?? -1,
             modPaths = this.modNames,
             ownMods = this.ownMods(),
+            fieldInits = this.fieldInits.toArray(),
         };
     }
 
@@ -8298,11 +8304,87 @@ class Checker {
 
     // --- the copies of generics (11 Gen) ----------------------------------------------------------
 
+    /// S9d: the hidden functions that give the defaults of the fields of the types the script's
+    /// own modules declare — a struct's, a class's, a payload variant's, of each concrete
+    /// instance of a generic too —, one for each field with a default: named `<default Type.field>`,
+    /// no parameter, the default as its value. The constructors do not call them; a reload does,
+    /// for the objects it rebuilds (`FieldDecl.init`).
+    mut fn fieldInitsOf(i: int, own: Set<int>): void {
+        let info = this.types[i];
+        let declared = info.kind == .Struct || info.kind == .Class || info.kind == .Enum;
+        if (!declared || info.vmHeld || info.host != "" || info.template == i) {
+            return;
+        }
+        let base = if (info.template >= 0) this.types[info.template] else info;
+        if (!own.contains(base.mod)) {
+            return;
+        }
+        for (a in info.args) {
+            if (hasParam(a)) {
+                return;
+            }
+        }
+        if (info.template >= 0) {
+            this.fillInstance(i);
+        }
+        let shown = this.shapeName(i);
+        var k = 0;
+        for (f in info.fields) {
+            let written = if (k < base.fields.length()) base.fields[k].default else null;
+            if (let w = written) {
+                this.fieldInit(i, -1, k, f"{shown}.{f.name}", f.ty, w, info);
+            }
+            k += 1;
+        }
+        if (info.kind != .Enum || !info.payload) {
+            return;
+        }
+        var v = 0;
+        for (fields in info.variantFields) {
+            let declared: FieldInfo[] = if (v < base.variantFields.length()) {
+                base.variantFields[v]
+            } else {
+                []
+            };
+            var j = 0;
+            for (f in fields) {
+                let written = if (j < declared.length()) declared[j].default else null;
+                if (let w = written) {
+                    let name = f"{shown}.{info.variants[v]}.{f.name}";
+                    this.fieldInit(i, v, j, name, f.ty, w, info);
+                }
+                j += 1;
+            }
+            v += 1;
+        }
+    }
+
+    mut fn fieldInit(i: int, v: int, k: int, name: string, t: Ty, w: TExpr, info: TypeInfo): void {
+        let (index, saved) = this.beginSynth(f"<default {name}>", [], t, nowhereSpan);
+        let value = if (info.template >= 0) this.specExpr(w, info.args) else w;
+        this.endSynth(index, [TStmt.Return(value, 1)], saved);
+        this.fieldInits.push(InitFn { type = i, variant = v, field = k, function = index });
+    }
+
+    /// The text of type `i` the state table names it by (`typed.sigOf`).
+    mut fn shapeName(i: int): string {
+        let p = Program {
+            types = this.types.toArray(),
+            functions = [],
+            globals = [],
+            main = -1,
+            slots = 0,
+            modPaths = this.modNames,
+        };
+        return sigOf(Ty.Named(i), p, []);
+    }
+
     /// Resolves every call of a generic to the copy for its type arguments' shape, making the
     /// copies; a copy's body is the generic's, its type parameters replaced.
     mut fn instantiate(): void {
         // until nothing is left: a copy makes instances (a shared copy's `Pair<Any>`, whose table
         // a type made at run time takes, S3i), and an instance's table makes copies
+        let own = this.ownMods();
         var ti = 0;
         var k = 0;
         var given = 0;
@@ -8312,6 +8394,7 @@ class Checker {
             while (ti < this.types.length()) {
                 this.tableInstance(ti);
                 this.tableSelf(ti);
+                this.fieldInitsOf(ti, own);
                 ti += 1;
             }
             while (given < this.synth.openPending.length()) {

@@ -9,7 +9,15 @@ import lyric_script.compiler.parser { parse };
 import lyric_script.vm.asm { disassemble };
 import lyric_script.vm.bytecode { decode, encode };
 import lyric_script.vm.op { Instr, info };
-import lyric_script.vm.module { CheckError, FieldDecl, GlobalDecl, Module, TypeShape, check };
+import lyric_script.vm.module {
+    CheckError,
+    FieldDecl,
+    GlobalDecl,
+    Module,
+    ReturnKind,
+    TypeShape,
+    check,
+};
 
 let source: string = "struct Player {\n    name: string\n    score: int = 0\n}\nclass Game {\n    var round: int\n}\nenum Phase {\n    Idle\n    Running { since: int }\n}\nvar count = 0\nlet limit: int = 10\nvar names: string[] = []\nvar best: ?Player = null\n";
 
@@ -89,7 +97,7 @@ fn tables(m: Module): string {
         out.push(f"{t.name} {t.type} {t.variants.join(",")}");
         for (f in t.fields) {
             out.push(
-                f"  {f.name} {f.sig} {f.isVar} {f.hasDefault} s{f.firstS}+{f.countS} r{f.firstR}+{f.countR}"
+                f"  {f.name} {f.sig} {f.isVar} {f.hasDefault} init{f.init} s{f.firstS}+{f.countS} r{f.firstR}+{f.countR}"
             );
         }
     }
@@ -602,4 +610,106 @@ fn aVarsInitializerHasAJumpForACarriedRunAndALetsHasNone(): void {
     // only the script's own modules: a binding of the standard library's has none
     let std = compiled("import std.collections { List }\nlet xs = List<int>.new()\nvar n = 0\n");
     assertEq(carriedJumpsOf(std).length(), 1);
+}
+
+let defaulted: string = "struct P {\n    a: int = 7\n    b: string\n    c: ?int\n    d: string[] = []\n}\nstruct Pair<A> {\n    a: A\n    n: int = 5\n}\nenum E {\n    One { n: int = 3, m: int }\n    Two(int)\n}\nvar p = P { b = \"x\" }\nvar q = Pair { a = 1 }\nvar e = E.One { m = 1 }\n";
+
+fn functionOf(m: Module, name: string): int {
+    var k = 0;
+    while (k < m.functions.length()) {
+        if (m.functions[k].name == name) {
+            return k;
+        }
+        k += 1;
+    }
+    assertTrue(false, f"a function '{name}'");
+    return -1;
+}
+
+@Test
+fn aFieldWithADefaultNamesTheFunctionThatGivesIt(): void {
+    let m = compiled(defaulted);
+    let p = shapeOf(m, "P");
+    // `c` is `?int`: it starts as null, which is a default too
+    assertEq(col(p.fields, (it: FieldDecl) => it.hasDefault), [true, false, true, true]);
+    assertEq(col(p.fields, (it: FieldDecl) => it.init >= 0), [true, false, true, true]);
+    assertEq(p.fields[0].init, functionOf(m, "<default P.a>"));
+    assertEq(p.fields[3].init, functionOf(m, "<default P.d>"));
+    let f = m.functions[p.fields[0].init];
+    assertEq(f.paramsS, 0);
+    assertEq(f.paramsR, 0);
+    assertTrue(f.returns == ReturnKind.Scalar, "an int comes back as a scalar");
+    assertTrue(m.functions[p.fields[3].init].returns == ReturnKind.Ref, "a list as a reference");
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn theDefaultOfAnInstanceAndOfAVariantHaveFunctionsToo(): void {
+    let m = compiled(defaulted);
+    let pair = shapeOf(m, "Pair<int>");
+    assertEq(col(pair.fields, (it: FieldDecl) => it.init >= 0), [false, true]);
+    assertEq(pair.fields[1].init, functionOf(m, "<default Pair<int>.n>"));
+    let one = shapeOf(m, "E.One");
+    assertEq(col(one.fields, (it: FieldDecl) => it.init >= 0), [true, false]);
+    assertEq(one.fields[0].init, functionOf(m, "<default E.One.n>"));
+    assertEq(shapeOf(m, "E.Two").fields[0].init, -1);
+    assertEq(check(m).length(), 0);
+}
+
+@Test
+fn theFunctionsOfDefaultsReadBackAndShowInTheText(): void {
+    let m = compiled(defaulted);
+    let back = try! decode(encode(m, 3, "1.0.0-test", "abc"), 3, "1.0.0-test", "abc");
+    assertEq(tables(back), tables(m));
+    assertTrue(tables(m).contains("init0") == false, "no field is numbered 0 by chance");
+    let n = shapeOf(back, "P").fields[0].init;
+    assertTrue(n > 0, "a function");
+    assertTrue(disassemble(m).contains(f"default init {n} s0+1 r0+0"), disassemble(m));
+    assertEq(check(back).length(), 0);
+}
+
+@Test
+fn aDefaultFunctionThatDoesNotExistOrTakesArgumentsIsRefused(): void {
+    let m = compiled(defaulted);
+    let p = shapeOf(m, "P");
+    let a = p.fields[0];
+    let named = (init: int) => FieldDecl {
+        name = a.name,
+        sig = a.sig,
+        isVar = a.isVar,
+        hasDefault = true,
+        firstS = a.firstS,
+        countS = a.countS,
+        firstR = a.firstR,
+        countR = a.countR,
+        init = init,
+    };
+    // `bump`-like: a function with a parameter, here the first the module has with one
+    var withArgs = -1;
+    var k = 0;
+    while (k < m.functions.length()) {
+        if (withArgs < 0 && (m.functions[k].paramsS > 0 || m.functions[k].paramsR > 0)) {
+            withArgs = k;
+        }
+        k += 1;
+    }
+    assertTrue(withArgs >= 0, "a function with a parameter");
+    for (bad in [m.functions.length(), withArgs, -2]) {
+        m.shapes = [TypeShape { name = "P", kind = "struct", type = p.type, fields = [named(bad)] }];
+        let found = col(check(m), (it: CheckError) => it.message);
+        assertEq(found, ["the default of 'P.a' is no function of none"]);
+    }
+    let flagged = FieldDecl {
+        name = a.name,
+        sig = a.sig,
+        isVar = a.isVar,
+        hasDefault = false,
+        firstS = a.firstS,
+        countS = a.countS,
+        firstR = a.firstR,
+        countR = a.countR,
+        init = a.init,
+    };
+    m.shapes = [TypeShape { name = "P", kind = "struct", type = p.type, fields = [flagged] }];
+    assertEq(check(m).length(), 1);
 }

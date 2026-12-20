@@ -4,6 +4,7 @@
 //! and the shapes of two modules (S9a) and returns values; it touches no instance and no heap.
 import std.collections { List, Map, Set };
 import lyric_script.vm.module { FieldDecl, GlobalDecl, Module, TypeShape };
+import lyric_script.vm.native { NativeFn, nativeOf };
 
 /// What a reload does with a top-level binding.
 pub enum BindingFate :: Equatable & Debug {
@@ -524,4 +525,346 @@ pub fn reportText(r: ReloadReport): string {
         k += 1;
     }
     return lines.toArray().join("\n");
+}
+
+/// Whether the function `fi` of `m` — a default (`FieldDecl.init`) — gives its value without
+/// touching the script's globals (S9d): no instruction of it reads or writes one, and every
+/// function it calls does as little, followed through the module. A call the code cannot see the
+/// end of — through a function value, an interface, a generic's descriptor, a function of the host,
+/// a native that waits, a task, a coroutine or a channel — can reach a global, and counts as one
+/// that does. Such a default would run against globals that are not the new version's yet.
+pub fn defaultUsable(m: Module, fi: int): bool {
+    if (fi < 0 || fi >= m.functions.length()) {
+        return false;
+    }
+    let seen: Set<int> = [];
+    let todo = List<int>.new();
+    todo.push(fi);
+    seen.insert(fi);
+    var at = 0;
+    while (at < todo.length()) {
+        let f = m.functions[todo[at]];
+        at += 1;
+        for (ins in f.code) {
+            match (ins.op) {
+                .GetGS | .SetGS | .GetGR | .SetGR => {
+                    return false;
+                }
+                .CallV | .CallI | .CallS | .CallW => {
+                    return false;
+                }
+                .Spawn | .SpawnD | .SpawnS | .Await | .Yield | .YieldV | .YieldD | .Join => {
+                    return false;
+                }
+                .CoNew | .CoNext | .CoClose | .ChanSend | .ChanRecv | .SemAcquire | .ParkW => {
+                    return false;
+                }
+                .Sleep => {
+                    return false;
+                }
+                .CallN => {
+                    if (nativeOf(ins.a as int) == NativeFn.Host) {
+                        return false;
+                    }
+                }
+                .Call => {
+                    let to = ins.a as int;
+                    if (to < 0 || to >= m.functions.length()) {
+                        return false;
+                    }
+                    if (!seen.contains(to)) {
+                        seen.insert(to);
+                        todo.push(to);
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+    return true;
+}
+
+/// How one field of an object comes to its new place when the object is rebuilt (S9d): a kept
+/// field is copied, `countS` scalar slots from `fromS` of the old object to `toS` of the new, and
+/// likewise the reference slots; one the new version adds or changes has `init`, the function of the
+/// new module that gives its value, run once for each object (`fromS` and `fromR` are -1).
+pub struct Move :: [Debug] {
+    pub fromS: int,
+    pub toS: int,
+    pub countS: int,
+    pub fromR: int,
+    pub toR: int,
+    pub countR: int,
+    pub init: int,
+}
+
+/// What a reload does to the objects of one type it rebuilds in place (S9d): the descriptors of the
+/// type in the old module and in the new one, the tag a variant's object has in the new enum's
+/// variants (-1 for a struct or a class), and how each field of the new shape comes to be.
+pub struct Rebuild :: [Debug] {
+    pub name: string,
+    pub old: int,
+    pub new: int,
+    pub tag: int,
+    pub moves: Move[],
+}
+
+/// What the plan lets the objects of the old version become (S9d).
+pub struct CarryPlan :: [Debug] {
+    /// The names of the plan's types a value cannot be carried over for: one that is gone or new,
+    /// a field-less enum whose old variants are no prefix of the new ones, a struct or class that is
+    /// rebuilt but cannot be (a field the new version adds or changes with no default that can run,
+    /// a field that is kept and holds such a type), and any type that holds one in a kept field.
+    /// A variant of an enum with payloads is never in it: the objects of each are decided one by
+    /// one, by their descriptors.
+    pub blocked: Set<string>,
+    /// The types whose descriptor is the new one's as it is, objects and all: a type the plan keeps
+    /// as it was, a payload enum, a variant that keeps its place among the variants.
+    pub same: Set<string>,
+    /// The types of which every object is rebuilt, by the plan's order.
+    pub rebuilds: Rebuild[],
+}
+
+fn isPrefix(a: string[], b: string[]): bool {
+    if (a.length() > b.length()) {
+        return false;
+    }
+    var k = 0;
+    while (k < a.length()) {
+        if (a[k] != b[k]) {
+            return false;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+/// Whether every field of the new shape of `t` can be had: kept ones that hold no type outside
+/// `ok`, added and changed ones with a default that can run.
+fn fieldsOk(
+    m: Module,
+    t: TypePlan,
+    ok: Set<string>,
+    names: string[],
+    usable: Map<int, bool>
+): bool {
+    let shape = m.shapes[t.new];
+    for (f in t.fields) {
+        if (f.fate == .Kept) {
+            let sig = shape.fields[f.new].sig;
+            for (n in names) {
+                if (!ok.contains(n) && mentions(sig, n)) {
+                    return false;
+                }
+            }
+        } else if (f.fate == .Added || f.fate == .Changed) {
+            let init = shape.fields[f.new].init;
+            if (init < 0) {
+                return false;
+            }
+            if (!usable.containsKey(init)) {
+                usable.insert(init, defaultUsable(m, init));
+            }
+            if (!(usable.get(init) ?? false)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn movesOf(old: TypeShape, new: TypeShape, t: TypePlan): Move[] {
+    let out = List<Move>.new();
+    for (f in t.fields) {
+        if (f.new < 0) {
+            continue;
+        }
+        let n = new.fields[f.new];
+        if (f.fate == .Kept) {
+            let o = old.fields[f.old];
+            out.push(
+                Move {
+                    fromS = o.firstS,
+                    toS = n.firstS,
+                    countS = n.countS,
+                    fromR = o.firstR,
+                    toR = n.firstR,
+                    countR = n.countR,
+                    init = -1,
+                }
+            );
+        } else {
+            out.push(
+                Move {
+                    fromS = -1,
+                    toS = n.firstS,
+                    countS = n.countS,
+                    fromR = -1,
+                    toR = n.firstR,
+                    countR = n.countR,
+                    init = n.init,
+                }
+            );
+        }
+    }
+    return out.toArray();
+}
+
+fn indexOfName(xs: string[], x: string): int {
+    var k = 0;
+    while (k < xs.length()) {
+        if (xs[k] == x) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// What a reload from `old` to `new` can do for the values of each type of `plan` (S9d): which it
+/// cannot carry (`blocked`), which keep their descriptors' places (`same`), and which objects are
+/// rebuilt, and how.
+///
+/// A struct or a class the plan keeps or rebuilds can be carried when each of its fields is kept —
+/// the same name and type, wherever its slots lie — and holds no blocked type, or is added or
+/// changed and has a default that can run (`defaultUsable`); a field that is gone is dropped. The
+/// types hold each other, so the set that can be carried is the largest in which each member's
+/// fields are right with the others. An enum with payloads is carried by its variants, each by its
+/// own fields as a struct's, one the new enum no longer has not at all; an enum without payloads, a
+/// value that is only its number, when its old variants are the first of the new ones, in order.
+pub fn carryOf(old: Module, new: Module, plan: ReloadPlan): CarryPlan {
+    let usable = Map<int, bool>.new();
+    let ok: Set<string> = [];
+    let names = List<string>.new();
+    // the variants of each enum with payloads, by their shape's name
+    let enumOf = Map<string, string>.new();
+    let variantOf = Map<string, string>.new();
+    for (s in new.shapes) {
+        if (s.kind == "enum") {
+            for (v in s.variants) {
+                enumOf.insert(f"{s.name}.{v}", s.name);
+                variantOf.insert(f"{s.name}.{v}", v);
+            }
+        }
+    }
+    // every type of the plan a field's type can name, but the variants, which no type text names
+    let seen: Set<string> = [];
+    for (t in plan.types) {
+        let s = if (t.new >= 0) new.shapes[t.new] else old.shapes[t.old];
+        if (s.kind != "variant" && !seen.contains(t.name)) {
+            seen.insert(t.name);
+            names.push(t.name);
+        }
+    }
+    let structs = List<TypePlan>.new();
+    for (t in plan.types) {
+        if (t.fate != .Same && t.fate != .Rebuilt) {
+            continue;
+        }
+        let o = old.shapes[t.old];
+        let n = new.shapes[t.new];
+        if (n.kind == "variant") {
+            continue;
+        }
+        if (n.kind == "enum") {
+            let payload = o.type >= 0 && n.type >= 0;
+            let plain = o.type < 0 && n.type < 0;
+            if (payload || (plain && (t.fate == .Same || isPrefix(o.variants, n.variants)))) {
+                ok.insert(t.name);
+            }
+        } else {
+            ok.insert(t.name);
+            structs.push(t);
+        }
+    }
+    // the names of the plan that are none of the above are blocked whatever else
+    var now = ok;
+    while (true) {
+        var next: Set<string> = [];
+        for (n in now) {
+            next.insert(n);
+        }
+        for (t in structs) {
+            if (now.contains(t.name) && !fieldsOk(new, t, now, names.toArray(), usable)) {
+                let without: Set<string> = [];
+                for (n in next) {
+                    if (n != t.name) {
+                        without.insert(n);
+                    }
+                }
+                next = without;
+            }
+        }
+        if (next.length() == now.length()) {
+            break;
+        }
+        now = next;
+    }
+    let blocked: Set<string> = [];
+    for (t in plan.types) {
+        let n = if (t.new >= 0) new.shapes[t.new] else old.shapes[t.old];
+        if (n.kind != "variant" && !now.contains(t.name)) {
+            blocked.insert(t.name);
+        }
+    }
+    let same: Set<string> = [];
+    let rebuilds = List<Rebuild>.new();
+    for (t in plan.types) {
+        if (t.fate != .Same && t.fate != .Rebuilt) {
+            continue;
+        }
+        let o = old.shapes[t.old];
+        let n = new.shapes[t.new];
+        if (n.kind == "enum") {
+            if (now.contains(t.name) && n.type >= 0) {
+                same.insert(t.name);
+            }
+        } else if (n.kind == "variant") {
+            let owner = enumOf.get(t.name);
+            let named = variantOf.get(t.name);
+            if (owner == null || named == null || !fieldsOk(new, t, now, names.toArray(), usable)) {
+                continue;
+            }
+            // the owner has to be in both versions with payloads, else the variant is new or gone
+            var from = -1;
+            var to = -1;
+            for (e in plan.types) {
+                if (e.name == owner && (e.fate == .Same || e.fate == .Rebuilt)) {
+                    from = indexOfName(old.shapes[e.old].variants, named);
+                    to = indexOfName(new.shapes[e.new].variants, named);
+                }
+            }
+            if (from < 0 || to < 0) {
+                continue;
+            }
+            if (t.fate == .Same && from == to) {
+                same.insert(t.name);
+            } else {
+                rebuilds.push(
+                    Rebuild {
+                        name = t.name,
+                        old = o.type,
+                        new = n.type,
+                        tag = to,
+                        moves = movesOf(o, n, t),
+                    }
+                );
+            }
+        } else if (now.contains(t.name)) {
+            if (t.fate == .Same) {
+                same.insert(t.name);
+            } else {
+                rebuilds.push(
+                    Rebuild {
+                        name = t.name,
+                        old = o.type,
+                        new = n.type,
+                        tag = -1,
+                        moves = movesOf(o, n, t),
+                    }
+                );
+            }
+        }
+    }
+    return CarryPlan { blocked = blocked, same = same, rebuilds = rebuilds.toArray() };
 }

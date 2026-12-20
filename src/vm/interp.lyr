@@ -151,15 +151,15 @@ import lyric_script.vm.heap {
 };
 import lyric_script.vm.descriptor { Interning, conforms };
 import lyric_script.vm.reload {
+    CarryPlan,
+    Rebuild,
     ReloadPlan,
     ReloadReport,
-    TypeFate,
     BindingFate,
-    changedOf,
+    carryOf,
     demoted,
     mentions,
     planReload,
-    reachesChanged,
     reportOf,
 };
 import lyric_script.rights { scopesOf, splitGrant };
@@ -1112,6 +1112,7 @@ pub class Instance {
                 return Reloaded {
                     report = reportOf(none),
                     abandoned = abandoned,
+                    applied = false,
                     result = resultOf(ended, Boundary.Void, old),
                 };
             }
@@ -1120,15 +1121,20 @@ pub class Instance {
         // b: what is really carried — decided now, after the `defer`s, which may have changed the
         // data or stored a function value in it
         let interning = Interning.of(next);
-        let remap = remapOf(old, next, plan, interning);
+        let carry = carryOf(old, next, plan);
+        let remap = remapOf(old, next, plan, carry, interning);
         let fallen: Set<string> = [];
         for (b in plan.bindings) {
             if (b.fate == BindingFate.Carried) {
                 let o = old.state[b.old];
                 let n = next.state[b.new];
                 // a value in scalar slots (a field-less enum's tag) has no descriptor for the walk
-                // to meet: a binding that can hold a changed type is not carried
-                var ok = o.countS == n.countS && o.countR == n.countR && b.reaches.length() == 0;
+                // to meet: a binding that can hold a type no value can be carried over for is not
+                // carried
+                var ok = o.countS == n.countS && o.countR == n.countR;
+                for (name in b.reaches) {
+                    ok = ok && !carry.blocked.contains(name);
+                }
                 if (ok) {
                     let w = Walk.of(shared, o);
                     ok = carriable(w, remap);
@@ -1141,7 +1147,8 @@ pub class Instance {
         if (fallen.length() > 0) {
             plan = demoted(plan, next, fallen);
         }
-        // d: the swap, no script code between its parts
+        // d: what the carried bindings hold, found once; the objects of the types that are
+        // rebuilt get their new slots before any object is touched (S9d)
         let gs = [0 as uint64] * next.globalsS;
         let gr = refArray(next.globalsR);
         let carried: Set<int> = [];
@@ -1167,9 +1174,62 @@ pub class Instance {
             }
         }
         w.run();
+        let rebuilding = List<ScriptObject>.new();
         for (o in w.objects) {
-            if (let d = remap.map(o.typeDesc)) {
-                o.typeDesc = d;
+            if (remap.rebuild(o.typeDesc) != null) {
+                rebuilding.push(o);
+            }
+        }
+        let staged = List<Staged>.new();
+        if (rebuilding.length() > 0) {
+            // a default is code of the new module: it runs on the new module, which stands in the
+            // run for the time being, with globals of no value — no default reads one
+            let was = (shared.module, shared.gs, shared.gr, shared.interning);
+            shared.module = next;
+            shared.gs = [0 as uint64] * next.globalsS;
+            shared.gr = refArray(next.globalsR);
+            shared.interning = interning;
+            let failed = stage(shared, next, remap, rebuilding, staged, fuel, deadline, alloc);
+            if (let out = failed) {
+                // the old version stays as it was, but for its tasks
+                let (m, s0, r0, i0) = was;
+                shared.module = m;
+                shared.gs = s0;
+                shared.gr = r0;
+                shared.interning = i0;
+                shared.queue = List<TaskState>.new();
+                shared.head = 0;
+                shared.first = null;
+                shared.failed = null;
+                shared.exitCode = null;
+                this.settle(match (out) {
+                    .Suspended => Outcome.Void,
+                    _ => out,
+                });
+                let none = ReloadPlan { bindings = [], types = [] };
+                return Reloaded {
+                    report = reportOf(none),
+                    abandoned = abandoned,
+                    applied = false,
+                    result = resultOf(out, Boundary.Void, old),
+                };
+            }
+        }
+        // the swap, no script code between its parts: every object of a rebuilt type gets its new
+        // slots and descriptor — the same object, so each reference to it still reaches it —, the
+        // others the descriptor of the new module
+        let rebuiltNow: Set<ScriptObject> = [];
+        for (st in staged) {
+            st.obj.scalars = st.scalars;
+            st.obj.refs = st.refs;
+            st.obj.typeDesc = st.desc;
+            rebuiltNow.insert(st.obj);
+        }
+        for (o in w.objects) {
+            if (!rebuiltNow.contains(o)) {
+                if (let d = remap.map(o.typeDesc)) {
+                    o.typeDesc = d;
+                }
             }
         }
         for (v in w.values) {
@@ -1192,6 +1252,7 @@ pub class Instance {
         return Reloaded {
             report = reportOf(plan),
             abandoned = abandoned,
+            applied = true,
             result = resultOf(out, Boundary.Void, next),
         };
     }
@@ -1212,12 +1273,98 @@ pub class Instance {
     }
 }
 
+/// An object of a rebuilt type with the slots and the descriptor it is to have (S9d).
+class Staged {
+    obj: ScriptObject,
+    scalars: uint64[],
+    refs: HeapRef[],
+    desc: TypeDesc,
+}
+
+/// Makes the new slots of each of `objects`, without touching any of them: the kept fields are
+/// copied, the tag of a variant set, and a field the new version adds or changes gets its default,
+/// by a call of the default's function — once for each object, so that a default that allocates
+/// gives each its own — on `shared`'s module, which is the new one's. Each of them runs on the
+/// budget of the reload, as the top level does. `null` where all went well; else the outcome of the
+/// call that did not, an error, a panic, `exit` or the budget's end, and none of `staged` is to
+/// be used.
+fn stage(
+    shared: RunShared,
+    next: Module,
+    remap: Remap,
+    objects: List<ScriptObject>,
+    staged: List<Staged>,
+    fuel: int,
+    deadline: int,
+    alloc: int
+): ?Outcome {
+    for (o in objects) {
+        let rb = remap.rebuild(o.typeDesc);
+        if (rb == null) {
+            continue;
+        }
+        let to = next.types[rb.new];
+        let ns = [0 as uint64] * to.scalarFields.length();
+        let nr = refArray(to.refFields.length());
+        if (rb.tag >= 0) {
+            ns[0] = rb.tag as uint64;
+        }
+        for (m in rb.moves) {
+            if (m.init < 0) {
+                var k = 0;
+                while (k < m.countS) {
+                    ns[m.toS + k] = o.scalars[m.fromS + k];
+                    k += 1;
+                }
+                k = 0;
+                while (k < m.countR) {
+                    nr[m.toR + k] = o.refs[m.fromR + k];
+                    k += 1;
+                }
+                continue;
+            }
+            let main = taskOf(next, m.init, [], []);
+            let res = onOwnTask(() => callIn(shared, main, fuel, deadline, alloc));
+            match (res) {
+                .Scalar(bits) => {
+                    ns[m.toS] = bits;
+                }
+                .Ref(x) => {
+                    nr[m.toR] = x;
+                }
+                .Slots(ss, rs) => {
+                    var k = 0;
+                    while (k < m.countS && k < ss.length()) {
+                        ns[m.toS + k] = ss[k];
+                        k += 1;
+                    }
+                    k = 0;
+                    while (k < m.countR && k < rs.length()) {
+                        nr[m.toR + k] = rs[k];
+                        k += 1;
+                    }
+                }
+                .Void => { }
+                _ => {
+                    return res;
+                }
+            }
+        }
+        staged.push(Staged { obj = o, scalars = ns, refs = nr, desc = to });
+    }
+    return null;
+}
+
 /// What a reload did (S9c): the report of what it carried, recomputed, reset or dropped; how many
 /// tasks the budget left standing — dropped without their `defer`s —; and how the new top level
 /// ended, as `init`'s end is told.
 pub struct Reloaded {
     pub report: ReloadReport,
     pub abandoned: int,
+    /// Whether the new version is in place. It is not where the tasks' `defer`s ended the instance,
+    /// or a default of a rebuilt object failed: the old version stays, but for its tasks, and
+    /// `result` is what ended.
+    pub applied: bool,
     pub result: CallResult,
 }
 
@@ -1423,7 +1570,8 @@ class Remap {
     old: Module,
     next: Module,
     interning: Interning,
-    // old type index to new type index, for each declared type the plan keeps as it was
+    // old type index to new type index, for each declared type whose objects the new descriptor
+    // takes as they are
     same: Map<int, int> = Map<int, int>.new(),
     // the old type indices of every declared type, whatever its fate
     declared: Set<int> = Set<int>.new(),
@@ -1432,8 +1580,10 @@ class Remap {
     newAt: Map<string, int> = Map<string, int>.new(),
     found: Map<TypeDesc, TypeDesc> = Map<TypeDesc, TypeDesc>.new(),
     refused: Set<TypeDesc> = Set<TypeDesc>.new(),
-    // the names of the types the plan does not keep as they were
+    // the names of the types a value cannot be carried over for (`CarryPlan.blocked`)
     changed: Set<string> = Set<string>.new(),
+    // old type index to what is done to the objects of a type that is rebuilt (S9d)
+    rebuilt: Map<int, Rebuild> = Map<int, Rebuild>.new(),
 
     // whether a type text mentions a changed type
     fn touches(text: string): bool {
@@ -1462,12 +1612,25 @@ class Remap {
         return to;
     }
 
+    /// What is done to an object of the old descriptor `d`, where it is rebuilt: `null` for an
+    /// object that keeps its slots.
+    fn rebuild(d: TypeDesc): ?Rebuild {
+        let at = d.id;
+        if (at >= 0 && at < this.old.types.length() && same(this.old.types[at], d)) {
+            return this.rebuilt.get(at);
+        }
+        return null;
+    }
+
     mut fn find(d: TypeDesc): ?TypeDesc {
         let at = d.id;
         if (at >= 0 && at < this.old.types.length() && same(this.old.types[at], d)) {
             if (this.declared.contains(at)) {
                 if (let n = this.same.get(at)) {
                     return this.next.types[n];
+                }
+                if (let r = this.rebuilt.get(at)) {
+                    return this.next.types[r.new];
                 }
                 return null;
             }
@@ -1565,16 +1728,22 @@ fn countNames(types: TypeDesc[]): Map<string, int> {
     return out;
 }
 
-/// The map of descriptors for a reload from `old` to `next` under `plan`; `interning` is the new
-/// run's, in which what the old run built is built again.
-fn remapOf(old: Module, next: Module, plan: ReloadPlan, interning: Interning): Remap {
+/// The map of descriptors for a reload from `old` to `next` under `plan` and what `carry` makes of
+/// its types; `interning` is the new run's, in which what the old run built is built again.
+fn remapOf(
+    old: Module,
+    next: Module,
+    plan: ReloadPlan,
+    carry: CarryPlan,
+    interning: Interning
+): Remap {
     let r = Remap {
         old = old,
         next = next,
         interning = interning,
         oldCount = countNames(old.types),
         newCount = countNames(next.types),
-        changed = changedOf(plan),
+        changed = carry.blocked,
     };
     var k = 0;
     for (t in next.types) {
@@ -1588,28 +1757,18 @@ fn remapOf(old: Module, next: Module, plan: ReloadPlan, interning: Interning): R
             r.declared.insert(s.type);
         }
     }
-    // a variant is carried only with its enum: its tag is its place among the enum's variants
-    let enumOf = Map<string, string>.new();
-    for (s in old.shapes) {
-        for (v in s.variants) {
-            enumOf.insert(f"{s.name}.{v}", s.name);
-        }
-    }
-    let kept: Set<string> = [];
     for (t in plan.types) {
-        if (t.fate == TypeFate.Same && t.old >= 0) {
-            kept.insert(t.name);
-        }
-    }
-    for (t in plan.types) {
-        if (t.fate == TypeFate.Same && t.old >= 0 && t.new >= 0) {
+        if (t.old >= 0 && t.new >= 0 && carry.same.contains(t.name)) {
             let o = old.shapes[t.old];
             let n = next.shapes[t.new];
-            let owner = enumOf.get(o.name);
-            let clean = reachesChanged(old, next, plan, o.name).length() == 0;
-            if (o.type >= 0 && n.type >= 0 && clean && (owner == null || kept.contains(owner))) {
+            if (o.type >= 0 && n.type >= 0) {
                 r.same.insert(o.type, n.type);
             }
+        }
+    }
+    for (b in carry.rebuilds) {
+        if (b.old >= 0 && b.new >= 0) {
+            r.rebuilt.insert(b.old, b);
         }
     }
     return r;

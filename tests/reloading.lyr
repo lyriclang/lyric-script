@@ -880,3 +880,825 @@ fn aPayloadEnumWithReorderedVariantsKeepsItsVariant(): void {
     assertEq(r.report.reset.length(), 0);
     assertEq(num(inst, "which"), 7);
 }
+
+// S9d: the objects of a type that changed are rebuilt in place — the same object, so each reference
+// to it still reaches it — where every field of the new shape is kept or has a default that can run.
+
+let cReadsA: string = src(
+    ["pub fn a(): int = c.a", "pub fn bump(): int {", "    c.a += 10", "    return c.a", "}"]
+);
+
+let cReads: string = src(
+    [
+        "pub fn a(): int = c.a",
+        "pub fn b(): int = c.b",
+        "pub fn bump(): int {",
+        "    c.a += 10",
+        "    return c.a",
+        "}",
+    ]
+);
+
+@Test
+fn aClassThatGainsAFieldKeepsItsObjectAndItsOtherFields(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(["class C {", "    var a: int", "    var b: int", "}", "var c = C { a = 1, b = 2 }"])
+            + cReads
+    );
+    assertEq(num(inst, "bump"), 11);
+    let next = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var b: int",
+            "    var n: int = 7",
+            "}",
+            "var c = C { a = 100, b = 200 }",
+            "pub fn n(): int = c.n",
+        ]
+    ) + cReads;
+    let r = reloaded(vm, inst, next);
+    assertTrue(ran(r));
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.carried, ["c"]);
+    assertEq(r.report.reset.length(), 0);
+    assertEq(r.report.rebuilt, ["C"]);
+    assertEq(num(inst, "a"), 11);
+    assertEq(num(inst, "b"), 2);
+    assertEq(num(inst, "n"), 7);
+    // the new code writes the new field
+    assertEq(num(inst, "bump"), 21);
+}
+
+@Test
+fn everyReferenceToARebuiltObjectStillReachesIt(): void {
+    let vm = vmOf();
+    let decls = [
+        "var one = C { v = 1 }",
+        "var two = one",
+        "var list: C[] = [one]",
+        "var table = Map<string, C>.new()",
+        "table[\"k\"] = one",
+    ];
+    let reads = [
+        "pub fn setOne(x: int) {",
+        "    one.v = x",
+        "}",
+        "pub fn viaTwo(): int = two.v",
+        "pub fn viaList(): int = list[0].v",
+        "pub fn viaTable(): int = (table[\"k\"] ?? C { v = -1 }).v",
+        "pub fn setList(x: int) {",
+        "    list[0].v = x",
+        "}",
+        "pub fn viaOne(): int = one.v",
+    ];
+    let inst = started(vm, src(["class C {", "    var v: int", "}"] + decls + reads));
+    try! inst.call("setOne", [Value.Int(4)], Budget { });
+    assertEq(num(inst, "viaTwo"), 4);
+    let next = src(["class C {", "    var v: int", "    var w: int = 3", "}"] + decls + reads);
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["one", "two", "list", "table"]);
+    assertEq(r.report.rebuilt, ["C"]);
+    // one write is seen through every other way to the object
+    assertEq(num(inst, "viaOne"), 4);
+    try! inst.call("setOne", [Value.Int(9)], Budget { });
+    assertEq(num(inst, "viaTwo"), 9);
+    assertEq(num(inst, "viaList"), 9);
+    assertEq(num(inst, "viaTable"), 9);
+    try! inst.call("setList", [Value.Int(12)], Budget { });
+    assertEq(num(inst, "viaOne"), 12);
+    assertEq(num(inst, "viaTwo"), 12);
+    assertEq(num(inst, "viaTable"), 12);
+}
+
+@Test
+fn aRemovedFieldIsDroppedAndTheOthersStay(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(["class C {", "    var a: int", "    var b: int", "}", "var c = C { a = 1, b = 2 }"])
+            + cReads
+    );
+    let next = src(["class C {", "    var b: int", "}", "var c = C { b = 0 }", "pub fn b(): int = c.b"]);
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["c"]);
+    assertEq(r.report.rebuilt, ["C"]);
+    assertEq(num(inst, "b"), 2);
+}
+
+@Test
+fn reorderedFieldsKeepTheirValuesWithTheirNames(): void {
+    let vm = vmOf();
+    let first = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var s: string",
+            "    var b: float",
+            "    var t: string",
+            "}",
+            "var c = C { a = 1, s = \"s\", b = 2.5, t = \"t\" }",
+        ]
+    );
+    let reads = src(
+        [
+            "pub fn a(): int = c.a",
+            "pub fn b(): float = c.b",
+            "pub fn st(): string = c.s + c.t",
+        ]
+    );
+    let inst = started(vm, first + reads);
+    let next = src(
+        [
+            "class C {",
+            "    var t: string",
+            "    var b: float",
+            "    var s: string",
+            "    var a: int",
+            "}",
+            "var c = C { a = 0, s = \"-\", b = 0.0, t = \"-\" }",
+        ]
+    ) + reads;
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["c"]);
+    assertEq(num(inst, "a"), 1);
+    assertEq(flt(inst, "b"), 2.5);
+    match (try! inst.call("st", [], Budget { })) {
+        .Ok(.Str(s)) => assertEq(s, "st"),
+        _ => assertTrue(false, "st"),
+    }
+}
+
+@Test
+fn aFieldThatChangedItsTypeGetsItsDefault(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(["class C {", "    var a: int", "    var n: int", "}", "var c = C { a = 1, n = 5 }"])
+            + cReadsA
+    );
+    let next = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var n: string = \"fresh\"",
+            "}",
+            "var c = C { a = 0, n = \"x\" }",
+            "pub fn n(): string = c.n",
+        ]
+    ) + cReadsA;
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["c"]);
+    assertEq(r.report.rebuilt, ["C"]);
+    assertEq(num(inst, "a"), 1);
+    match (try! inst.call("n", [], Budget { })) {
+        .Ok(.Str(s)) => assertEq(s, "fresh"),
+        _ => assertTrue(false, "n"),
+    }
+}
+
+@Test
+fn aFieldThatChangedItsTypeWithoutADefaultResetsTheBinding(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(["class C {", "    var a: int", "    var n: int", "}", "var c = C { a = 1, n = 5 }"])
+            + src(["var keep = 3", "pub fn keep(): int = keep"])
+            + cReadsA
+    );
+    let next = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var n: string",
+            "}",
+            "var c = C { a = 50, n = \"x\" }",
+            "var keep = 3",
+            "pub fn keep(): int = keep",
+        ]
+    ) + cReadsA;
+    try! inst.call("bump", [], Budget { });
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset, ["c"]);
+    assertEq(r.report.carried, ["keep"]);
+    assertEq(num(inst, "a"), 50);
+}
+
+@Test
+fn anAddedFieldWithoutADefaultResetsTheBindingAndOnlyIt(): void {
+    let vm = vmOf();
+    let first = src(
+        [
+            "class C {",
+            "    var a: int",
+            "}",
+            "var c = C { a = 1 }",
+            "var other = 8",
+            "pub fn a(): int = c.a",
+            "pub fn other(): int = other",
+        ]
+    );
+    let inst = started(vm, first);
+    let next = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var z: int",
+            "}",
+            "var c = C { a = 2, z = 3 }",
+            "var other = 0",
+            "pub fn a(): int = c.a",
+            "pub fn other(): int = other",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset, ["c"]);
+    assertEq(r.report.carried, ["other"]);
+    assertEq(r.report.rebuilt, ["C"]);
+    assertEq(num(inst, "a"), 2);
+    assertEq(num(inst, "other"), 8);
+}
+
+@Test
+fn aDefaultThatAllocatesGivesEachObjectItsOwn(): void {
+    let vm = vmOf();
+    let first = src(
+        [
+            "class C {",
+            "    var a: int",
+            "}",
+            "var x = C { a = 1 }",
+            "var y = C { a = 2 }",
+        ]
+    );
+    let inst = started(vm, first);
+    let next = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var items: int[] = []",
+            "}",
+            "var x = C { a = 0 }",
+            "var y = C { a = 0 }",
+            "pub fn push() {",
+            "    x.items.push(1)",
+            "    x.items.push(2)",
+            "    y.items.push(3)",
+            "}",
+            "pub fn lens(): int = x.items.length() * 10 + y.items.length()",
+            "pub fn first(): int = y.items[0]",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["x", "y"]);
+    try! inst.call("push", [], Budget { });
+    assertEq(num(inst, "lens"), 21);
+    assertEq(num(inst, "first"), 3);
+}
+
+@Test
+fn aDefaultThatReadsAConstantOfItsTypeIsNoDefaultForAReload(): void {
+    let vm = vmOf();
+    let first = src(
+        [
+            "class C {",
+            "    var a: int",
+            "}",
+            "var c = C { a = 1 }",
+            "pub fn a(): int = c.a",
+        ]
+    );
+    let inst = started(vm, first);
+    let next = src(
+        [
+            "class C {",
+            "    static let base: int = 5",
+            "    var a: int",
+            "    var n: int = C.base + 1",
+            "}",
+            "var c = C { a = 2 }",
+            "pub fn a(): int = c.a",
+            "pub fn n(): int = c.n",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset, ["c"]);
+    assertEq(num(inst, "a"), 2);
+    assertEq(num(inst, "n"), 6);
+}
+
+@Test
+fn aDefaultThatReadsAGlobalThroughAFunctionIsNoDefaultEither(): void {
+    let vm = vmOf();
+    let first = src(["class C {", "    var a: int", "}", "var c = C { a = 1 }", "pub fn a(): int = c.a"]);
+    let inst = started(vm, first);
+    let next = src(
+        [
+            "var base = 5",
+            "fn later(): int = base + 1",
+            "class C {",
+            "    var a: int",
+            "    var n: int = later()",
+            "}",
+            "var c = C { a = 2 }",
+            "pub fn a(): int = c.a",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset, ["c"]);
+    assertEq(num(inst, "a"), 2);
+}
+
+@Test
+fn aDefaultThatCallsAPureFunctionStillRuns(): void {
+    let vm = vmOf();
+    let first = src(["class C {", "    var a: int", "}", "var c = C { a = 1 }", "pub fn a(): int = c.a"]);
+    let inst = started(vm, first);
+    let next = src(
+        [
+            "fn twice(x: int): int = x * 2",
+            "class C {",
+            "    var a: int",
+            "    var n: int = twice(21)",
+            "}",
+            "var c = C { a = 2 }",
+            "pub fn a(): int = c.a",
+            "pub fn n(): int = c.n",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["c"]);
+    assertEq(num(inst, "a"), 1);
+    assertEq(num(inst, "n"), 42);
+}
+
+let stays: string = src(
+    [
+        "var count = 0",
+        "class C {",
+        "    var a: int",
+        "}",
+        "var c = C { a = 1 }",
+        "pub fn bump(): int {",
+        "    count += 1",
+        "    c.a += 1",
+        "    return count * 100 + c.a",
+        "}",
+    ]
+);
+
+fn failing(n: string, extra: string[]): string {
+    return src(
+        [
+            "var count = 0",
+            "fn zero(): int = 0",
+            "fn fail(): int {",
+            "    panic(\"no\")",
+            "}",
+            "fn spin(): int {",
+            "    var i = 0",
+            "    while (i < 100000000) {",
+            "        i += 1",
+            "    }",
+            "    return i",
+            "}",
+            "class C {",
+            "    var a: int",
+            "    var n: int = " + n,
+            "}",
+            "var c = C { a = 1, n = 1 }",
+            "pub fn bump(): int {",
+            "    count += 1",
+            "    c.a += 1",
+            "    return count * 100 + c.a * 10 + c.n",
+            "}",
+        ]
+            + extra
+    );
+}
+
+
+@Test
+fn aDefaultThatDividesByZeroLeavesTheOldVersionStanding(): void {
+    let first = src(
+        [
+            "var count = 0",
+            "class C {",
+            "    var a: int",
+            "}",
+            "var c = C { a = 1 }",
+            "pub fn bump(): int {",
+            "    count += 1",
+            "    c.a += 1",
+            "    return count * 100 + c.a",
+            "}",
+        ]
+    );
+    let bad = failing("1 / zero()", []);
+    let vm = vmOf();
+    let inst = started(vm, first);
+    assertEq(num(inst, "bump"), 102);
+    let r = reloaded(vm, inst, bad);
+    assertTrue(!r.applied, "not applied");
+    match (r.result) {
+        .Panic(p) => assertTrue(p.message.length() > 0, "a panic"),
+        _ => assertTrue(false, "a panic"),
+    }
+    assertEq(r.report.carried.length(), 0);
+    // the old version answers, with the old values, its counter where it was
+    assertEq(num(inst, "bump"), 203);
+    assertEq(num(inst, "bump"), 304);
+    // a later, correct reload works
+    let r2 = reloaded(vm, inst, failing("4", []));
+    assertTrue(r2.applied, "applied");
+    assertTrue(ran(r2));
+    assertEq(r2.report.carried, ["count", "c"]);
+    assertEq(num(inst, "bump"), 4 * 100 + 5 * 10 + 4);
+}
+
+@Test
+fn aDefaultThatPanicsLeavesTheOldVersionStanding(): void {
+    let first = src(
+        [
+            "var count = 0",
+            "class C {",
+            "    var a: int",
+            "}",
+            "var c = C { a = 1 }",
+            "pub fn bump(): int {",
+            "    count += 1",
+            "    c.a += 1",
+            "    return count * 100 + c.a",
+            "}",
+        ]
+    );
+    let vm = vmOf();
+    let inst = started(vm, first);
+    assertEq(num(inst, "bump"), 102);
+    let r = reloaded(vm, inst, failing("fail()", []));
+    assertTrue(!r.applied, "not applied");
+    match (r.result) {
+        .Panic(p) => assertEq(p.message, "no"),
+        _ => assertTrue(false, "a panic"),
+    }
+    assertEq(num(inst, "bump"), 203);
+    let r2 = reloaded(vm, inst, failing("4", []));
+    assertTrue(r2.applied, "applied");
+    assertEq(num(inst, "bump"), 3 * 100 + 4 * 10 + 4);
+}
+
+@Test
+fn aDefaultThatRunsOutOfBudgetLeavesTheOldVersionStanding(): void {
+    let first = src(
+        [
+            "var count = 0",
+            "class C {",
+            "    var a: int",
+            "}",
+            "var c = C { a = 1 }",
+            "pub fn bump(): int {",
+            "    count += 1",
+            "    c.a += 1",
+            "    return count * 100 + c.a",
+            "}",
+        ]
+    );
+    let vm = vmOf();
+    let inst = started(vm, first);
+    assertEq(num(inst, "bump"), 102);
+    let r = reloaded(vm, inst, failing("spin()", []), Budget { fuel = 1000 });
+    assertTrue(!r.applied, "not applied");
+    match (r.result) {
+        .Suspended => { }
+        _ => assertTrue(false, "the budget ended it"),
+    }
+    assertEq(num(inst, "bump"), 203);
+    let r2 = reloaded(vm, inst, failing("4", []));
+    assertTrue(r2.applied, "applied");
+    assertEq(num(inst, "bump"), 3 * 100 + 4 * 10 + 4);
+}
+
+@Test
+fn noObjectIsHalfRebuiltWhereALaterOneFails(): void {
+    // the first object's type only reorders its fields, the second's default fails: if the first
+    // were rebuilt, the old code would read its fields from the wrong slots
+    let vm = vmOf();
+    let first = src(
+        [
+            "class C {",
+            "    var a: int",
+            "    var b: int",
+            "}",
+            "class D {",
+            "    var d: int",
+            "}",
+            "var x = C { a = 1, b = 2 }",
+            "var y = D { d = 3 }",
+            "pub fn sum(): int = x.a * 100 + x.b * 10 + y.d",
+        ]
+    );
+    let inst = started(vm, first);
+    let next = src(
+        [
+            "fn zero(): int = 0",
+            "class C {",
+            "    var b: int",
+            "    var a: int",
+            "}",
+            "class D {",
+            "    var d: int",
+            "    var m: int = 1 / zero()",
+            "}",
+            "var x = C { a = 1, b = 2 }",
+            "var y = D { d = 3 }",
+            "pub fn sum(): int = x.a * 100 + x.b * 10 + y.d",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(!r.applied, "not applied");
+    assertEq(num(inst, "sum"), 123);
+}
+
+// a struct is always an object of its own, one reference slot wherever it lies: a tuple, an optional
+// and a list hold it by that reference, so a holder keeps its layout whatever the struct's does
+
+let pOld: string = "struct P {\n    x: int\n}\n";
+
+let pNew: string = "struct P {\n    x: int\n    y: int = 2\n}\n";
+
+fn inlineForm(decls: string[], newDecls: string[], reads: string[], yRead: string): Reloaded {
+    let vm = vmOf();
+    let inst = started(vm, pOld + src(decls + reads));
+    let r = reloaded(vm, inst, pNew + src(newDecls + reads + [yRead]));
+    assertEq(r.report.rebuilt, ["P"]);
+    assertEq(r.report.reset.length(), 0);
+    assertEq(num(inst, "x"), 1);
+    assertEq(num(inst, "y"), 2);
+    assertEq(num(inst, "n"), 5);
+    return r;
+}
+
+@Test
+fn aStructInATupleGlobalIsRebuiltWhereItLies(): void {
+    let r = inlineForm(
+        ["var t: (P, int) = (P { x = 1 }, 5)"],
+        ["var t: (P, int) = (P { x = 0 }, 0)"],
+        ["pub fn x(): int = t.0.x", "pub fn n(): int = t.1"],
+        "pub fn y(): int = t.0.y"
+    );
+    assertEq(r.report.carried, ["t"]);
+}
+
+@Test
+fn aStructInAnOptionalTupleIsRebuiltWhereItLies(): void {
+    let r = inlineForm(
+        ["var t: ?(P, int) = (P { x = 1 }, 5)"],
+        ["var t: ?(P, int) = null"],
+        ["pub fn x(): int = (t?.0)?.x ?? -1", "pub fn n(): int = t?.1 ?? -1"],
+        "pub fn y(): int = (t?.0)?.y ?? -1"
+    );
+    assertEq(r.report.carried, ["t"]);
+}
+
+@Test
+fn aStructInAListOfTuplesIsRebuiltWhereItLies(): void {
+    let r = inlineForm(
+        ["var ts: (P, int)[] = [(P { x = 1 }, 5)]"],
+        ["var ts: (P, int)[] = []"],
+        ["pub fn x(): int = ts[0].0.x", "pub fn n(): int = ts[0].1"],
+        "pub fn y(): int = ts[0].0.y"
+    );
+    assertEq(r.report.carried, ["ts"]);
+}
+
+@Test
+fn aStructInATupleFieldOfAnObjectIsRebuiltWhereItLies(): void {
+    let r = inlineForm(
+        ["class H {", "    var t: (int, P)", "}", "var h = H { t = (5, P { x = 1 }) }"],
+        ["class H {", "    var t: (int, P)", "}", "var h = H { t = (0, P { x = 0 }) }"],
+        ["pub fn x(): int = h.t.1.x", "pub fn n(): int = h.t.0"],
+        "pub fn y(): int = h.t.1.y"
+    );
+    assertEq(r.report.carried, ["h"]);
+}
+
+@Test
+fn aStructInAnOptionalFieldAndInAStructIsRebuiltToo(): void {
+    let r = inlineForm(
+        ["struct W {", "    p: ?P", "    k: int", "}", "var w = W { p = P { x = 1 }, k = 5 }"],
+        ["struct W {", "    p: ?P", "    k: int", "}", "var w = W { p = null, k = 0 }"],
+        ["pub fn x(): int = w.p?.x ?? -1", "pub fn n(): int = w.k"],
+        "pub fn y(): int = w.p?.y ?? -1"
+    );
+    assertEq(r.report.carried, ["w"]);
+    assertEq(r.report.rebuilt, ["P"]);
+}
+
+let eVariants: string = "pub fn which(): int = match (e) {\n    .A { x } => x,\n    .B => -1,\n    _ => -2,\n}\n";
+
+@Test
+fn aVariantAddedToAnEnumWithPayloadsKeepsTheValue(): void {
+    let vm = vmOf();
+    let tail = "var e: E = E.A { x = 7 }\nvar f: E = E.B\npub fn whichF(): int = match (f) {\n    .A { x } => x,\n    .B => -1,\n    _ => -2,\n}\n";
+    let inst = started(vm, "enum E {\n    A { x: int },\n    B,\n}\n" + tail + eVariants);
+    assertEq(num(inst, "which"), 7);
+    // in the middle and at the end: the tags move, the values do not
+    let r = reloaded(
+        vm,
+        inst,
+        "enum E {\n    Z { q: int },\n    A { x: int },\n    B,\n    C { c: int },\n}\n"
+            + tail
+            + eVariants
+    );
+    assertEq(r.report.carried, ["e", "f"]);
+    assertEq(r.report.rebuilt, ["E"]);
+    assertEq(num(inst, "which"), 7);
+    assertEq(num(inst, "whichF"), -1);
+}
+
+@Test
+fn aPayloadEnumValueMatchesItsOwnVariantAfterTheVariantsAreReordered(): void {
+    let vm = vmOf();
+    let tail = "var e: E = E.B { y = 4 }\npub fn which(): int = match (e) {\n    .A { x } => x,\n    .B { y } => 100 + y,\n    .C => -1,\n}\n";
+    let inst = started(vm, "enum E {\n    A { x: int },\n    B { y: int },\n    C,\n}\n" + tail);
+    assertEq(num(inst, "which"), 104);
+    let r = reloaded(vm, inst, "enum E {\n    C,\n    B { y: int },\n    A { x: int },\n}\n" + tail);
+    assertEq(r.report.carried, ["e"]);
+    assertEq(num(inst, "which"), 104);
+}
+
+@Test
+fn aFieldAddedToAVariantWithADefaultKeepsTheOthers(): void {
+    let vm = vmOf();
+    let first = "enum E {\n    A { x: int },\n    B,\n}\nvar e: E = E.A { x = 7 }\n";
+    let reads = "pub fn x(): int = match (e) {\n    .A { x, y } => x,\n    _ => -1,\n}\n";
+    let inst = started(vm, first + "pub fn x(): int = match (e) {\n    .A { x } => x,\n    _ => -1,\n}\n");
+    let next = "enum E {\n    A { x: int, y: int = 3 },\n    B,\n}\nvar e: E = E.A { x = 0, y = 0 }\n"
+        + "pub fn x(): int = match (e) {\n    .A { x } => x,\n    _ => -1,\n}\n"
+        + "pub fn y(): int = match (e) {\n    .A { y } => y,\n    _ => -1,\n}\n";
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["e"]);
+    assertEq(r.report.rebuilt, ["E.A"]);
+    assertEq(num(inst, "x"), 7);
+    assertEq(num(inst, "y"), 3);
+}
+
+@Test
+fn aVariantRemovedWhileAValueHoldsItResetsTheBinding(): void {
+    let vm = vmOf();
+    let tail = "pub fn which(): int = match (e) {\n    .A { x } => x,\n    _ => -1,\n}\n";
+    let first = "enum E {\n    A { x: int },\n    B { y: int },\n}\nvar e: E = E.B { y = 2 }\nvar g: E = E.A { x = 8 }\npub fn gx(): int = match (g) {\n    .A { x } => x,\n    _ => -1,\n}\n";
+    let inst = started(vm, first + tail);
+    let next = "enum E {\n    A { x: int },\n}\nvar e: E = E.A { x = 5 }\nvar g: E = E.A { x = 0 }\npub fn gx(): int = match (g) {\n    .A { x } => x,\n}\n"
+        + tail;
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset, ["e"]);
+    assertEq(r.report.carried, ["g"]);
+    assertEq(num(inst, "which"), 5);
+    assertEq(num(inst, "gx"), 8);
+}
+
+let modeReads: string = "pub fn which(): int = match (m) {\n    .Off => 0,\n    .On => 1,\n    _ => 2,\n}\npub fn other(): int = n\n";
+
+@Test
+fn aVariantAppendedToAnEnumWithoutPayloadsKeepsTheValues(): void {
+    let vm = vmOf();
+    let decls = "var m = Mode.On\nvar ms: Mode[] = [Mode.On, Mode.Off]\nvar n = 5\n";
+    let inst = started(vm, "enum Mode {\n    Off,\n    On,\n}\n" + decls + modeReads);
+    assertEq(num(inst, "which"), 1);
+    let r = reloaded(
+        vm,
+        inst,
+        "enum Mode {\n    Off,\n    On,\n    Auto,\n}\n" + decls + modeReads
+    );
+    assertEq(r.report.carried, ["m", "ms", "n"]);
+    assertEq(r.report.reset.length(), 0);
+    assertEq(r.report.rebuilt, ["Mode"]);
+    assertEq(num(inst, "which"), 1);
+}
+
+@Test
+fn anEnumWithoutPayloadsThatLostAVariantIsReset(): void {
+    let vm = vmOf();
+    let decls = "var m = Mode.On\nvar n = 5\n";
+    let inst = started(vm, "enum Mode {\n    Off,\n    On,\n    Auto,\n}\n" + decls + modeReads);
+    let r = reloaded(vm, inst, "enum Mode {\n    Off,\n    Auto,\n}\n" + decls.replace("On", "Off") + modeReads.replace(".On => 1,\n", ""));
+    assertEq(r.report.reset, ["m"]);
+    assertEq(r.report.carried, ["n"]);
+}
+
+@Test
+fn aVariantInsertedBeforeTheOldOnesResetsTheBindingsOfAnEnumWithoutPayloads(): void {
+    let vm = vmOf();
+    let decls = "var m = Mode.On\nvar n = 5\n";
+    let inst = started(vm, "enum Mode {\n    Off,\n    On,\n}\n" + decls + modeReads);
+    let r = reloaded(vm, inst, "enum Mode {\n    Off,\n    Auto,\n    On,\n}\n" + decls + modeReads);
+    assertEq(r.report.reset, ["m"]);
+    assertEq(r.report.carried, ["n"]);
+    assertEq(num(inst, "which"), 1);
+}
+
+@Test
+fn aGenericInstanceOfATypeThatGainedAFieldIsCarried(): void {
+    let vm = vmOf();
+    let tail = "struct Box<T> {\n    v: T\n}\nvar b: Box<P> = Box { v = P { x = 1 } }\npub fn x(): int = b.v.x\n";
+    let inst = started(vm, pOld + tail);
+    let r = reloaded(vm, inst, pNew + tail + "pub fn y(): int = b.v.y\n");
+    assertEq(r.report.carried, ["b"]);
+    assertEq(r.report.rebuilt, ["P"]);
+    assertEq(num(inst, "x"), 1);
+    assertEq(num(inst, "y"), 2);
+}
+
+@Test
+fn aClassHoldingAnObjectOfARebuiltClassIsCarriedAndTheInnerOneRebuilt(): void {
+    let vm = vmOf();
+    let a = "class A {\n    var b: B\n    var k: int\n}\n";
+    let reads = "pub fn n(): int = x.b.n\npub fn k(): int = x.k\n";
+    let inst = started(
+        vm,
+        "class B {\n    var n: int\n}\n"
+            + a
+            + "var x = A { b = B { n = 3 }, k = 4 }\n"
+            + reads
+    );
+    let next = "class B {\n    var n: int\n    var m: int = 9\n}\n"
+        + a
+        + "var x = A { b = B { n = 0, m = 0 }, k = 0 }\n"
+        + reads
+        + "pub fn m(): int = x.b.m\n";
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["x"]);
+    assertEq(r.report.rebuilt, ["B"]);
+    assertEq(num(inst, "n"), 3);
+    assertEq(num(inst, "k"), 4);
+    assertEq(num(inst, "m"), 9);
+}
+
+@Test
+fn aClassHoldingAnObjectThatCannotBeRebuiltIsResetToo(): void {
+    let vm = vmOf();
+    let a = "class A {\n    var b: B\n    var k: int\n}\n";
+    let inst = started(
+        vm,
+        "class B {\n    var n: int\n}\n" + a + "var x = A { b = B { n = 3 }, k = 4 }\nvar z = 1\npub fn n(): int = x.b.n\n"
+    );
+    let next = "class B {\n    var n: int\n    var m: int\n}\n"
+        + a
+        + "var x = A { b = B { n = 8, m = 0 }, k = 0 }\nvar z = 1\npub fn n(): int = x.b.n\n";
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset, ["x"]);
+    assertEq(r.report.carried, ["z"]);
+    assertEq(num(inst, "n"), 8);
+}
+
+@Test
+fn anObjectOfARebuiltTypeBehindAnyAndBehindAnInterfaceIsRebuilt(): void {
+    let vm = vmOf();
+    let first = src(
+        [
+            "interface Shape {",
+            "    fn area(): int",
+            "}",
+            "struct Sq :: [Shape] {",
+            "    side: int",
+            "    fn area(): int = this.side * this.side",
+            "}",
+            "var any: Any = Sq { side = 3 }",
+            "var shape: Shape = Sq { side = 4 }",
+            "pub fn area(): int = shape.area()",
+        ]
+    );
+    let inst = started(vm, first);
+    assertEq(num(inst, "area"), 16);
+    let next = src(
+        [
+            "interface Shape {",
+            "    fn area(): int",
+            "}",
+            "struct Sq :: [Shape] {",
+            "    side: int",
+            "    scale: int = 2",
+            "    fn area(): int = this.side * this.side * this.scale",
+            "}",
+            "var any: Any = Sq { side = 0, scale = 0 }",
+            "var shape: Shape = Sq { side = 0, scale = 0 }",
+            "pub fn area(): int = shape.area()",
+            "pub fn anyArea(): int {",
+            "    let q = any",
+            "    if (q is Sq) {",
+            "        return q.area() * 10 + q.scale",
+            "    }",
+            "    return -1",
+            "}",
+            "pub fn isShape(): bool = any is Shape",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["any", "shape"]);
+    assertEq(r.report.rebuilt, ["Sq"]);
+    assertEq(num(inst, "area"), 32);
+    assertEq(num(inst, "anyArea"), 182);
+}

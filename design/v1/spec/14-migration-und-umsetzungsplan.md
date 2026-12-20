@@ -3807,6 +3807,22 @@ gehört seinem Modul; nach einem Reload zeigen alle übernommenen Objekte auf De
 Reihenfolge: a vor b vor c; d und e nach c; f nach e. Austrittskriterium: ein Mod lädt neu und behält
 Zustand; die Reload-Testsuite läuft in der CI.
 
+**S9a ✔, S9b ✔ (2026-12-20).** Die Tabelle trägt zusätzlich je Typ seine Art (`struct`, `class`, `enum`,
+`variant`) und je Instanz eines generischen Typs einen eigenen Eintrag unter ihrem Typtext; der Vergleich
+steht in `src/vm/reload.lyr` (`planReload`, `reportOf`, `reportText`).
+
+## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
+
+- **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am
+  Frontend (Geschwindigkeit), am Formatter und am Checker, von der die Entwicklung selbst viel hat; ein
+  Wechsel je Release von Lyric kostet jedes Mal Formatierung, CI und den Abgleich der Spec.
+- **Bis 5.2 erscheint** nennen `lyric.toml`, `lyric5.pin` und die CI weiter 5.0.2. Lokal wird mit dem
+  neuesten stabilen Release gebaut und getestet (5.1.1 am 2026-12-20; es baut den Baum ohne Änderung, sein
+  Formatter will 12 Dateien anders). Der Baum wird einmal umgestellt, auf 5.2, nicht dazwischen.
+- **SIMD und Rohkomponenten (Unmanaged) kommen mit Lyric 5.3.** Ob und wo Compiler und VM sie nutzen,
+  klärt eine Analyse spätestens mit 5.3; sie darf nach 1.0 liegen und ist kein Teil eines Meilensteins
+  davor.
+
 ## Uhren aus der Runde „Script-Charakter" (2026-11-18, neu gestellt 2026-12-10)
 
 Bereich 15 entschied am 2026-11-18 fünf Punkte und stellte sie auf S10 (C5, C4, C2), S11 (C1) und

@@ -562,6 +562,10 @@ VM's call path, S7k measurement point 3.
   lyric#667. Cold start of `println("hi")`, debug build: 0.41 s, as before SC0h (31 runs of each build in turn).
 - **Lyric 5.0.2** (2026-12-14): the newest stable release; `lyric.toml` and `lyric5.pin` name it, nothing
   to port from 5.0.1.
+- **Toolchain until 1.0** (decided 2026-12-20, design 14): the tree moves once, to **Lyric 5.2** when it is
+  released, and stays there until Lyric-Script 1.0; until then the pin and the CI stay at 5.0.2, and local
+  work builds and tests with the newest stable release (5.1.1). What SIMD and raw components (Lyric 5.3)
+  give the compiler and the VM is an analysis for 5.3 or after 1.0.
 - Next: **S9**, hot reload. SC was the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
   `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
   literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own

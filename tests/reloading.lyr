@@ -1,0 +1,682 @@
+// A reload through the host's VM (S9c; Script 01 S7a–d): a new source takes the place of the running
+// one — its `var`s of the same name and type keep their values, its `let`s are computed again, its
+// top-level statements run again; the tasks of the old version end with `Cancelled` and their
+// `defer`s run on the old code; what the host kept of it is gone. A source that does not compile
+// changes nothing.
+import std.fs { createDir, removeAll, tempDir, writeText };
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { LoadError, Vm, vmOf };
+import lyric_script.vm.interp { Budget, Instance, InstanceMisuse, Reloaded };
+import lyric_script.vm.value { Callback, Value };
+
+// what the host's functions of the scripts count and keep
+class Probe {
+    var ticks: int = 0,
+    var notes: int = 0,
+    var kept: ?Callback = null,
+}
+
+fn probeVm(p: Probe): Vm {
+    let vm = vmOf();
+    try! vm.host("probe", "fn tick(): int\nfn note(): void\nfn keepIt(f: fn(int) -> int): void\n");
+    try! vm.implement(
+        "probe",
+        "tick",
+        (_, _args) => {
+            p.ticks += 1;
+            Value.Int(p.ticks)
+        }
+    );
+    try! vm.implement(
+        "probe",
+        "note",
+        (_, _args) => {
+            p.notes += 1;
+            Value.Void
+        }
+    );
+    try! vm.implement(
+        "probe",
+        "keepIt",
+        (caller, args) => {
+            match (args[0]) {
+                .Callback(cb) => {
+                    try! caller.keep(cb);
+                    p.kept = cb;
+                }
+                _ => { }
+            }
+            Value.Void
+        }
+    );
+    return vm;
+}
+
+fn src(lines: string[]): string {
+    return lines.join("\n") + "\n";
+}
+
+fn started(vm: Vm, source: string, allow: string[] = []): Instance {
+    let inst = try! vm.load("t.lyrs", source, allow);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn reloaded(vm: Vm, inst: Instance, source: string, budget: Budget = Budget { }): Reloaded {
+    return try! vm.reload(inst, "t.lyrs", source, budget);
+}
+
+fn num(inst: Instance, name: string): int {
+    return match (try! inst.call(name, [], Budget { })) {
+        .Ok(.Int(i)) => i,
+        _ => -999999,
+    };
+}
+
+fn flt(inst: Instance, name: string): float {
+    return match (try! inst.call(name, [], Budget { })) {
+        .Ok(.Float(f)) => f,
+        _ => -999999.0,
+    };
+}
+
+fn ran(r: Reloaded): bool {
+    return match (r.result) {
+        .Ok(_) => true,
+        _ => false,
+    };
+}
+
+// why a reload was refused: the host's mistake, or the load
+fn refusal(vm: Vm, inst: Instance, source: string): string {
+    try {
+        vm.reload(inst, "t.lyrs", source, Budget { });
+    } catch (e: InstanceMisuse) {
+        return e.message();
+    } catch (e: LoadError) {
+        return f"load: {e.message()}";
+    }
+    return "taken";
+}
+
+let counter: string = src(
+    [
+        "var count = 0",
+        "pub fn bump(): int {",
+        "    count += 1",
+        "    return count",
+        "}",
+    ]
+);
+
+@Test
+fn aCounterSurvivesAReload(): void {
+    let vm = vmOf();
+    let inst = started(vm, counter);
+    assertEq(num(inst, "bump"), 1);
+    assertEq(num(inst, "bump"), 2);
+    let r = reloaded(vm, inst, counter);
+    assertTrue(ran(r));
+    assertEq(r.report.carried, ["count"]);
+    assertEq(r.report.reset.length(), 0);
+    assertEq(r.abandoned, 0);
+    assertEq(num(inst, "bump"), 3);
+}
+
+@Test
+fn aLetIsComputedAgain(): void {
+    let vm = vmOf();
+    let inst = started(vm, "let limit = 10\npub fn get(): int = limit\n");
+    assertEq(num(inst, "get"), 10);
+    let r = reloaded(vm, inst, "let limit = 20\npub fn get(): int = limit\n");
+    assertEq(r.report.recomputed, ["limit"]);
+    assertEq(num(inst, "get"), 20);
+}
+
+@Test
+fn theTopLevelStatementsRunAgain(): void {
+    let p = Probe { };
+    let vm = probeVm(p);
+    let source = src(
+        [
+            "import host.probe { note }",
+            "var log: string[] = []",
+            "note()",
+            "log.push(\"x\")",
+            "pub fn size(): int = log.length()",
+        ]
+    );
+    let inst = started(vm, source);
+    assertEq(p.notes, 1);
+    assertEq(num(inst, "size"), 1);
+    let r = reloaded(vm, inst, source);
+    assertEq(r.report.carried, ["log"]);
+    assertEq(p.notes, 2);
+    assertEq(num(inst, "size"), 2);
+}
+
+@Test
+fn aCarriedVarsInitializerDoesNotRunAgain(): void {
+    let p = Probe { };
+    let vm = probeVm(p);
+    let source = "import host.probe { tick }\nvar start = tick()\npub fn get(): int = start\n";
+    let inst = started(vm, source);
+    assertEq(p.ticks, 1);
+    let r = reloaded(vm, inst, source);
+    assertEq(r.report.carried, ["start"]);
+    assertEq(p.ticks, 1);
+    assertEq(num(inst, "get"), 1);
+}
+
+@Test
+fn aVarWhoseTypeChangedStartsOverWithItsNewInitializer(): void {
+    let vm = vmOf();
+    let inst = started(vm, "var level = 3\npub fn get(): int = level\n");
+    let r = reloaded(vm, inst, "var level: float = 1.5\npub fn get(): float = level\n");
+    assertEq(r.report.reset, ["level"]);
+    assertEq(r.report.carried.length(), 0);
+    assertEq(flt(inst, "get"), 1.5);
+}
+
+@Test
+fn aLaterStatementAndALetSeeTheCarriedValue(): void {
+    let vm = vmOf();
+    let inst = started(vm, "var n = 5\npub fn bump(): int {\n    n += 1\n    return n\n}\n");
+    assertEq(num(inst, "bump"), 6);
+    let next = src(
+        [
+            "var n = 5",
+            "let doubled = n * 2",
+            "var copy = 0",
+            "copy = n",
+            "pub fn d(): int = doubled",
+            "pub fn c(): int = copy",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["n"]);
+    assertEq(r.report.recomputed, ["doubled", "copy"]);
+    assertEq(num(inst, "d"), 12);
+    assertEq(num(inst, "c"), 6);
+}
+
+@Test
+fn aDeclarationOfSeveralNamesIsCarriedAsAWhole(): void {
+    let p = Probe { };
+    let vm = probeVm(p);
+    let source = src(
+        [
+            "import host.probe { tick }",
+            "fn pair(): (int, string) {",
+            "    tick()",
+            "    return (1, \"a\")",
+            "}",
+            "var (a, b) = pair()",
+            "pub fn bump(): int {",
+            "    a += 1",
+            "    return a",
+            "}",
+        ]
+    );
+    let inst = started(vm, source);
+    assertEq(num(inst, "bump"), 2);
+    let r = reloaded(vm, inst, source);
+    assertEq(r.report.carried, ["a", "b"]);
+    assertEq(p.ticks, 1);
+    assertEq(num(inst, "bump"), 3);
+    // only `b` changes its type: `a` is computed again with it
+    let changed = src(
+        [
+            "import host.probe { tick }",
+            "fn pair(): (int, float) {",
+            "    tick()",
+            "    return (1, 2.5)",
+            "}",
+            "var (a, b) = pair()",
+            "pub fn bump(): int {",
+            "    a += 1",
+            "    return a",
+            "}",
+        ]
+    );
+    let r2 = reloaded(vm, inst, changed);
+    assertEq(r2.report.recomputed, ["a"]);
+    assertEq(r2.report.reset, ["b"]);
+    assertEq(p.ticks, 2);
+    assertEq(num(inst, "bump"), 2);
+}
+
+let shapes: string = src(
+    [
+        "struct Item {",
+        "    name: string",
+        "    qty: int",
+        "}",
+        "class Node {",
+        "    var v: int",
+        "}",
+        "struct Pair<A, B> {",
+        "    a: A",
+        "    b: B",
+        "}",
+        "var items: Item[] = []",
+        "var stock = Map<string, int>.new()",
+        "var node: ?Node = null",
+        "var pair: Pair<int, string> = Pair { a = 1, b = \"x\" }",
+        "var nested: Pair<int, Pair<int, string>> = Pair { a = 2, b = Pair { a = 3, b = \"y\" } }",
+        "pub fn setup() {",
+        "    items.push(Item { name = \"a\", qty = 4 })",
+        "    stock[\"k\"] = 5",
+        "    node = Node { v = 7 }",
+        "}",
+    ]
+);
+
+@Test
+fn valuesOfTheScriptsOwnTypesAreCarriedAndUsableByTheNewCode(): void {
+    let vm = vmOf();
+    let inst = started(vm, shapes);
+    try! inst.call("setup", [], Budget { });
+    // the same declarations, other functions: the new code reads and writes what was carried
+    let next = shapes
+        + src(
+            [
+                "pub fn total(): int {",
+                "    let first = items[0]",
+                "    return first.qty + (stock[\"k\"] ?? 0) + (node?.v ?? 0)",
+                "}",
+                "pub fn change(): int {",
+                "    items.push(Item { name = \"b\", qty = 10 })",
+                "    stock[\"z\"] = 1",
+                "    if (let n = node) {",
+                "        n.v = 8",
+                "    }",
+                "    pair = Pair { a = pair.a + 1, b = pair.b }",
+                "    nested = Pair { a = nested.a, b = Pair { a = nested.b.a + 1, b = nested.b.b } }",
+                "    return items.length() + stock.length() + (node?.v ?? 0)",
+                "}",
+                "pub fn texts(): string = pair.b + nested.b.b + f\"{pair.a}{nested.a}{nested.b.a}\"",
+            ]
+        );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.reset.length(), 0);
+    assertEq(r.report.carried, ["items", "stock", "node", "pair", "nested"]);
+    assertEq(num(inst, "total"), 16);
+    // two items, two keys, the node's 8
+    assertEq(num(inst, "change"), 12);
+    assertEq(num(inst, "total"), 4 + 5 + 8);
+    match (try! inst.call("texts", [], Budget { })) {
+        .Ok(.Str(s)) => assertEq(s, "xy224"),
+        _ => assertTrue(false, "texts"),
+    }
+}
+
+@Test
+fn aVarOfAStructThatGainedAFieldIsResetUntilItIsRebuilt(): void {
+    let vm = vmOf();
+    let inst = started(vm, "struct P {\n    x: int\n}\nvar p = P { x = 1 }\npub fn x(): int = p.x\n");
+    let next = src(
+        [
+            "struct P {",
+            "    x: int",
+            "    y: int = 2",
+            "}",
+            "var p = P { x = 3 }",
+            "pub fn x(): int = p.x",
+            "pub fn y(): int = p.y",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.rebuilt, ["P"]);
+    assertEq(r.report.reset, ["p"]);
+    assertEq(num(inst, "x"), 3);
+    assertEq(num(inst, "y"), 2);
+}
+
+@Test
+fn aVarHoldingAClosureIsReset(): void {
+    let vm = vmOf();
+    let source = src(
+        [
+            "fn plus(x: int): int = x + 1",
+            "var f: fn(int) -> int = plus",
+            "pub fn run(): int = f(1)",
+        ]
+    );
+    let inst = started(vm, source);
+    assertEq(num(inst, "run"), 2);
+    let r = reloaded(vm, inst, source);
+    assertEq(r.report.reset, ["f"]);
+    assertEq(r.report.carried.length(), 0);
+    assertEq(num(inst, "run"), 2);
+}
+
+@Test
+fn aClosureInsideAnObjectResetsTheBindingThatHoldsIt(): void {
+    let vm = vmOf();
+    let source = src(
+        [
+            "class Hook {",
+            "    var f: fn(int) -> int",
+            "}",
+            "var hook = Hook { f = (x: int): int => x * 3 }",
+            "var other = 4",
+            "pub fn run(): int = hook.f(other)",
+        ]
+    );
+    let inst = started(vm, source);
+    let r = reloaded(vm, inst, source);
+    assertEq(r.report.reset, ["hook"]);
+    assertEq(r.report.carried, ["other"]);
+    assertEq(num(inst, "run"), 12);
+}
+
+let parked: string = src(
+    [
+        "var count = 0",
+        "var started = 0",
+        "var ended = 0",
+        "let ch = Channel<int>.new(1)",
+        "spawnDetached {",
+        "    started += 1",
+        "    defer {",
+        "        ended += 1",
+        "    }",
+        "    ch.recv()",
+        "}",
+        "yieldNow()",
+        "pub fn bump(): int {",
+        "    count += 1",
+        "    return count",
+        "}",
+        "pub fn started(): int = started",
+        "pub fn ended(): int = ended",
+        "pub fn wake() {",
+        "    ch.send(1)",
+        "    yieldNow()",
+        "}",
+    ]
+);
+
+@Test
+fn aTaskParkedOnAChannelIsCancelledAndItsDeferRunsOnTheOldCode(): void {
+    let vm = vmOf();
+    let inst = started(vm, parked);
+    assertEq(num(inst, "started"), 1);
+    assertEq(num(inst, "ended"), 0);
+    assertEq(num(inst, "bump"), 1);
+    let r = reloaded(vm, inst, parked);
+    assertTrue(ran(r));
+    assertEq(r.abandoned, 0);
+    // the defer wrote to the carried `ended`; the new top level started its own task
+    assertEq(r.report.carried, ["count", "started", "ended"]);
+    assertEq(num(inst, "ended"), 1);
+    assertEq(num(inst, "started"), 2);
+    assertEq(num(inst, "bump"), 2);
+    // the new task waits on the new channel
+    try! inst.call("wake", [], Budget { });
+    assertEq(num(inst, "ended"), 2);
+}
+
+@Test
+fn aTaskThatNeverGivesWayIsAbandonedAndTheReloadCompletes(): void {
+    let vm = vmOf();
+    let source = src(
+        [
+            "var spins = 0",
+            "let ch = Channel<int>.new(1)",
+            "spawnDetached {",
+            "    try {",
+            "        ch.recv()",
+            "    } catch (e: Cancelled) { }",
+            "    while (true) {",
+            "        spins += 1",
+            "    }",
+            "}",
+            "yieldNow()",
+            "pub fn answer(): int = 42",
+        ]
+    );
+    let inst = started(vm, source);
+    let r = reloaded(vm, inst, source, Budget { fuel = 2000 });
+    assertEq(r.abandoned, 1);
+    assertTrue(ran(r));
+    assertEq(r.report.carried, ["spins"]);
+    assertEq(num(inst, "answer"), 42);
+}
+
+let waiting: string = src(
+    [
+        "var done = 0",
+        "var count = 0",
+        "let ch = Channel<int>.new(1)",
+        "spawnDetached {",
+        "    done = ch.recv() ?? 0",
+        "}",
+        "yieldNow()",
+        "pub fn bump(): int {",
+        "    count += 1",
+        "    return count",
+        "}",
+        "pub fn wake() {",
+        "    ch.send(5)",
+        "    yieldNow()",
+        "}",
+        "pub fn done(): int = done",
+    ]
+);
+
+@Test
+fn aCompileErrorLeavesEverythingAsItWas(): void {
+    let vm = vmOf();
+    let inst = started(vm, waiting);
+    assertEq(num(inst, "bump"), 1);
+    let said = refusal(vm, inst, "var count = 0\nfn broken(): int = \"x\"\n");
+    assertTrue(said.startsWith("load: t.lyrs:2:"), said);
+    assertEq(num(inst, "bump"), 2);
+    // the parked task is alive: it can still be woken, and it finishes
+    assertEq(num(inst, "done"), 0);
+    try! inst.call("wake", [], Budget { });
+    assertEq(num(inst, "done"), 5);
+}
+
+@Test
+fn aNewVersionThatNeedsARightTheInstanceLacksIsRefused(): void {
+    let vm = vmOf();
+    let inst = started(vm, waiting);
+    assertEq(num(inst, "bump"), 1);
+    let next = "import std.fs { exists }\nvar count = 0\npub fn there(): bool = exists(\"/a\")\n";
+    let said = refusal(vm, inst, next);
+    assertEq(said, "load: the script asks for rights it was not given: file");
+    assertEq(num(inst, "bump"), 2);
+    try! inst.call("wake", [], Budget { });
+    assertEq(num(inst, "done"), 5);
+    // given the right, the same source reloads
+    let granted = started(vm, waiting, ["file"]);
+    assertTrue(ran(reloaded(vm, granted, next)));
+}
+
+@Test
+fn aReloadInAWrongStateIsRefusedAndChangesNothing(): void {
+    let vm = vmOf();
+    // before `init`
+    let fresh = try! vm.load("t.lyrs", counter);
+    assertEq(refusal(vm, fresh, counter), "reload on an instance that is not initialised");
+    try! fresh.init(Budget { });
+    assertEq(num(fresh, "bump"), 1);
+    // while a call is halted
+    let busy = try! vm.load(
+        "t.lyrs",
+        "var i = 0\nwhile (i < 100000) {\n    i += 1\n}\npub fn one(): int = 1\n"
+    );
+    match (try! busy.init(Budget { fuel = 50 })) {
+        .Suspended => { }
+        _ => assertTrue(false, "it was not halted"),
+    }
+    assertEq(refusal(vm, busy, counter), "reload on an instance that is suspended");
+    match (try! busy.resume(Budget { })) {
+        .Ok(_) => { }
+        _ => assertTrue(false, "it did not go on"),
+    }
+    assertEq(num(busy, "one"), 1);
+    // after `abort`
+    let gone = started(vm, counter);
+    try! gone.abort();
+    assertEq(refusal(vm, gone, counter), "reload on an instance that is ended");
+}
+
+// what the host keeps of a script's function value
+let withCallback: string = src(
+    [
+        "import host.probe { keepIt }",
+        "var uses = 0",
+        "fn twice(x: int): int {",
+        "    uses += 1",
+        "    return x * 2",
+        "}",
+        "keepIt(twice)",
+        "pub fn again() {",
+        "    keepIt(twice)",
+        "}",
+        "pub fn uses(): int = uses",
+    ]
+);
+
+fn calledWith(inst: Instance, cb: Callback, x: int): string {
+    try {
+        return match (inst.invoke(cb, [Value.Int(x)], Budget { })) {
+            .Ok(.Int(i)) => f"ok {i}",
+            .Stale => "stale",
+            _ => "other",
+        };
+    } catch (e: InstanceMisuse) {
+        return f"misuse {e.message()}";
+    }
+}
+
+@Test
+fn aCallbackTheHostKeptBeforeTheReloadIsStale(): void {
+    let p = Probe { };
+    let vm = probeVm(p);
+    let inst = started(vm, withCallback);
+    let old = p.kept!;
+    assertEq(calledWith(inst, old, 4), "ok 8");
+    let r = reloaded(vm, inst, withCallback);
+    assertTrue(ran(r));
+    // the new top level gave the host another, which works; the old one is `Stale`
+    let fresh = p.kept!;
+    assertTrue(fresh != old);
+    assertEq(calledWith(inst, old, 4), "stale");
+    assertEq(calledWith(inst, fresh, 4), "ok 8");
+    // releasing a stale one does nothing; releasing a fresh one is as it was
+    try! inst.release(old);
+    try! inst.release(fresh);
+    assertEq(calledWith(inst, fresh, 4), "misuse a callback the host did not keep, or released");
+    // one kept after the reload, by a call, works too
+    try! inst.call("again", [], Budget { });
+    assertEq(calledWith(inst, p.kept!, 5), "ok 10");
+}
+
+@Test
+fn aNewTopLevelThatPanicsIsTheResultAndTheInstanceIsOnTheNewVersion(): void {
+    let vm = vmOf();
+    let inst = started(vm, counter);
+    assertEq(num(inst, "bump"), 1);
+    let next = counter + "panic(\"boom\")\npub fn onlyNew(): int = 77\n";
+    let r = reloaded(vm, inst, next);
+    match (r.result) {
+        .Panic(p) => assertTrue(p.message.contains("boom"), p.message),
+        _ => assertTrue(false, "the top level did not panic"),
+    }
+    assertEq(r.report.carried, ["count"]);
+    assertEq(num(inst, "onlyNew"), 77);
+    assertEq(num(inst, "bump"), 2);
+}
+
+@Test
+fn aBindingOfAnImportedModuleOfTheScriptIsCarried(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/util");
+    try! writeText(f"{dir}/util/cfg.lyrs", "pub var level = 1\npub let scale = 2\n");
+    let vm = vmOf();
+    let source = src(
+        [
+            "import util.cfg { level, scale }",
+            "pub fn raise(): int {",
+            "    level += 1",
+            "    return level",
+            "}",
+            "pub fn scaled(): int = level * scale",
+        ]
+    );
+    let inst = try! vm.load(f"{dir}/main.lyrs", source);
+    try! inst.init(Budget { });
+    assertEq(num(inst, "raise"), 2);
+    assertEq(num(inst, "raise"), 3);
+    // the module changes its `let`, and its `var` keeps what the script made of it
+    try! writeText(f"{dir}/util/cfg.lyrs", "pub var level = 1\npub let scale = 10\n");
+    let r = try! vm.reload(inst, f"{dir}/main.lyrs", source, Budget { });
+    assertEq(r.report.carried, ["util.cfg.level"]);
+    assertEq(r.report.recomputed, ["util.cfg.scale"]);
+    assertEq(num(inst, "scaled"), 30);
+    assertEq(num(inst, "raise"), 4);
+    try? removeAll(dir);
+}
+
+@Test
+fn aReloadTwiceInARowKeepsTheCounter(): void {
+    let vm = vmOf();
+    let inst = started(vm, counter);
+    assertEq(num(inst, "bump"), 1);
+    assertTrue(ran(reloaded(vm, inst, counter)));
+    assertEq(num(inst, "bump"), 2);
+    assertTrue(ran(reloaded(vm, inst, counter)));
+    assertTrue(ran(reloaded(vm, inst, counter)));
+    assertEq(num(inst, "bump"), 3);
+}
+
+@Test
+fn aGenericInstanceTheRunBuiltIsCarriedToo(): void {
+    let vm = vmOf();
+    // `deep` makes `Nest<Nest<…>>` at run time, in a copy shared by every class it is called with:
+    // the new run builds the same descriptors from the new module's `Nest`
+    let source = src(
+        [
+            "class Node {",
+            "    var v: int",
+            "}",
+            "class Nest<T> {",
+            "    var v: T",
+            "}",
+            "fn deep<T>(x: T, n: int): Any {",
+            "    if (n == 0) {",
+            "        return Nest { v = x }",
+            "    }",
+            "    return deep(Nest { v = x }, n - 1)",
+            "}",
+            "var dp: Any = deep(Node { v = 5 }, 3)",
+            "pub fn one(): int = 1",
+        ]
+    );
+    let inst = started(vm, source);
+    let r = reloaded(vm, inst, source);
+    assertEq(r.report.carried, ["dp"]);
+    assertEq(num(inst, "one"), 1);
+}
+
+@Test
+fn aTypeThatChangedKeepsTheBindingsHoldingItFromBeingCarried(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        "struct P {\n    x: int\n}\nvar ps: P[] = [P { x = 1 }]\nvar n = 5\npub fn x(): int = ps[0].x\n"
+    );
+    let r = reloaded(
+        vm,
+        inst,
+        "struct P {\n    x: float\n}\nvar ps: P[] = [P { x = 1.5 }]\nvar n = 5\npub fn x(): float = ps[0].x\n"
+    );
+    assertEq(r.report.reset, ["ps"]);
+    assertEq(r.report.carried, ["n"]);
+    assertEq(flt(inst, "x"), 1.5);
+}

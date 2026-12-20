@@ -3811,6 +3811,21 @@ Zustand; die Reload-Testsuite läuft in der CI.
 `variant`) und je Instanz eines generischen Typs einen eigenen Eintrag unter ihrem Typtext; der Vergleich
 steht in `src/vm/reload.lyr` (`planReload`, `reportOf`, `reportText`).
 
+**S9c ✔ (2026-12-21).** `Instance.reload` und `Vm.reload`; Bytecode-Format 56 (`jump.carried` vor dem
+Initialisierer jedes Top-Level-`var` eigener Module). Vorsichtig bis S9d: eine Bindung wird zurückgesetzt statt
+übernommen, wenn ihr Wert einen Funktionswert, eine Coroutine oder einen laufenden Task hält, wenn ihr Typ einen
+geänderten Typ erreichen kann (auch ein Enum ohne Felder, dessen Wert nur seine Nummer ist), oder wenn ein
+Deskriptor im neuen Modul kein eindeutiges Gegenstück hat. Abweichung vom Auftrag: die Tasks werden vor der
+Entscheidung über die Übernahme abgebrochen, weil ein `defer` die Daten noch ändern kann. Offen für S9f: eine
+Instanz, die nicht über `Vm.load` entstand (CLI), kennt ihre Rechte nicht.
+
+**Zuschnitt S9d (2026-12-21).** Umgebaut wird, was der Gang über den Heap als Objekt findet: Objekte von Klassen,
+Structs und Varianten. Ein Default eines neuen Felds ist eine eigene Funktion des neuen Moduls; liest er eine
+Global, gilt das Feld als ohne Default. Scheitert ein Default, bleibt die alte Version ohne ihre Tasks (wie bei
+`@Migrate`). Ein Enum ohne Felder wird nur übernommen, wenn die alten Varianten ein Anfang der neuen sind; bei
+Umordnung oder Wegfall bleibt die Bindung zurückgesetzt, bis ein typgeführter Gang über die Slots existiert
+(nach 1.0 oder auf Bedarf).
+
 ## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
 
 - **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am

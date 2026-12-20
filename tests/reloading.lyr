@@ -724,3 +724,161 @@ fn aCarriedObjectIsOfTheNewVersionsTypeWhereTheNewCodeAsksForIt(): void {
     assertEq(num(inst, "area"), 18);
     assertEq(num(inst, "sq"), 1);
 }
+
+// a value that lives in scalar slots has no descriptor for the walk to meet: a field-less enum's
+// tag is its variant's index, so a reordered enum would give a carried tag another meaning
+
+struct Shift {
+    before: int,
+    after: int,
+    reset: string[],
+    carried: string[],
+}
+
+fn colorSource(order: string[], decls: string[], set: string, which: string): string {
+    var variants = "";
+    for (v in order) {
+        variants += f"    {v},\n";
+    }
+    return src(
+        [
+            "enum Color {\n" + variants + "}",
+            "fn w(c: Color): int = match (c) {",
+            "    .Red => 1,",
+            "    .Green => 2,",
+            "    .Blue => 3,",
+            "}",
+        ]
+    ) + src(decls) + "pub fn set(): void { " + set + " }\npub fn which(): int { " + which + " }\n";
+}
+
+// the script before and after the enum's variants were reordered (or not); `set` stores
+// Color.Green, `which` reads it back as 1, 2 or 3 for Red, Green, Blue
+fn shifted(
+    decls: string[],
+    set: string,
+    which: string,
+    reorder: bool,
+    more: string[] = []
+): Shift {
+    let vm = vmOf();
+    let first = colorSource(["Red", "Green", "Blue"], decls + more, set, which);
+    let order = if (reorder) ["Green", "Blue", "Red"] else ["Red", "Green", "Blue"];
+    let next = colorSource(order, decls + more, set, which);
+    let inst = started(vm, first);
+    try! inst.call("set", [], Budget { });
+    let before = num(inst, "which");
+    let r = reloaded(vm, inst, next);
+    return Shift {
+        before = before,
+        after = num(inst, "which"),
+        reset = r.report.reset,
+        carried = r.report.carried,
+    };
+}
+
+@Test
+fn aFieldlessEnumValueOfAReorderedEnumIsReset(): void {
+    let s = shifted(
+        ["var c = Color.Red"],
+        "c = Color.Green",
+        "return w(c)",
+        true
+    );
+    assertEq(s.before, 2);
+    assertEq(s.reset, ["c"]);
+    assertEq(s.after, 1);
+}
+
+@Test
+fn anArrayOfAReorderedEnumIsReset(): void {
+    let s = shifted(
+        ["var cs: Color[] = [Color.Red]"],
+        "cs[0] = Color.Green",
+        "return w(cs[0])",
+        true
+    );
+    assertEq(s.before, 2);
+    assertEq(s.reset, ["cs"]);
+    assertEq(s.after, 1);
+}
+
+@Test
+fn anObjectWithAnOptionalFieldOfAReorderedEnumIsReset(): void {
+    let s = shifted(
+        ["class H {\n    var c: ?Color\n}", "var h = H { c = Color.Red }"],
+        "h.c = Color.Green",
+        "if (let c = h.c) {\n return w(c)\n }\n return 0",
+        true
+    );
+    assertEq(s.before, 2);
+    assertEq(s.reset, ["h"]);
+    assertEq(s.after, 1);
+}
+
+@Test
+fn anEnumValueBehindAnyIsNeverCarriedWithAWrongVariant(): void {
+    let s = shifted(
+        ["var a: Any = Color.Red"],
+        "a = Color.Green",
+        "let q = a\n if (q is Color) {\n return w(q)\n }\n return 0",
+        true
+    );
+    assertEq(s.before, 2);
+    assertTrue(s.after == 1 || s.after == 2, f"after {s.after}");
+}
+
+@Test
+fn aClassOfAnUnchangedShapeHoldingAReorderedEnumBehindAnyIsReset(): void {
+    let s = shifted(
+        ["class H {\n    var c: Color = Color.Red\n}", "var a: Any = H { }"],
+        "let q = a\n if (q is H) {\n q.c = Color.Green\n }",
+        "let q = a\n if (q is H) {\n return w(q.c)\n }\n return 0",
+        true
+    );
+    assertEq(s.before, 2);
+    assertEq(s.reset, ["a"]);
+    assertEq(s.after, 1);
+}
+
+@Test
+fn anArrayOfAReorderedEnumBehindAnyIsNeverCarriedWithAWrongVariant(): void {
+    let s = shifted(
+        ["var xs: Any = [Color.Red]"],
+        "xs = [Color.Green]",
+        "let q = xs\n if (q is Color[]) {\n return w(q[0])\n }\n return 0",
+        true
+    );
+    assertEq(s.before, 2);
+    assertTrue(s.after == 1 || s.after == 2 || s.after == 0, f"after {s.after}");
+}
+
+@Test
+fn anEnumThatDidNotChangeIsCarriedInAllThreeForms(): void {
+    let decls = ["var c = Color.Red", "var cs: Color[] = [Color.Red]", "class H {\n    var c: ?Color\n}", "var h = H { c = Color.Red }", "var n = 5"];
+    let set = "c = Color.Green\n cs[0] = Color.Green\n h.c = Color.Green";
+    let which = "var k = 0\n if (let x = h.c) {\n k = w(x)\n }\n return w(c) * 100 + w(cs[0]) * 10 + k";
+    let s = shifted(decls, set, which, false);
+    assertEq(s.before, 222);
+    assertEq(s.after, 222);
+    assertEq(s.carried, ["c", "cs", "h", "n"]);
+    assertEq(s.reset.length(), 0);
+}
+
+@Test
+fn anUnrelatedVarStaysCarriedBesideAReorderedEnum(): void {
+    let s = shifted(["var c = Color.Red", "var n = 5"], "c = Color.Green", "return w(c)", true);
+    assertEq(s.reset, ["c"]);
+    assertEq(s.carried, ["n"]);
+}
+
+@Test
+fn aPayloadEnumWithReorderedVariantsIsReset(): void {
+    let vm = vmOf();
+    let tail = "var e: E = E.A { x = 7 }\npub fn which(): int = match (e) {\n    .A { x } => x,\n    .B => -1,\n}\n";
+    let inst = started(vm, "enum E {\n    A { x: int },\n    B,\n}\n" + tail);
+    assertEq(num(inst, "which"), 7);
+    let r = reloaded(vm, inst, "enum E {\n    B,\n    A { x: int },\n}\n" + tail);
+    assertEq(r.report.reset, ["e"]);
+    assertEq(num(inst, "which"), 7);
+}

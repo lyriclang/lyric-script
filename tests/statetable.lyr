@@ -13,6 +13,7 @@ import lyric_script.vm.module {
     CheckError,
     FieldDecl,
     GlobalDecl,
+    MigrateDecl,
     Module,
     ReturnKind,
     TypeShape,
@@ -714,4 +715,95 @@ fn aDefaultFunctionThatDoesNotExistOrTakesArgumentsIsRefused(): void {
     };
     m.shapes = [TypeShape { name = "P", kind = "struct", type = p.type, fields = [flagged] }];
     assertEq(check(m).length(), 1);
+}
+
+let hooked: string = "var score: float = 0.0\n@Migrate\nfn score(old: int): float = old as float\n";
+
+@Test
+fn aMigrateHookIsInTheModulesTableWithTheTypeItTakes(): void {
+    let m = compiled(hooked);
+    assertEq(m.migrates.length(), 1);
+    let h = m.migrates[0];
+    assertEq(h.name, "score");
+    assertEq(h.sig, "int");
+    assertEq(m.functions[h.function].name, "<migrate score>");
+    assertEq(m.functions[h.function].paramsS, 1);
+    assertEq(check(m).length(), 0);
+    let tuple = compiled("var p = 0\n@Migrate\nfn p(old: (string, int)): int = old.1\n");
+    assertEq(tuple.migrates[0].sig, "(string, int)");
+    let shaped = compiled(
+        "struct Old {\n    n: int\n}\nvar p: float = 0.0\n@Migrate\nfn p(old: ?Old[]): float = 1.0\n"
+    );
+    assertEq(shaped.migrates[0].sig, "?Old[]");
+    assertEq(compiled("var a = 1\n").migrates.length(), 0);
+}
+
+@Test
+fn aHookOfAnotherModuleIsNamedWithItsPath(): void {
+    let m = compiledWith(
+        "import util.cfg\nvar level: int = 1\n",
+        [("util.cfg", "var scale: float = 1.0\n@Migrate\nfn scale(old: int): float = 2.0\n")]
+    );
+    assertEq(col(m.migrates, (it: MigrateDecl) => it.name), ["util.cfg.scale"]);
+    assertEq(stateOf(m, "util.cfg.scale").sig, "float");
+    assertEq(check(m).length(), 0);
+}
+
+fn hooksOf(m: Module): string {
+    return col(m.migrates, (it: MigrateDecl) => f"{it.name} {it.function} {it.sig}").join("\n");
+}
+
+@Test
+fn theHooksReadBackAsTheyWereWrittenAndShowInTheText(): void {
+    let m = compiled(hooked);
+    let back = try! decode(encode(m, 3, "1.0.0-test", "abc"), 3, "1.0.0-test", "abc");
+    assertEq(hooksOf(back), hooksOf(m));
+    assertEq(back.migrates.length(), 1);
+    assertTrue(
+        disassemble(m).contains(f"# migrate score fn {m.migrates[0].function} int"),
+        disassemble(m)
+    );
+    assertEq(disassemble(back), disassemble(m));
+    assertEq(check(back).length(), 0);
+}
+
+@Test
+fn aHookOutOfTheFunctionsOrForNoVarOrTwiceOrWithNoValueIsRefused(): void {
+    let m = compiled(hooked + "let fixed = 1\nfn nothing() {\n}\n");
+    let h = m.migrates[0];
+    let said = (hooks: MigrateDecl[]) => {
+        m.migrates = hooks;
+        col(check(m), (it: CheckError) => it.message)
+    };
+    assertEq(said([h]), []);
+    assertEq(
+        said([MigrateDecl { name = "score", function = m.functions.length(), sig = "int" }]),
+        [f"function {m.functions.length()} of {m.functions.length()} in the hook of 'score'"]
+    );
+    assertEq(
+        said([MigrateDecl { name = "score", function = -1, sig = "int" }]),
+        [f"function -1 of {m.functions.length()} in the hook of 'score'"]
+    );
+    assertEq(
+        said([MigrateDecl { name = "other", function = h.function, sig = "int" }]),
+        ["the hook of 'other' is for no `var` of the state table"]
+    );
+    assertEq(
+        said([MigrateDecl { name = "fixed", function = h.function, sig = "int" }]),
+        ["the hook of 'fixed' is for no `var` of the state table"]
+    );
+    assertEq(said([h, h]), ["'score' has two hooks"]);
+    var bare = -1;
+    var k = 0;
+    while (k < m.functions.length()) {
+        if (m.functions[k].name == "nothing") {
+            bare = k;
+        }
+        k += 1;
+    }
+    assertTrue(bare >= 0, "a function that takes nothing");
+    assertEq(
+        said([MigrateDecl { name = "score", function = bare, sig = "int" }]),
+        ["the hook of 'score' takes no value"]
+    );
 }

@@ -435,7 +435,17 @@ fn aTaskThatNeverGivesWayIsAbandonedAndTheReloadCompletes(): void {
     let inst = started(vm, source);
     let r = reloaded(vm, inst, source, Budget { fuel = 2000 });
     assertEq(r.abandoned, 1);
-    assertTrue(ran(r));
+    // the spinning task used the reload's whole budget: the new top level, which gets what is left,
+    // is halted at once, and the host goes on with `resume`
+    assertTrue(r.applied, "applied");
+    match (r.result) {
+        .Suspended => { }
+        _ => assertTrue(false, "the budget was spent"),
+    }
+    match (try! inst.resume(Budget { })) {
+        .Ok(_) => { }
+        _ => assertTrue(false, "it did not go on"),
+    }
     assertEq(r.report.carried, ["spins"]);
     assertEq(num(inst, "answer"), 42);
 }
@@ -1706,4 +1716,130 @@ fn anObjectOfARebuiltTypeBehindAnyAndBehindAnInterfaceIsRebuilt(): void {
     assertEq(r.report.rebuilt, ["Sq"]);
     assertEq(num(inst, "area"), 32);
     assertEq(num(inst, "anyArea"), 182);
+}
+
+// one budget bounds the whole reload: the task cancel, each default and the new top level spend from
+// it, each what the calls before it left
+
+fn spinning(n: int, loop: int, top: string[] = []): string {
+    return src(
+        [
+            "fn work(): int {",
+            "    var i = 0",
+            f"    while (i < {loop}) {{",
+            "        i += 1",
+            "    }",
+            "    return i",
+            "}",
+            "class C {",
+            "    var a: int",
+            "    var n: int = work()",
+            "}",
+            "var cs: C[] = []",
+            "pub fn setup() {",
+            "    var k = 0",
+            f"    while (k < {n}) {{",
+            "        cs.push(C { a = k })",
+            "        k += 1",
+            "    }",
+            "}",
+            "pub fn sum(): int {",
+            "    var s = 0",
+            "    for (c in cs) {",
+            "        s += c.a * 1000 + c.n",
+            "    }",
+            "    return s",
+            "}",
+        ] + top
+    );
+}
+
+fn plain(n: int): string {
+    return src(
+        [
+            "class C {",
+            "    var a: int",
+            "}",
+            "var cs: C[] = []",
+            "pub fn setup() {",
+            "    var k = 0",
+            f"    while (k < {n}) {{",
+            "        cs.push(C { a = k })",
+            "        k += 1",
+            "    }",
+            "}",
+            "pub fn sum(): int {",
+            "    var s = 0",
+            "    for (c in cs) {",
+            "        s += c.a * 1000",
+            "    }",
+            "    return s",
+            "}",
+        ]
+    );
+}
+
+@Test
+fn aBudgetThatCoversAFewDefaultsButNotAllOfThemEndsTheReloadWithTheOldVersionStanding(): void {
+    let vm = vmOf();
+    let inst = started(vm, plain(200));
+    try! inst.call("setup", [], Budget { });
+    let before = num(inst, "sum");
+    let r = reloaded(vm, inst, spinning(200, 30), Budget { fuel = 1000 });
+    assertTrue(!r.applied, "not applied");
+    match (r.result) {
+        .Suspended => { }
+        _ => assertTrue(false, "the budget's end"),
+    }
+    assertEq(num(inst, "sum"), before);
+    // the same reload with fuel for all of them works
+    let r2 = reloaded(vm, inst, spinning(200, 30), Budget { fuel = 1000000 });
+    assertTrue(r2.applied, "applied");
+    assertTrue(ran(r2));
+    assertEq(num(inst, "sum"), before + 200 * 30);
+}
+
+@Test
+fn aBudgetThatCoversEachDefaultButNotTheirSumIsNotApplied(): void {
+    let vm = vmOf();
+    let inst = started(vm, plain(2));
+    try! inst.call("setup", [], Budget { });
+    // a default costs about a hundred; a hundred and fifty is enough for one, not for two
+    let r = reloaded(vm, inst, spinning(2, 100), Budget { fuel = 150 });
+    assertTrue(!r.applied, "not applied");
+    match (r.result) {
+        .Suspended => { }
+        _ => assertTrue(false, "the budget's end"),
+    }
+    assertEq(num(inst, "sum"), 1000);
+    let r2 = reloaded(vm, inst, spinning(2, 100), Budget { fuel = 150 * 3 });
+    assertTrue(r2.applied, "applied");
+}
+
+@Test
+fn aNewTopLevelGetsWhatTheDefaultsLeftAndIsHaltedWhereItNeedsMore(): void {
+    let vm = vmOf();
+    let inst = started(vm, plain(1));
+    try! inst.call("setup", [], Budget { });
+    // one default of about a hundred, then a top level of about two hundred and fifty
+    let top = ["var j = 0", "while (j < 250) {", "    j += 1", "}"];
+    let r = reloaded(vm, inst, spinning(1, 100, top), Budget { fuel = 300 });
+    // the new version is in place, the top level did not finish: the call's end is the budget's
+    assertTrue(r.applied, "applied");
+    match (r.result) {
+        .Suspended => { }
+        _ => assertTrue(false, "the top level was halted"),
+    }
+    assertEq(r.report.carried, ["cs"]);
+    // as after any halted call, the host may go on
+    match (try! inst.resume(Budget { })) {
+        .Ok(_) => { }
+        _ => assertTrue(false, "it did not go on"),
+    }
+    assertEq(num(inst, "sum"), 100);
+    // with fuel for both it ends at once
+    let inst2 = started(vm, plain(1));
+    try! inst2.call("setup", [], Budget { });
+    let r2 = reloaded(vm, inst2, spinning(1, 100, top), Budget { fuel = 1000 });
+    assertTrue(r2.applied && ran(r2), "it ended");
 }

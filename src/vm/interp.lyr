@@ -1088,10 +1088,17 @@ pub class Instance {
         var plan = planReload(old, next);
         // c: the tasks end where they stand, with `Cancelled`, on the old code and the old data
         this.at = InstancePhase.Running;
-        let fuel = budget.fuel;
-        let deadline = nanosOf(budget);
-        let alloc = budget.alloc;
-        let ended = onOwnTask(() => cancelAll(shared, fuel, deadline, alloc));
+        // one budget for the whole reload: the task cancel, each default and the new top level
+        // spend from it, each starting with what the calls before it left
+        let spend = Spend {
+            fuel = budget.fuel,
+            alloc = budget.alloc,
+            deadlineAt = if (nanosOf(budget) < 0) -1 else nowNs(shared) + nanosOf(budget),
+        };
+        let ended = onOwnTask(
+            () => cancelAll(shared, spend.fuel, untilDeadline(shared, spend), spend.alloc)
+        );
+        spendOf(shared, spend);
         var abandoned = 0;
         for (h in shared.tasks) {
             if (h.result == null) {
@@ -1191,7 +1198,7 @@ pub class Instance {
             shared.gs = [0 as uint64] * next.globalsS;
             shared.gr = refArray(next.globalsR);
             shared.interning = interning;
-            let failed = stage(shared, next, remap, rebuilding, staged, fuel, deadline, alloc);
+            let failed = stage(shared, next, remap, rebuilding, staged, spend);
             if (let out = failed) {
                 // the old version stays as it was, but for its tasks
                 let (m, s0, r0, i0) = was;
@@ -1250,7 +1257,16 @@ pub class Instance {
         // e: the new top level, as `init` runs it
         this.pending = Boundary.Void;
         shared.pumping = true;
-        let out = this.enter(top, [], [], budget);
+        let rest = Budget {
+            fuel = spend.fuel,
+            deadline = if (spend.deadlineAt < 0) {
+                null
+            } else {
+                Duration.ofNanos(untilDeadline(shared, spend))
+            },
+            alloc = spend.alloc,
+        };
+        let out = this.enter(top, [], [], rest);
         return Reloaded {
             report = reportOf(plan),
             abandoned = abandoned,
@@ -1275,6 +1291,42 @@ pub class Instance {
     }
 }
 
+/// What a reload may still spend (S9d): the fuel and the bytes its budget gave, less what the
+/// calls so far used — the task cancel, each default —, and the deadline as a time on the run's
+/// clock, which does not move. -1 for no limit.
+class Spend {
+    var fuel: int,
+    var alloc: int,
+    deadlineAt: int,
+}
+
+/// The nanoseconds to the deadline of `sp`, 0 where it has come, -1 for none.
+fn untilDeadline(shared: RunShared, sp: Spend): int {
+    if (sp.deadlineAt < 0) {
+        return -1;
+    }
+    let left = sp.deadlineAt - nowNs(shared);
+    return if (left < 0) 0 else left;
+}
+
+/// Takes from `sp` what the call that just ended used, as the run's own count has it: the fuel
+/// the slice and the call have left (`budget`, `fuelLeft`), the bytes (`allocLeft` less what the
+/// thread allocated since `allocBase`).
+fn spendOf(shared: RunShared, sp: Spend): void {
+    if (sp.fuel >= 0) {
+        var left = shared.budget;
+        if (sliced(shared)) {
+            let inSlice = if (shared.budget < 0) 0 else shared.budget;
+            left = shared.fuelLeft - (shared.granted - inSlice);
+        }
+        sp.fuel = if (left < 0) 0 else left;
+    }
+    if (sp.alloc >= 0) {
+        let left = shared.allocLeft - (threadAllocatedBytes() - shared.allocBase);
+        sp.alloc = if (left < 0) 0 else left;
+    }
+}
+
 /// An object of a rebuilt type with the slots and the descriptor it is to have (S9d).
 class Staged {
     obj: ScriptObject,
@@ -1287,7 +1339,7 @@ class Staged {
 /// copied, the tag of a variant set, and a field the new version adds or changes gets its default,
 /// by a call of the default's function — once for each object, so that a default that allocates
 /// gives each its own — on `shared`'s module, which is the new one's. Each of them runs on the
-/// budget of the reload, as the top level does. `null` where all went well; else the outcome of the
+/// what is left of the reload's budget (`Spend`). `null` where all went well; else the outcome of the
 /// call that did not, an error, a panic, `exit` or the budget's end, and none of `staged` is to
 /// be used.
 fn stage(
@@ -1296,9 +1348,7 @@ fn stage(
     remap: Remap,
     objects: List<ScriptObject>,
     staged: List<Staged>,
-    fuel: int,
-    deadline: int,
-    alloc: int
+    spend: Spend
 ): ?Outcome {
     for (o in objects) {
         let rb = remap.rebuild(o.typeDesc);
@@ -1326,7 +1376,10 @@ fn stage(
                 continue;
             }
             let main = taskOf(next, m.init, [], []);
-            let res = onOwnTask(() => callIn(shared, main, fuel, deadline, alloc));
+            let res = onOwnTask(
+                () => callIn(shared, main, spend.fuel, untilDeadline(shared, spend), spend.alloc)
+            );
+            spendOf(shared, spend);
             match (res) {
                 .Scalar(bits) => {
                     ns[m.toS] = bits;

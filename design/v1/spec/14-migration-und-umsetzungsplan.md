@@ -3838,6 +3838,18 @@ ihr Typ sich geändert hat. Passt sein Parametertyp nicht zum alten Typ oder err
 Reload abgelehnt, bevor etwas angefasst ist. Der Hook bekommt den alten Wert selbst, keine tiefe Kopie: scheitert
 er, werden Umbau und Deskriptoren zurückgenommen; was er an Objekten geändert hat, die er bekam, bleibt.
 
+**S9e ✔ (2026-12-21).** Bytecode-Format 58 (`Module.migrates`), `BindingFate.Migrated`, `ReloadReport.migrated`,
+`MigrateError`; Diagnosen `LYS-SEM0933` bis `0937`. Genauer als der Zuschnitt: was ein Hook in einem Objekt
+änderte, das im selben Reload umgebaut wurde, geht mit der Rücknahme verloren; in einem nicht umgebauten bleibt
+es. Offen, älter als S9: ein `var` und eine `fn` gleichen Namens im selben Modul werden ohne Diagnose angenommen,
+die `fn` ist dann nicht erreichbar.
+
+**Zuschnitt S9f (2026-12-21).** Zwei Teile. S9f1 im Compiler: `run --reload <datei>` (wiederholbar) lädt nach dem
+Ende des Top-Levels der Reihe nach jede Datei als neue Quelle und schreibt den Bericht auf stderr; das ist die
+Form eines Konformanzfalls mit mehreren Quellen. `run --watch` hält den Lauf offen und lädt bei geänderter Datei
+neu; läuft das Top-Level noch, wird es abgebrochen, und steht die Instanz danach nicht bereit, beginnt der Lauf
+neu. Dazu `lyrs_instance_reload`. S9f2 in lyric-spec: Kapitel 17 und 14, Konformanzfälle.
+
 ## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
 
 - **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am

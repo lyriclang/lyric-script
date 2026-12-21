@@ -4,7 +4,7 @@
 import std.collections { List };
 import std.core { StringBuilder };
 import std.fs { exists, metadata, readText };
-import std.io { eprintln, flush, println, stdin };
+import std.io { eprintln as writeError, flush, println, stdin };
 import std.os { args };
 import std.task { sleep };
 import std.term { StdStream, isTerminal };
@@ -27,9 +27,12 @@ import lyric_script.livereload {
     decide,
     merged,
     noReport,
+    notLoadedJson,
+    notLoadedText,
     observe,
     pathsOf,
     readOf,
+    refusedJson,
     reloadJson,
     reloadText,
     restartJson,
@@ -80,6 +83,14 @@ import lyric_script.vm.interp {
 };
 import lyric_script.vm.module { Module, check };
 import lyric_script.vm.reload { ReloadReport };
+
+/// A line on standard error — every one of the command line goes through here — after what was
+/// written on standard output so far: the two streams may be one pipe, and standard output is
+/// buffered, so that without this a message of the run overtakes what the program printed before.
+fn eprintln(text: string): void {
+    flush();
+    writeError(text);
+}
 
 fn usage(): void {
     println(
@@ -848,6 +859,49 @@ fn holds(module: Module, grant: Grant): bool {
     return settleRights(module, grant) == 0;
 }
 
+/// Why the module of a reload may not run, `null` where it may. The text form decides as the start
+/// does (`holds`), which says it; the JSON form says nothing but the reason, and asks no one.
+fn refusalOf(live: Live, module: Module, grant: Grant): ?string {
+    if (!live.json) {
+        return if (holds(module, grant)) null else "a right was not given";
+    }
+    if (grant.own) {
+        return null;
+    }
+    let listed = load();
+    let unusable = listed.fault;
+    if (unusable != null) {
+        return f"LYS-CLI0010: the trust list is unusable: {unusable}";
+    }
+    let held = List<string>.new();
+    let script = canonicalPath(grant.script);
+    if (script != null) {
+        for (c in classesFor(listed.entries, script)) {
+            held.push(c);
+        }
+    }
+    for (c in grant.earlier) {
+        held.push(c);
+    }
+    let said = List<string>.new();
+    match (decide(module.rights, grant.allow, grant.all, commandLineHolds, held.toArray(), false)) {
+        .Run => {
+            return null;
+        }
+        .Refuse(lacking) => {
+            for (u in lacking) {
+                said.push(f"the right '{u.right}' was not given: {askedBy(u)}");
+            }
+        }
+        .Ask(lacking) => {
+            for (u in lacking) {
+                said.push(f"the right '{u.right}' was not given: {askedBy(u)}");
+            }
+        }
+    }
+    return f"LYS-CAP0001: {said.toArray().join("; ")}";
+}
+
 /// Decides on the rights a run lacks: 0 where it may start, else the exit code that ends it.
 fn settleRights(module: Module, grant: Grant): int {
     if (grant.fromStdin) {
@@ -958,14 +1012,40 @@ fn ranOn(out: Outcome): bool {
     };
 }
 
-/// Says the report of the reload of `file`: a block of lines on standard error, or one JSON line
-/// on standard output (S9f1), after what the script printed so far.
-fn sayReload(live: Live, file: string, applied: bool, report: ReloadReport, abandoned: int): void {
-    flush();
+/// Says the report of the reload of `file` that took place: a block of lines on standard error, or
+/// one JSON line on standard output (S9f1), after what the script printed so far.
+fn sayReload(live: Live, file: string, report: ReloadReport, abandoned: int): void {
     if (live.json) {
-        println(reloadJson(file, applied, report, abandoned));
+        println(reloadJson(file, true, report, abandoned));
     } else {
-        eprintln(reloadText(file, applied, report));
+        eprintln(reloadText(file, true, report));
+    }
+}
+
+/// Says that the reload of `file` did not take place, and why: the reason as one JSON line on
+/// standard output with `--json`, else `reload FILE: not applied` on standard error.
+fn sayRefused(live: Live, file: string, reason: string): void {
+    if (live.json) {
+        println(refusedJson(file, reason));
+    } else {
+        eprintln(reloadText(file, false, noReport()));
+    }
+}
+
+/// Says that `file` was not loaded at all, and why.
+fn sayNotLoaded(live: Live, file: string, reason: string): void {
+    if (live.json) {
+        println(notLoadedJson(file, reason));
+    } else {
+        eprintln(notLoadedText(file, reason));
+    }
+}
+
+/// Says a line about a reload that did not take place — an error with its code — in the text
+/// form; the JSON form carries it as the reason of the object that follows.
+fn sayReloadError(live: Live, line: string): void {
+    if (!live.json) {
+        eprintln(line);
     }
 }
 
@@ -1007,15 +1087,21 @@ struct Stepped {
 /// (`LYS-CLI0015`), leave the old version standing.
 fn applyReload(inst: Instance, live: Live, file: string, module: Module, budget: Budget): Stepped {
     var done: ?Reloaded = null;
+    var reason = "";
     try {
         done = inst.reload(module, [], budget);
     } catch (e: MigrateError) {
-        eprintln(f"error[LYS-CLI0013]: {e.message()}");
+        reason = f"LYS-CLI0013: {e.message()}";
+        sayReloadError(live, f"error[LYS-CLI0013]: {e.message()}");
     } catch (e: InstanceMisuse) {
-        eprintln(f"error[LYS-CLI0015]: the program cannot be reloaded now: {e.message()}");
+        reason = f"LYS-CLI0015: the program cannot be reloaded now: {e.message()}";
+        sayReloadError(
+            live,
+            f"error[LYS-CLI0015]: the program cannot be reloaded now: {e.message()}"
+        );
     }
     if (done == null) {
-        sayReload(live, file, false, noReport(), 0);
+        sayRefused(live, file, reason);
         return Stepped {
             applied = false,
             over = false,
@@ -1025,7 +1111,15 @@ fn applyReload(inst: Instance, live: Live, file: string, module: Module, budget:
         };
     }
     let r = done;
-    sayReload(live, file, r.applied, r.report, r.abandoned);
+    if (r.applied) {
+        sayReload(live, file, r.report, r.abandoned);
+    } else {
+        sayRefused(
+            live,
+            file,
+            "the old version stands: a task, a hook or a default ended in an error or in exit"
+        );
+    }
     let out = outcomeOf(r.result);
     let phase = inst.phase();
     var over = phase == InstancePhase.Ended || phase == InstancePhase.Broken;
@@ -1047,6 +1141,17 @@ fn applyReload(inst: Instance, live: Live, file: string, module: Module, budget:
     };
 }
 
+/// The text of a file `--reload` named; where it cannot be read, the refusal is said — the error
+/// as a run says it, or as the reason of the JSON object — and the result is `null`.
+fn textOfReload(live: Live, file: string): ?string {
+    return try readText(file) catch (e) {
+        let line = f"error[LYS-CLI0003]: cannot read '{file}': {e.message()}";
+        sayReloadError(live, line);
+        sayRefused(live, file, f"LYS-CLI0003: cannot read '{file}': {e.message()}");
+        return null;
+    };
+}
+
 /// The run of a script whose top level ended (`out`), and which `--reload` goes on with (S9f1):
 /// each file in turn is read, compiled and loaded as the new source of the entry, and its report
 /// said. A file that does not compile or whose rights are refused leaves the version that runs
@@ -1058,24 +1163,24 @@ fn reloadRun(inst: Instance, out: Outcome, live: Live, grant: Grant): int {
     var failed = false;
     for (file in live.reloads) {
         if (over) {
-            eprintln(f"reload {file}: not loaded: the program has ended");
+            sayNotLoaded(live, file, "the program has ended");
             continue;
         }
-        let text = readScript(file);
+        let text = textOfReload(live, file);
         if (text == null) {
-            sayReload(live, file, false, noReport(), 0);
             failed = true;
             continue;
         }
         let v = versionOf(live, file, text);
         let module = v.module;
         if (module == null) {
-            sayReload(live, file, false, noReport(), 0);
+            sayRefused(live, file, "the new version does not compile");
             failed = true;
             continue;
         }
-        if (!holds(module, grant)) {
-            sayReload(live, file, false, noReport(), 0);
+        let refusal = refusalOf(live, module, grant);
+        if (refusal != null) {
+            sayRefused(live, file, refusal);
             failed = true;
             continue;
         }
@@ -1207,15 +1312,17 @@ class Watching {
         let module = v.module;
         // a source that compiles and whose rights are held; else the diagnostics were said
         var change = Change.Fails;
+        var refusal: ?string = null;
         if (module != null) {
-            if (holds(module, this.grant)) {
+            refusal = refusalOf(this.live, module, this.grant);
+            if (refusal == null) {
                 change = Change.Compiles;
             }
         }
         if (decide(this.standing(), change) == Action.Keep) {
             // the version that runs stands; the files the new one read stay watched beside its own
             this.read = merged(this.read, v.read);
-            sayReload(this.live, file, false, noReport(), 0);
+            sayRefused(this.live, file, refusal ?? "the new version does not compile");
             return;
         }
         // a change that compiles has a module: `decide` keeps every other
@@ -1241,7 +1348,6 @@ class Watching {
             }
             return;
         }
-        flush();
         if (this.live.json) {
             println(restartJson(file));
         } else {

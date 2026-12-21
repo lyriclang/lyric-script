@@ -1,8 +1,9 @@
 // `lyric-script run --reload` and `run --watch` (S9f1; Script 01 S7, 12): the command line run as a
 // process, as the binary `lyric build` made — its output, its report on standard error, its exit
 // code. The decisions of the watch are tested in livereload.lyr; here a real file changes on disk.
+import std.collections { List };
 import std.core { StringBuilder };
-import std.fs { exists, readDir, removeAll, tempDir, writeText };
+import std.fs { absolute, exists, readDir, removeAll, tempDir, writeText };
 import std.os { Platform, platform };
 import std.process { Child, Command, PipeReader, Stdio };
 import std.task { sleep, spawnDetached };
@@ -59,6 +60,24 @@ fn run(dir: string, args: string[]): Ran {
         out = decoded(done.stdout[..]),
         err = decoded(done.stderr[..]),
     };
+}
+
+/// Runs the binary in `dir` with `args` with standard output and standard error going to one pipe,
+/// so that what comes out shows the order the two were written in: through a script of the
+/// platform's shell, which joins them.
+fn runJoined(dir: string, args: string[]): Ran {
+    let exe = try! absolute(binary());
+    let windows = platform() == Platform.Windows;
+    let line = if (windows) exe.replace("/", "\\") else exe;
+    let script = if (windows) "joined.cmd" else "joined.sh";
+    put(dir, script, ["@echo off", f"\"{line}\" {args.join(" ")} 2>&1"]);
+    let done = try! Command {
+        program = if (windows) "cmd" else "sh",
+        args = if (windows) ["/c", f"{dir}/{script}".replace("/", "\\")] else [f"{dir}/{script}"],
+        cwd = dir,
+        env = environment(dir),
+    }.output();
+    return Ran { code = done.status.code() ?? -1, out = decoded(done.stdout[..]), err = "" };
 }
 
 fn inDir(body: fn(string) -> void): void {
@@ -252,6 +271,152 @@ fn aFileThatCannotBeReadIsNotApplied(): void {
     );
 }
 
+@Test
+fn aVersionThatDoesNotCompileIsSaidAfterWhatTheProgramPrinted(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            put(dir, "bad.lyrs", ["var counter = 0", "let label ="]);
+            let r = runJoined(dir, ["run", "--reload", "bad.lyrs", "main.lyrs"]);
+            assertTrue(r.out.startsWith("v1 counter=1\nerror[LYS-PAR"), r.out);
+            assertTrue(r.out.endsWith("reload bad.lyrs: not applied\n"), r.out);
+        }
+    );
+}
+
+@Test
+fn aFileThatIsNotLoadedBecauseTheProgramEndedIsSaidAfterItsOutput(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["println(\"v1\")", "exit(3)"]);
+            version(dir, "v2.lyrs", "v2");
+            let r = runJoined(dir, ["run", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1\nreload v2.lyrs: not loaded: the program has ended\n");
+            assertEq(r.code, 3);
+        }
+    );
+}
+
+@Test
+fn aHookThatDoesNotFitIsSaidAfterWhatTheProgramPrinted(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["var score = 3", "println(f\"v1 {score}\")"]);
+            put(
+                dir,
+                "v2.lyrs",
+                ["var score: float = 0.0", "@Migrate", "fn score(old: string): float = 1.0"]
+            );
+            let r = runJoined(dir, ["run", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertTrue(r.out.startsWith("v1 3\nerror[LYS-CLI0013]: the @Migrate hook"), r.out);
+            assertTrue(r.out.endsWith("reload v2.lyrs: not applied\n"), r.out);
+        }
+    );
+}
+
+@Test
+fn aRefusedRightAndAFileThatCannotBeReadAreSaidAfterWhatTheProgramPrinted(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["var n = 0", "println(\"v1\")"]);
+            put(
+                dir,
+                "v2.lyrs",
+                ["import std.fs { exists }", "var n = 0", "println(exists(\".\"))"]
+            );
+            let rights = runJoined(dir, ["run", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertTrue(
+                rights.out.startsWith("v1\nerror[LYS-CAP0001]: the right 'file'"),
+                rights.out
+            );
+            let unread = runJoined(dir, ["run", "--reload", "nothere.lyrs", "main.lyrs"]);
+            assertTrue(unread.out.startsWith("v1\nerror[LYS-CLI0003]: cannot read"), unread.out);
+        }
+    );
+}
+
+// the lines of a `--json` run as the objects they are: those of `type`
+fn objectsOf(out: string, type: string): string[] {
+    let found = List<string>.new();
+    for (part in out.split("\n")) {
+        let line = part.toString();
+        if (line.startsWith(f"{{\"type\":\"{type}\"")) {
+            found.push(line);
+        }
+    }
+    return found.toArray();
+}
+
+@Test
+fn aFileNotLoadedIsOneJsonObjectOnStandardOutput(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["println(\"v1\")", "exit(3)"]);
+            version(dir, "v2.lyrs", "v2");
+            let r = run(dir, ["run", "--json", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertEq(r.err, "");
+            assertTrue(
+                r.out.contains(
+                    "{\"type\":\"reload\",\"version\":1,\"file\":\"v2.lyrs\",\"applied\":false,\"loaded\":false,\"reason\":\"the program has ended\"}\n"
+                ),
+                r.out
+            );
+            assertEq(r.code, 3);
+        }
+    );
+}
+
+@Test
+fn aRefusedReloadIsOneJsonObjectWithItsReason(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            put(dir, "bad.lyrs", ["var counter = 0", "let label ="]);
+            put(dir, "rights.lyrs", ["import std.fs { exists }", "println(exists(\".\"))"]);
+            put(
+                dir,
+                "v4.lyrs",
+                ["var counter: float = 0.0", "@Migrate", "fn counter(old: string): float = 1.0"]
+            );
+            let r = run(
+                dir,
+                [
+                    "run",
+                    "--json",
+                    "--reload",
+                    "bad.lyrs",
+                    "--reload",
+                    "rights.lyrs",
+                    "--reload",
+                    "nothere.lyrs",
+                    "--reload",
+                    "v4.lyrs",
+                    "main.lyrs",
+                ]
+            );
+            // nothing but JSON lines on either stream
+            assertEq(r.err, "");
+            let said = objectsOf(r.out, "reload");
+            assertEq(said.length(), 4);
+            assertEq(
+                said[0],
+                "{\"type\":\"reload\",\"version\":1,\"file\":\"bad.lyrs\",\"applied\":false,\"reason\":\"the new version does not compile\"}"
+            );
+            let applied = "\"applied\":false,\"reason\":";
+            assertTrue(said[1].contains(f"\"file\":\"rights.lyrs\",{applied}\"LYS-CAP0001: the right 'file'"), said[1]);
+            assertTrue(said[2].contains(f"\"file\":\"nothere.lyrs\",{applied}\"LYS-CLI0003: cannot read"), said[2]);
+            assertTrue(said[3].contains(f"\"file\":\"v4.lyrs\",{applied}\"LYS-CLI0013: the @Migrate hook"), said[3]);
+            // the diagnostics of the version that does not compile are the form `--json` has
+            assertEq(objectsOf(r.out, "diagnostic").length(), 1);
+            assertEq(r.code, 1);
+            for (part in r.out.split("\n")) {
+                let line = part.toString();
+                assertTrue(line == "" || line.startsWith("{") || line == "v1 counter=1", line);
+            }
+        }
+    );
+}
+
 fn usageError(r: Ran, needle: string): void {
     assertEq(r.code, 2);
     assertTrue(r.err.contains("error[LYS-CLI0014]"), r.err);
@@ -359,10 +524,10 @@ class Watched {
     }
 }
 
-fn watching(dir: string, file: string): Watched {
+fn watching(dir: string, file: string, json: bool = false): Watched {
     let child = try! Command {
         program = binary(),
-        args = ["run", "--watch", file],
+        args = if (json) ["run", "--json", "--watch", file] else ["run", "--watch", file],
         cwd = dir,
         env = environment(dir),
         stdin = Stdio.Null,
@@ -473,6 +638,28 @@ fn aWatchLetsTheTasksATopLevelLeftBehindGoOn(): void {
             let w = watching(dir, "main.lyrs");
             w.expect(w.out, "now\nlater\n");
             w.stop();
+        }
+    );
+}
+
+@Test
+fn aWatchWithJsonSaysRestartAndARefusedChangeAsObjectsOnStandardOutput(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["println(\"first\")", "exit(2)"]);
+            let w = watching(dir, "main.lyrs", true);
+            w.expect(w.out, "first\n");
+            put(dir, "main.lyrs", ["println(\"second\")", "var n = 0", "let x ="]);
+            w.expect(
+                w.out,
+                "{\"type\":\"reload\",\"version\":1,\"file\":\"main.lyrs\",\"applied\":false,\"reason\":\"the new version does not compile\"}\n"
+            );
+            put(dir, "main.lyrs", ["println(\"third\")"]);
+            w.expect(w.out, "{\"type\":\"restart\",\"version\":1,\"file\":\"main.lyrs\"}\n");
+            w.expect(w.out, "third\n");
+            let err = w.err.text;
+            w.stop();
+            assertEq(err, "");
         }
     );
 }

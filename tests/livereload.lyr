@@ -1,0 +1,434 @@
+// What the command line does around a reload (S9f1; Script 01 S7, 12): the report of a reload as
+// text and as a JSON line, the files `run --watch` watches and when a change has settled, and what
+// a change does to the instance in the state it is in — decided without a clock or a file
+// system, then against real instances and real files.
+import std.collections { List, Map };
+import std.fs { removeAll, tempDir, writeText };
+import std.task { sleep };
+import std.test { assertEq, assertTrue };
+import std.time { Duration };
+import lyric_script.embed { vmOf };
+import lyric_script.livereload {
+    Action,
+    Change,
+    Read,
+    Seen,
+    Stamp,
+    Standing,
+    Verdict,
+    decide,
+    merged,
+    noReport,
+    observe,
+    pathsOf,
+    readOf,
+    reloadJson,
+    reloadText,
+    restartJson,
+    restartText,
+    standingOf,
+    verdict,
+};
+import lyric_script.loader { loadProgram };
+import lyric_script.vm.interp { Budget, Instance, InstanceMisuse, InstancePhase };
+import lyric_script.vm.reload { ReloadReport };
+
+fn report(): ReloadReport {
+    return ReloadReport {
+        carried = ["counter", "total"],
+        migrated = [],
+        recomputed = ["label"],
+        reset = [],
+        dropped = ["old"],
+        rebuilt = ["Shape"],
+        gone = [],
+    };
+}
+
+@Test
+fn aReportIsItsHeadLineAndTheLinesOfTheReport(): void {
+    assertEq(
+        reloadText("v2.lyrs", true, report()),
+        "reload v2.lyrs: applied\ncarried: counter, total\nrecomputed: label\ndropped: old\nrebuilt: Shape"
+    );
+    assertEq(
+        reloadText("v2.lyrs", false, report()),
+        "reload v2.lyrs: not applied\ncarried: counter, total\nrecomputed: label\ndropped: old\nrebuilt: Shape"
+    );
+}
+
+@Test
+fn aReportOfNothingIsItsHeadLineAlone(): void {
+    assertEq(reloadText("bad.lyrs", false, noReport()), "reload bad.lyrs: not applied");
+    assertEq(restartText("main.lyrs"), "restart main.lyrs");
+}
+
+@Test
+fn aReportAsAJsonLineNamesEveryList(): void {
+    assertEq(
+        reloadJson("v2.lyrs", true, report(), 2),
+        "{\"type\":\"reload\",\"version\":1,\"file\":\"v2.lyrs\",\"applied\":true,\"carried\":[\"counter\",\"total\"],\"recomputed\":[\"label\"],\"reset\":[],\"dropped\":[\"old\"],\"rebuilt\":[\"Shape\"],\"gone\":[],\"migrated\":[],\"abandoned\":2}"
+    );
+    assertEq(
+        reloadJson("a\"b.lyrs", false, noReport(), 0),
+        "{\"type\":\"reload\",\"version\":1,\"file\":\"a\\\"b.lyrs\",\"applied\":false,\"carried\":[],\"recomputed\":[],\"reset\":[],\"dropped\":[],\"rebuilt\":[],\"gone\":[],\"migrated\":[],\"abandoned\":0}"
+    );
+    assertEq(
+        restartJson("main.lyrs"),
+        "{\"type\":\"restart\",\"version\":1,\"file\":\"main.lyrs\"}"
+    );
+}
+
+// the files of a pretend file system: a poll reads each one it must, and counts them
+class Disk {
+    var texts: Map<string, string> = Map<string, string>.new(),
+    var sizes: Map<string, int> = Map<string, int>.new(),
+    var times: Map<string, int> = Map<string, int>.new(),
+    var reads: int = 0,
+
+    mut fn put(path: string, text: string, time: int): void {
+        this.texts[path] = text;
+        this.sizes[path] = text.length();
+        this.times[path] = time;
+    }
+
+    mut fn drop(path: string): void {
+        this.texts.remove(path);
+    }
+
+    fn seen(path: string): ?Seen {
+        if (this.texts[path] == null) {
+            return null;
+        }
+        return Seen { size = this.sizes[path] ?? 0, mtime = this.times[path] ?? 0 };
+    }
+
+    mut fn read(path: string): ?string {
+        this.reads += 1;
+        return this.texts[path];
+    }
+}
+
+fn look(disk: Disk, last: Stamp[], paths: string[]): Stamp[] {
+    return observe(last, paths, (p) => disk.seen(p), (p) => disk.read(p));
+}
+
+@Test
+fn aFileWhoseSizeAndTimeStandIsNotReadAgain(): void {
+    let disk = Disk { };
+    disk.put("a.lyrs", "one", 10);
+    disk.put("b.lyrs", "two", 10);
+    let first = look(disk, [], ["a.lyrs", "b.lyrs"]);
+    assertEq(disk.reads, 2);
+    let second = look(disk, first, ["a.lyrs", "b.lyrs"]);
+    assertEq(disk.reads, 2, "a poll of files that did not move read them");
+    assertEq(second[0].text, "one");
+    // a new time is a reason to read: the same text under it is found the same
+    disk.put("a.lyrs", "one", 11);
+    let third = look(disk, second, ["a.lyrs", "b.lyrs"]);
+    assertEq(disk.reads, 3);
+    assertEq(third[0].text, "one");
+    assertEq(third[0].mtime, 11);
+    // a new size with the same time is one too
+    disk.put("b.lyrs", "three", 10);
+    let fourth = look(disk, third, ["a.lyrs", "b.lyrs"]);
+    assertEq(disk.reads, 4);
+    assertEq(fourth[1].text, "three");
+}
+
+@Test
+fn aFileThatIsNotThereHasNoTextAndIsFoundAgain(): void {
+    let disk = Disk { };
+    disk.put("a.lyrs", "one", 10);
+    let first = look(disk, [], ["a.lyrs"]);
+    disk.drop("a.lyrs");
+    let gone = look(disk, first, ["a.lyrs"]);
+    assertEq(gone[0].text, null);
+    disk.put("a.lyrs", "one", 10);
+    let back = look(disk, gone, ["a.lyrs"]);
+    assertEq(back[0].text, "one");
+}
+
+fn running(): Read[] {
+    return [Read { path = "main.lyrs", text = "A" }, Read { path = "lib.lyrs", text = "L" }];
+}
+
+fn stampOf(path: string, text: ?string): Stamp {
+    return Stamp { path = path, size = 0, mtime = 0, text = text };
+}
+
+fn poll(main: ?string, lib: ?string): Stamp[] {
+    return [stampOf("main.lyrs", main), stampOf("lib.lyrs", lib)];
+}
+
+@Test
+fn filesAsTheVersionWasReadAreQuiet(): void {
+    assertEq(verdict(running(), poll("A", "L"), poll("A", "L")), Verdict.Quiet);
+    // even at the first look, which has no poll before
+    assertEq(verdict(running(), [], poll("A", "L")), Verdict.Quiet);
+}
+
+@Test
+fn aChangeIsWaitedForUntilItsContentStaysTheSame(): void {
+    // the first poll that sees it: the one before showed the old text
+    assertEq(verdict(running(), poll("A", "L"), poll("B", "L")), Verdict.Settling);
+    // it is written again before the next poll
+    assertEq(verdict(running(), poll("B", "L"), poll("C", "L")), Verdict.Settling);
+    // the same text twice: it is over
+    assertEq(verdict(running(), poll("B", "L"), poll("B", "L")), Verdict.Changed);
+}
+
+@Test
+fn aChangeInAnImportedModuleIsAChange(): void {
+    assertEq(verdict(running(), poll("A", "L"), poll("A", "L2")), Verdict.Settling);
+    assertEq(verdict(running(), poll("A", "L2"), poll("A", "L2")), Verdict.Changed);
+}
+
+@Test
+fn aFileTheEditorRemovesIsAChangeToo(): void {
+    assertEq(verdict(running(), poll("A", "L"), poll("A", null)), Verdict.Settling);
+    assertEq(verdict(running(), poll("A", null), poll("A", null)), Verdict.Changed);
+}
+
+@Test
+fn aFileOfAnotherVersionIsNotWatchedUntilItIsRead(): void {
+    // `other.lyrs` changes, but the running version does not read it
+    let now = [stampOf("main.lyrs", "A"), stampOf("lib.lyrs", "L"), stampOf("other.lyrs", "X")];
+    assertEq(verdict(running(), now, now), Verdict.Quiet);
+    // once a version reads it, it is watched: the files that version read are `read`
+    let next = merged(running(), [Read { path = "other.lyrs", text = "X" }]);
+    assertEq(pathsOf(next), ["main.lyrs", "lib.lyrs", "other.lyrs"]);
+    let changed = [stampOf("main.lyrs", "A"), stampOf("lib.lyrs", "L"), stampOf("other.lyrs", "Y")];
+    assertEq(verdict(next, changed, changed), Verdict.Changed);
+}
+
+@Test
+fn aVersionThatDidNotCompileKeepsWhatItReadBesideTheRunningOnes(): void {
+    let more = merged(
+        running(),
+        [Read { path = "main.lyrs", text = "A!" }, Read { path = "new.lyrs", text = "N" }]
+    );
+    assertEq(pathsOf(more), ["lib.lyrs", "main.lyrs", "new.lyrs"]);
+    assertEq(more[1].text, "A!");
+    assertEq(more[0].text, "L");
+}
+
+// the file name each path ends in: the loader joins an import's path with the system's separator
+fn tails(paths: string[]): string[] {
+    let out = List<string>.new();
+    for (p in paths) {
+        let parts = p.replace("\\", "/").split('/').toArray();
+        out.push(parts[parts.length() - 1].toString());
+    }
+    return out.toArray();
+}
+
+fn inTempDir(body: fn(string) -> void): void {
+    let dir = try! tempDir();
+    body(dir);
+    try? removeAll(dir);
+}
+
+@Test
+fn aProgramsOwnFilesAreWatchedAndTheStandardLibrarysAreNot(): void {
+    inTempDir(
+        (dir) => {
+            let entry = f"{dir}/main.lyrs";
+            let text = "import std.collections { List }\nimport helper { f }\nprintln(f())\n";
+            try! writeText(f"{dir}/helper.lyrs", "pub fn f(): int = 1\n");
+            let l = loadProgram(entry, text);
+            let read = readOf(l.paths.toArray(), l.texts.toArray());
+            assertEq(tails(pathsOf(read)), ["main.lyrs", "helper.lyrs"]);
+            assertEq(read[1].text, "pub fn f(): int = 1\n");
+            // the version's files and the text of each, as the program was read
+            for (r in read) {
+                assertTrue(!r.path.startsWith("<"), "a file of the library or the host");
+            }
+        }
+    );
+}
+
+@Test
+fn aNewImportAddsAWatchedFileAndAChangeInItIsFound(): void {
+    inTempDir(
+        (dir) => {
+            let entry = f"{dir}/main.lyrs";
+            try! writeText(f"{dir}/one.lyrs", "pub fn one(): int = 1\n");
+            try! writeText(f"{dir}/two.lyrs", "pub fn two(): int = 2\n");
+            let before = loadProgram(entry, "import one { one }\nprintln(one())\n");
+            let first = readOf(before.paths.toArray(), before.texts.toArray());
+            assertEq(first.length(), 2);
+            // the entry now imports a second module: the next version reads three files
+            let after = loadProgram(entry, "import one { one }\nimport two { two }\nprintln(two())\n");
+            let second = readOf(after.paths.toArray(), after.texts.toArray());
+            assertEq(tails(pathsOf(second)), ["main.lyrs", "one.lyrs", "two.lyrs"]);
+            // `two.lyrs` is watched from the version that reads it: its change is a change
+            let edited = [
+                stampOf(entry, second[0].text),
+                stampOf(second[1].path, second[1].text),
+                stampOf(second[2].path, "pub fn two(): int = 3\n"),
+            ];
+            assertEq(verdict(second, edited, edited), Verdict.Changed);
+            // the version before did not read it: the same edit to `two.lyrs` is nothing to it
+            let beside = [
+                stampOf(first[0].path, first[0].text),
+                stampOf(first[1].path, first[1].text),
+                stampOf(second[2].path, "pub fn two(): int = 3\n"),
+            ];
+            assertEq(verdict(first, beside, beside), Verdict.Quiet);
+        }
+    );
+}
+
+// instances in each state a watch finds one in
+
+fn started(source: string, budget: Budget = Budget { }): Instance {
+    let inst = try! vmOf().load("t.lyrs", source, []);
+    try! inst.init(budget);
+    return inst;
+}
+
+fn standing(inst: Instance, over: bool = false): Standing {
+    return standingOf(inst.phase(), inst.resting(), over);
+}
+
+@Test
+fn aFinishedTopLevelIsReady(): void {
+    let inst = started("var n = 1\n");
+    assertEq(standing(inst), Standing.Ready);
+}
+
+@Test
+fn aTopLevelTheBudgetHaltedIsSuspended(): void {
+    let inst = started("var i = 0\nwhile (i < 100000) {\n    i += 1\n}\n", Budget { fuel = 50 });
+    assertEq(inst.phase(), InstancePhase.Suspended);
+    assertEq(standing(inst), Standing.Suspended);
+}
+
+@Test
+fn aTopLevelThatPanickedLeavesTheInstanceReadyAndTheVersionOver(): void {
+    let inst = started("let xs = [1]\nlet y = xs[3]\n");
+    // the VM takes the next call after a panic; the watch knows the version ended
+    assertEq(inst.phase(), InstancePhase.Ready);
+    assertEq(standing(inst, true), Standing.Over);
+}
+
+@Test
+fn anEndedInstanceIsOverAndABrokenOneIsBroken(): void {
+    assertEq(standingOf(InstancePhase.Ended, true, false), Standing.Over);
+    assertEq(standingOf(InstancePhase.Broken, true, false), Standing.Broken);
+    assertEq(standingOf(InstancePhase.Broken, true, true), Standing.Broken);
+    assertEq(standingOf(InstancePhase.Running, false, false), Standing.Running);
+    assertEq(standingOf(InstancePhase.Started, false, false), Standing.Running);
+    // a ready instance that waits for a native or a signal does not rest, and takes no reload
+    assertEq(standingOf(InstancePhase.Ready, false, false), Standing.Running);
+}
+
+@Test
+fn aChangeThatDoesNotCompileLeavesEveryStateAsItIs(): void {
+    let states = [
+        Standing.Ready,
+        Standing.Running,
+        Standing.Suspended,
+        Standing.Over,
+        Standing.Broken,
+    ];
+    for (s in states) {
+        assertEq(decide(s, Change.Fails), Action.Keep);
+        assertEq(decide(s, Change.None), Action.Nothing);
+    }
+}
+
+@Test
+fn aChangeThatCompilesDoesWhatTheStateAsksFor(): void {
+    assertEq(decide(Standing.Ready, Change.Compiles), Action.Reload);
+    assertEq(decide(Standing.Running, Change.Compiles), Action.Abort);
+    assertEq(decide(Standing.Suspended, Change.Compiles), Action.Abort);
+    assertEq(decide(Standing.Over, Change.Compiles), Action.Restart);
+    assertEq(decide(Standing.Broken, Change.Compiles), Action.Restart);
+}
+
+@Test
+fn anAbortLeavesTheInstanceEndedSoTheNextDecisionIsARestart(): void {
+    let inst = started("var i = 0\nwhile (i < 100000) {\n    i += 1\n}\n", Budget { fuel = 50 });
+    assertEq(decide(standing(inst), Change.Compiles), Action.Abort);
+    match (try! inst.abort()) {
+        .Aborted => { }
+        _ => assertTrue(false, "abort does not say Aborted"),
+    }
+    assertEq(inst.phase(), InstancePhase.Ended);
+    assertEq(decide(standing(inst), Change.Compiles), Action.Restart);
+}
+
+// `idle`: the tasks a finished top level left go on while the watch waits
+
+let ticking: string = "var ticks = 0\nspawnDetached {\n    while (ticks < 3) {\n        sleep(Duration.ofMillis(1))\n        ticks += 1\n    }\n}\npub fn get(): int = ticks\n";
+
+fn drained(inst: Instance): bool {
+    return inst.shared.timers.length() == 0 && inst.shared.head >= inst.shared.queue.length();
+}
+
+@Test
+fn theTasksAFinishedTopLevelLeftGoOnWhenTheInstanceIsIdled(): void {
+    let inst = started(ticking);
+    assertEq(inst.phase(), InstancePhase.Ready);
+    assertTrue(!drained(inst), "the detached task waits for its timer");
+    var rounds = 0;
+    while (!drained(inst) && rounds < 5000) {
+        let r = try! inst.idle(Budget { fuel = 1000 });
+        match (r) {
+            .Ok(_) => { }
+            _ => assertTrue(false, "idle did not give Ok"),
+        }
+        try? sleep(Duration.ofMillis(1));
+        rounds += 1;
+    }
+    assertTrue(drained(inst), "the task never ended");
+    assertEq(inst.phase(), InstancePhase.Ready);
+    assertEq(
+        match (try! inst.call("get", [], Budget { })) {
+            .Ok(.Int(n)) => n,
+            _ => -1,
+        },
+        3
+    );
+}
+
+@Test
+fn anIdleWithNothingToRunReturnsAtOnce(): void {
+    let inst = started("var n = 1\n");
+    match (try! inst.idle(Budget { })) {
+        .Ok(_) => { }
+        _ => assertTrue(false, "idle did not give Ok"),
+    }
+    assertEq(inst.phase(), InstancePhase.Ready);
+}
+
+@Test
+fn anIdleIsForAReadyInstanceOnly(): void {
+    let halted = started("var i = 0\nwhile (i < 100000) {\n    i += 1\n}\n", Budget { fuel = 50 });
+    var said = "";
+    try {
+        halted.idle(Budget { });
+    } catch (e: InstanceMisuse) {
+        said = e.message();
+    }
+    assertEq(said, "idle on an instance that is suspended");
+}
+
+@Test
+fn aDetachedTasksPanicIsTheResultOfAnIdle(): void {
+    let inst = started("spawnDetached {\n    let xs = [1]\n    let y = xs[3]\n}\n");
+    var code = "";
+    var rounds = 0;
+    while (code == "" && rounds < 100) {
+        match (try! inst.idle(Budget { })) {
+            .Panic(p) => {
+                code = p.code;
+            }
+            _ => { }
+        }
+        rounds += 1;
+    }
+    assertTrue(code.startsWith("LYS-RT"), f"panic code '{code}'");
+}

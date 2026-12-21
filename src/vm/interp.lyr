@@ -151,14 +151,18 @@ import lyric_script.vm.heap {
 };
 import lyric_script.vm.descriptor { Interning, conforms };
 import lyric_script.vm.reload {
+    BindingPlan,
     CarryPlan,
     Rebuild,
     ReloadPlan,
     ReloadReport,
     BindingFate,
     carryOf,
+    defaultUsable,
     demoted,
+    hookFor,
     mentions,
+    mismatches,
     planReload,
     reportOf,
 };
@@ -713,6 +717,18 @@ pub struct InstanceMisuse :: [Error] {
     }
 }
 
+/// A `@Migrate` hook a reload cannot run (S9e): its parameter is not the old type of its `var`, or
+/// it reaches a top-level binding, whose value the new version does not have while the hooks run.
+/// Thrown before anything is touched: the instance runs on, its tasks alive.
+pub struct MigrateError :: [Error] {
+    binding: string,
+    reason: string,
+
+    pub fn message(): string {
+        return f"the @Migrate hook of '{this.binding}': {this.reason}";
+    }
+}
+
 /// A script loaded to be called (01 S9, S11; 07 Top; S8a1): its globals, tasks and timers live
 /// from `init` to `close`. `init` runs the top level once, then `call` runs a function of the
 /// module as the first task of that call. A task the call leaves waiting — detached, or on a
@@ -1061,11 +1077,26 @@ pub class Instance {
     /// is `result`; the instance stays on the new version whatever the end is. The objects of a
     /// changed type that can be rebuilt (S9d, `carryOf`) are rebuilt in place first, their defaults
     /// run on the new module: where one fails, nothing is swapped and `applied` is false.
+    ///
+    /// A `var` whose type changed, for which the new version has a `@Migrate` hook that takes the
+    /// old type (S9e), gets the hook's result as its value, and its initializer does not run: it
+    /// is `Migrated`. What it held is treated as a carried value is — its objects need
+    /// counterparts — and where they have none, the binding is `Reset` and the hook does not run.
+    /// The hooks run once each, in the order of the new state table, on the new module and on what
+    /// the budget has left, after the objects are rebuilt: a hook sees the new fields of a rebuilt
+    /// object with their defaults. A hook whose parameter is not the old type, or that reaches a
+    /// top-level binding (`defaultUsable`), is refused with a `MigrateError` before anything is
+    /// touched. Where a hook ends in an error, a panic, `exit` or the budget's end, the objects get
+    /// back the slots and descriptors they had, the old module, globals and interning are put
+    /// back, `applied` is false and `result` is the end: the old version stands, but for its tasks.
+    /// What a hook itself changed in an object it was given stays changed where the object was not
+    /// rebuilt; the slots of a rebuilt object are the old ones again, so what the hook wrote there
+    /// is gone.
     pub mut fn reload(
         next: Module,
         hosts: HostCall[],
         budget: Budget
-    ): Reloaded throws InstanceMisuse {
+    ): Reloaded throws [InstanceMisuse, MigrateError] {
         try this.take("reload");
         defer {
             this.give();
@@ -1084,8 +1115,24 @@ pub class Instance {
             throw InstanceMisuse { reason = "the module has no top level" };
         }
         let old = shared.module;
-        // a: what the two versions share
+        // a: what the two versions share, and whether the hooks can serve: where not, nothing is
+        // touched
         var plan = planReload(old, next);
+        let wrong = mismatches(old, next);
+        if (wrong.length() > 0) {
+            throw MigrateError { binding = wrong[0].binding, reason = wrong[0].reason };
+        }
+        for (b in plan.bindings) {
+            if (b.fate == BindingFate.Migrated) {
+                let hookFn = next.migrates[hookFor(next, b.name)].function;
+                if (!defaultUsable(next, hookFn)) {
+                    throw MigrateError {
+                        binding = b.name,
+                        reason = "the hook reads or writes a top-level binding, or calls what could: the new version's globals have no values while the hooks run",
+                    };
+                }
+            }
+        }
         // c: the tasks end where they stand, with `Cancelled`, on the old code and the old data
         this.at = InstancePhase.Running;
         // one budget for the whole reload: the task cancel, each default and the new top level
@@ -1134,13 +1181,15 @@ pub class Instance {
         let remap = remapOf(old, next, plan, carry, interning);
         let fallen: Set<string> = [];
         for (b in plan.bindings) {
-            if (b.fate == BindingFate.Carried) {
+            if (b.fate == BindingFate.Carried || b.fate == BindingFate.Migrated) {
                 let o = old.state[b.old];
                 let n = next.state[b.new];
                 // a value in scalar slots (a field-less enum's tag) has no descriptor for the walk
                 // to meet: a binding that can hold a type no value can be carried over for is not
-                // carried
-                var ok = o.countS == n.countS && o.countR == n.countR;
+                // carried. What a hook is given is the old value as it stands, whatever slots the
+                // new binding has.
+                var ok = b.fate == BindingFate.Migrated
+                    || (o.countS == n.countS && o.countR == n.countR);
                 for (name in b.reaches) {
                     ok = ok && !carry.blocked.contains(name);
                 }
@@ -1156,11 +1205,12 @@ pub class Instance {
         if (fallen.length() > 0) {
             plan = demoted(plan, next, fallen);
         }
-        // d: what the carried bindings hold, found once; the objects of the types that are
-        // rebuilt get their new slots before any object is touched (S9d)
+        // d: what the carried bindings hold, and what the hooks are given, found once; the objects
+        // of the types that are rebuilt get their new slots before any object is touched (S9d)
         let gs = [0 as uint64] * next.globalsS;
         let gr = refArray(next.globalsR);
         let carried: Set<int> = [];
+        let hooked = List<BindingPlan>.new();
         let w = Walk.new();
         for (b in plan.bindings) {
             if (b.fate == BindingFate.Carried) {
@@ -1180,6 +1230,14 @@ pub class Instance {
                 if (n.decl >= 0) {
                     carried.insert(n.decl);
                 }
+            } else if (b.fate == BindingFate.Migrated) {
+                let o = old.state[b.old];
+                var k = 0;
+                while (k < o.countR) {
+                    w.follow(shared.gr[o.firstR + k]);
+                    k += 1;
+                }
+                hooked.push(b);
             }
         }
         w.run();
@@ -1190,10 +1248,29 @@ pub class Instance {
             }
         }
         let staged = List<Staged>.new();
-        if (rebuilding.length() > 0) {
-            // a default is code of the new module: it runs on the new module, which stands in the
-            // run for the time being, with globals of no value — no default reads one
-            let was = (shared.module, shared.gs, shared.gr, shared.interning);
+        // what each hook is given, the slots of the old binding, before the globals stand aside
+        let given = List<Given>.new();
+        for (b in hooked) {
+            let o = old.state[b.old];
+            let ss = [0 as uint64] * o.countS;
+            let rs = refArray(o.countR);
+            var k = 0;
+            while (k < o.countS) {
+                ss[k] = shared.gs[o.firstS + k];
+                k += 1;
+            }
+            k = 0;
+            while (k < o.countR) {
+                rs[k] = shared.gr[o.firstR + k];
+                k += 1;
+            }
+            let hook = hookFor(next, b.name);
+            given.push(Given { function = next.migrates[hook].function, s = ss, r = rs });
+        }
+        // a default and a hook are code of the new module: they run on the new module, which
+        // stands in the run for the time being, with globals of no value — none reads one
+        let was = (shared.module, shared.gs, shared.gr, shared.interning);
+        if (rebuilding.length() > 0 || hooked.length() > 0) {
             shared.module = next;
             shared.gs = [0 as uint64] * next.globalsS;
             shared.gr = refArray(next.globalsR);
@@ -1201,34 +1278,25 @@ pub class Instance {
             let failed = stage(shared, next, remap, rebuilding, staged, spend);
             if (let out = failed) {
                 // the old version stays as it was, but for its tasks
-                let (m, s0, r0, i0) = was;
-                shared.module = m;
-                shared.gs = s0;
-                shared.gr = r0;
-                shared.interning = i0;
-                shared.queue = List<TaskState>.new();
-                shared.head = 0;
-                shared.first = null;
-                shared.failed = null;
-                shared.exitCode = null;
-                this.settle(
-                    match (out) {
-                        .Suspended => Outcome.Void,
-                        _ => out,
-                    }
-                );
-                let none = ReloadPlan { bindings = [], types = [] };
-                return Reloaded {
-                    report = reportOf(none),
-                    abandoned = abandoned,
-                    applied = false,
-                    result = resultOf(out, Boundary.Void, old),
-                };
+                this.restore(was);
+                return this.notTaken(out, abandoned, old);
             }
         }
-        // the swap, no script code between its parts: every object of a rebuilt type gets its new
-        // slots and descriptor — the same object, so each reference to it still reaches it —, the
-        // others the descriptor of the new module
+        // the objects take their new slots and descriptors — the same object, so each reference
+        // to it still reaches it —, the others the descriptor of the new module. Where a hook is
+        // to run, what each object had is kept, to put back if a hook fails.
+        let kept = List<Staged>.new();
+        let keptValues = List<ValueWas>.new();
+        if (hooked.length() > 0) {
+            for (o in w.objects) {
+                kept.push(
+                    Staged { obj = o, scalars = o.scalars, refs = o.refs, desc = o.typeDesc }
+                );
+            }
+            for (v in w.values) {
+                keptValues.push(ValueWas { value = v, desc = v.d });
+            }
+        }
         let rebuiltNow: Set<ScriptObject> = [];
         for (st in staged) {
             st.obj.scalars = st.scalars;
@@ -1247,6 +1315,68 @@ pub class Instance {
             if (let d = remap.map(v.d)) {
                 v.d = d;
             }
+        }
+        // the hooks, each once, in the order of the new state table, on the rest of the budget:
+        // the old value in, the new value out
+        let results = List<Outcome>.new();
+        var at = 0;
+        while (at < given.length()) {
+            let g = given[at];
+            let main = taskOf(next, g.function, g.s, g.r);
+            let res = onOwnTask(
+                () => callIn(shared, main, spend.fuel, untilDeadline(shared, spend), spend.alloc)
+            );
+            spendOf(shared, spend);
+            match (res) {
+                .Scalar(_) | .Ref(_) | .Slots(_, _) | .Void => {
+                    results.push(res);
+                }
+                _ => {
+                    // an error, a panic, `exit` or the budget's end: the objects are as they were
+                    // before the rebuild, the old version stays
+                    for (u in kept) {
+                        u.obj.scalars = u.scalars;
+                        u.obj.refs = u.refs;
+                        u.obj.typeDesc = u.desc;
+                    }
+                    for (u in keptValues) {
+                        u.value.d = u.desc;
+                    }
+                    this.restore(was);
+                    return this.notTaken(res, abandoned, old);
+                }
+            }
+            at += 1;
+        }
+        // the swap, no script code between its parts: what a hook gave is its binding's value
+        var done = 0;
+        while (done < hooked.length()) {
+            let n = next.state[hooked[done].new];
+            match (results[done]) {
+                .Scalar(bits) => {
+                    gs[n.firstS] = bits;
+                }
+                .Ref(x) => {
+                    gr[n.firstR] = x;
+                }
+                .Slots(ss, rs) => {
+                    var k = 0;
+                    while (k < n.countS && k < ss.length()) {
+                        gs[n.firstS + k] = ss[k];
+                        k += 1;
+                    }
+                    k = 0;
+                    while (k < n.countR && k < rs.length()) {
+                        gr[n.firstR + k] = rs[k];
+                        k += 1;
+                    }
+                }
+                _ => { }
+            }
+            if (n.decl >= 0) {
+                carried.insert(n.decl);
+            }
+            done += 1;
         }
         shared.module = next;
         shared.gs = gs;
@@ -1277,6 +1407,38 @@ pub class Instance {
         };
     }
 
+    // the module, globals and interning put back, where a default or a hook stood in the run
+    mut fn restore(was: (Module, uint64[], HeapRef[], Interning)): void {
+        let (m, s0, r0, i0) = was;
+        this.shared.module = m;
+        this.shared.gs = s0;
+        this.shared.gr = r0;
+        this.shared.interning = i0;
+    }
+
+    // the end of a reload that did not take: the old version stays but for its tasks, and `out`,
+    // the end of the default or the hook that failed, is told
+    mut fn notTaken(out: Outcome, tasks: int, old: Module): Reloaded {
+        let shared = this.shared;
+        shared.queue = List<TaskState>.new();
+        shared.head = 0;
+        shared.first = null;
+        shared.failed = null;
+        shared.exitCode = null;
+        this.settle(
+            match (out) {
+                .Suspended => Outcome.Void,
+                _ => out,
+            }
+        );
+        let none = ReloadPlan { bindings = [], types = [] };
+        return Reloaded {
+            report = reportOf(none),
+            abandoned = tasks,
+            applied = false,
+            result = resultOf(out, Boundary.Void, old),
+        };
+    }
     // the phase a call's end leaves the instance in
     mut fn settle(out: Outcome): void {
         this.at = match (out) {
@@ -1291,6 +1453,20 @@ pub class Instance {
             }
         }
     }
+}
+
+/// What a hook of a reload is given (S9e): its function in the new module and the slots of the old
+/// value.
+class Given {
+    function: int,
+    s: uint64[],
+    r: HeapRef[],
+}
+
+/// A type value and the descriptor it had before the reload re-pointed it (S9e).
+class ValueWas {
+    value: TypeValue,
+    desc: TypeDesc,
 }
 
 /// What a reload may still spend (S9d): the fuel and the bytes its budget gave, less what the

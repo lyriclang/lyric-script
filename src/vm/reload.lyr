@@ -12,6 +12,9 @@ pub enum BindingFate :: Equatable & Debug {
     Carried,
     /// a `let`, or a `var` that is new or was a `let`: its initializer runs again
     Recomputed,
+    /// a `var` whose type changed, for which the new version has a `@Migrate` hook of the old type
+    /// (S9e): its value is the hook's result, its initializer does not run
+    Migrated,
     /// a `var` whose type changed: it starts over with its initializer
     Reset,
     /// a binding the new version no longer has
@@ -125,13 +128,13 @@ fn together(new: Module, bindings: BindingPlan[]): BindingPlan[] {
 }
 
 /// `plan` with the bindings named in `names` demoted to `Reset` — a value the walk of the heap found
-/// no way to carry (S9c) — and the other bindings of their declarations `Recomputed`, as
-/// `planReload` does for a `var` whose type changed. A name that is no `Carried` binding of the
-/// plan changes nothing.
+/// no way to carry (S9c; for a `Migrated` binding, none to hand to its hook, S9e) — and the other
+/// bindings of their declarations `Recomputed`, as `planReload` does for a `var` whose type
+/// changed. A name that is no `Carried` or `Migrated` binding of the plan changes nothing.
 pub fn demoted(plan: ReloadPlan, new: Module, names: Set<string>): ReloadPlan {
     let out = List<BindingPlan>.new();
     for (b in plan.bindings) {
-        if (b.fate == .Carried && names.contains(b.name)) {
+        if ((b.fate == .Carried || b.fate == .Migrated) && names.contains(b.name)) {
             out.push(
                 BindingPlan {
                     name = b.name,
@@ -181,9 +184,22 @@ fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
         if (at >= 0) {
             let o = old.state[at];
             if (n.isVar && o.isVar) {
-                fate = if (n.sig == o.sig) BindingFate.Carried else BindingFate.Reset;
+                fate = if (n.sig == o.sig) {
+                    BindingFate.Carried
+                } else if (hookOf(new, n.name, o.sig) >= 0) {
+                    BindingFate.Migrated
+                } else {
+                    BindingFate.Reset
+                };
             }
-            let sigs = if (fate == .Reset) [n.sig, o.sig] else [n.sig];
+            // a migrated value is the old one for the hook: only the old type is reached
+            let sigs = if (fate == .Reset) {
+                [n.sig, o.sig]
+            } else if (fate == .Migrated) {
+                [o.sig]
+            } else {
+                [n.sig]
+            };
             reaches = reachesOf(old, new, sigs, changed);
         }
         out.push(BindingPlan { name = n.name, fate = fate, old = at, new = k, reaches = reaches });
@@ -198,6 +214,65 @@ fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
             );
         }
         k += 1;
+    }
+    return out.toArray();
+}
+
+/// The index in `m.migrates` of the hook of the binding `name` that takes the type `sig`, -1 for
+/// none.
+fn hookOf(m: Module, name: string, sig: string): int {
+    var k = 0;
+    while (k < m.migrates.length()) {
+        if (m.migrates[k].name == name && m.migrates[k].sig == sig) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// The hook of `new` for `binding` (S9e): its place in `new.migrates`, -1 for none.
+pub fn hookFor(new: Module, binding: string): int {
+    var k = 0;
+    while (k < new.migrates.length()) {
+        if (new.migrates[k].name == binding) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// A hook that cannot serve the reload (S9e): the binding it is for and why.
+pub struct Mismatch :: [Debug] {
+    pub binding: string,
+    pub reason: string,
+}
+
+/// The hooks of `new` that a reload from `old` finds wrong: a hook for a `var` that is one in both
+/// versions and whose type changed takes another type than the old one. A hook for a binding that
+/// is new, was a `let`, or keeps its type is ignored, as it has nothing to migrate. In the order of
+/// `new.migrates`.
+pub fn mismatches(old: Module, new: Module): Mismatch[] {
+    let out = List<Mismatch>.new();
+    let inOld = indexOfState(old.state);
+    let inNew = indexOfState(new.state);
+    for (h in new.migrates) {
+        let at = inOld.get(h.name) ?? -1;
+        let to = inNew.get(h.name) ?? -1;
+        if (at < 0 || to < 0) {
+            continue;
+        }
+        let o = old.state[at];
+        let n = new.state[to];
+        if (o.isVar && n.isVar && o.sig != n.sig && h.sig != o.sig) {
+            out.push(
+                Mismatch {
+                    binding = h.name,
+                    reason = f"the hook takes '{h.sig}', but the old '{h.name}' is '{o.sig}' and the new one '{n.sig}'",
+                }
+            );
+        }
     }
     return out.toArray();
 }
@@ -469,6 +544,8 @@ pub fn reachesChanged(old: Module, new: Module, plan: ReloadPlan, name: string):
 /// What a reload did, as names: the report of `run --watch` (01 S7a).
 pub struct ReloadReport :: [Debug] {
     pub carried: string[],
+    /// bindings whose value a `@Migrate` hook gave (S9e)
+    pub migrated: string[],
     pub recomputed: string[],
     pub reset: string[],
     pub dropped: string[],
@@ -481,6 +558,7 @@ pub struct ReloadReport :: [Debug] {
 /// The names of `plan` by fate, each list in the plan's order.
 pub fn reportOf(plan: ReloadPlan): ReloadReport {
     let carried = List<string>.new();
+    let migrated = List<string>.new();
     let recomputed = List<string>.new();
     let reset = List<string>.new();
     let dropped = List<string>.new();
@@ -489,6 +567,7 @@ pub fn reportOf(plan: ReloadPlan): ReloadReport {
     for (b in plan.bindings) {
         match (b.fate) {
             .Carried => carried.push(b.name),
+            .Migrated => migrated.push(b.name),
             .Recomputed => recomputed.push(b.name),
             .Reset => reset.push(b.name),
             .Dropped => dropped.push(b.name),
@@ -503,6 +582,7 @@ pub fn reportOf(plan: ReloadPlan): ReloadReport {
     }
     return ReloadReport {
         carried = carried.toArray(),
+        migrated = migrated.toArray(),
         recomputed = recomputed.toArray(),
         reset = reset.toArray(),
         dropped = dropped.toArray(),
@@ -515,8 +595,8 @@ pub fn reportOf(plan: ReloadPlan): ReloadReport {
 /// by newlines with none at the end; the empty report is the empty string.
 pub fn reportText(r: ReloadReport): string {
     let lines = List<string>.new();
-    let labels = ["carried", "recomputed", "reset", "dropped", "rebuilt", "gone"];
-    let lists = [r.carried, r.recomputed, r.reset, r.dropped, r.rebuilt, r.gone];
+    let labels = ["carried", "migrated", "recomputed", "reset", "dropped", "rebuilt", "gone"];
+    let lists = [r.carried, r.migrated, r.recomputed, r.reset, r.dropped, r.rebuilt, r.gone];
     var k = 0;
     while (k < lists.length()) {
         if (lists[k].length() > 0) {

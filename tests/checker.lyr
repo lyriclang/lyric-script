@@ -294,3 +294,148 @@ fn anAssignmentWhereANamedArgumentWasMeantSaysSo(): void {
     assertEq(errs(f + "f(1, errors: true)"), []);
     assertEq(errs(f + "let g = () => f(1, errors = true)"), ["LYS-SEM0002"]);
 }
+
+// `@Migrate` (S9e): the hook of a top-level `var` whose type a reload changes
+fn hookSays(source: string): string[] {
+    let out = List<string>.new();
+    for (e in checkModule(parse(source).module).errors) {
+        out.push(f"{e.code}: {e.message}");
+    }
+    return out.toArray();
+}
+
+let hooked: string = "var score: float = 0.0\n";
+
+@Test
+fn aMigrateHookOfTheVarsTypeIsAccepted(): void {
+    assertEq(errs(hooked + "@Migrate\nfn score(old: int): float = old as float\n"), []);
+    // its body is checked as any function's, and it may throw
+    assertEq(
+        errs(
+            "struct Oops :: Error {\n    fn message(): string = \"oops\"\n}\n"
+                + hooked
+                + "@Migrate\nfn score(old: int): float throws Oops {\n    throw Oops { }\n}\n"
+        ),
+        []
+    );
+    assertEq(
+        errs(
+            "struct Old {\n    n: int\n}\nvar score: float = 0.0\n@Migrate\nfn score(old: Old): float = old.n as float\n"
+        ),
+        []
+    );
+}
+
+@Test
+fn aMigrateHookIsNoNameOfTheScript(): void {
+    let hook = "@Migrate\nfn score(old: int): float = old as float\n";
+    // it does not clash with the var, and the var is still the name
+    assertEq(errs(hooked + hook + "println(score + 1.0)"), []);
+    // it cannot be called, nor taken as a value
+    assertEq(errs(hooked + hook + "println(score(3))"), ["LYS-SEM0013"]);
+    // with no var of its name the hook is no name either
+    assertEq(
+        errs("var other: float = 0.0\n" + hook + "println(score(3))"),
+        ["LYS-SEM0002", "LYS-SEM0935"]
+    );
+    assertEq(errs(hooked + hook + "let f = score\nprintln(f(1))"), ["LYS-SEM0013"]);
+    // a function of the same name is another thing
+    assertEq(errs(hooked + hook + "fn other(): int = 1\n"), []);
+}
+
+@Test
+fn aMigrateHookIsNotExportedToTheHost(): void {
+    let p = checkModule(parse(hooked + "@Migrate\nfn score(old: int): float = old as float\npub fn f(): int = 1\n").module);
+    assertEq(p.errors.length(), 0);
+    let names = List<string>.new();
+    for (f in p.program.functions) {
+        if (f.isPub && f.owner < 0 && f.file == "") {
+            names.push(f.name);
+        }
+    }
+    assertEq(names.toArray().contains("<migrate score>"), false);
+    assertEq(p.program.migrates.length(), 1);
+}
+
+@Test
+fn aMigrateStandsOnlyOnATopLevelFunction(): void {
+    assertEq(
+        hookSays("@Migrate\nstruct S {\n    n: int\n}\n"),
+        ["LYS-SEM0933: '@Migrate' stands only on a top-level function of the script's own modules"]
+    );
+    assertEq(
+        hookSays("class C {\n    @Migrate\n    fn f(): int = 1\n}\n"),
+        ["LYS-SEM0933: '@Migrate' stands only on a top-level function of the script's own modules"]
+    );
+    assertEq(errs("@Migrate\nenum E {\n    A,\n}\n"), ["LYS-SEM0933"]);
+}
+
+@Test
+fn aMigrateHookTakesOneParameterAndGivesAValue(): void {
+    assertEq(
+        hookSays(hooked + "@Migrate\nfn score(): float = 1.0\n"),
+        ["LYS-SEM0934: the hook 'score' takes exactly one parameter, the old value of the `var`"]
+    );
+    assertEq(
+        errs(hooked + "@Migrate\nfn score(a: int, b: int): float = 1.0\n"),
+        ["LYS-SEM0934"]
+    );
+    assertEq(
+        hookSays(hooked + "@Migrate\nfn score<T>(old: T): float = 1.0\n"),
+        ["LYS-SEM0934: the hook 'score' has no type parameters: the old type is known"]
+    );
+    assertEq(
+        hookSays(hooked + "@Migrate\nfn score(old: int): void {\n}\n"),
+        ["LYS-SEM0934: the hook 'score' gives the new value of the `var`: its result is not void"]
+    );
+    assertEq(
+        hookSays(hooked + "@Migrate(\"x\")\nfn score(old: int): float = 1.0\n"),
+        ["LYS-SEM0934: '@Migrate' takes no arguments"]
+    );
+}
+
+@Test
+fn aMigrateHookNeedsAVarOfItsName(): void {
+    assertEq(
+        hookSays("@Migrate\nfn score(old: int): float = 1.0\n"),
+        ["LYS-SEM0935: the hook 'score' has no top-level `var score` in its module to migrate"]
+    );
+    assertEq(
+        hookSays("let score: float = 0.0\n@Migrate\nfn score(old: int): float = 1.0\n"),
+        [
+            "LYS-SEM0935: the hook 'score' is for a `let`: a `let` is computed again by a reload, only a `var` has a value to migrate",
+        ]
+    );
+    assertEq(
+        hookSays("var (score, b) = (0.0, 1)\n@Migrate\nfn score(old: int): float = 1.0\n"),
+        [
+            "LYS-SEM0935: the hook 'score' is for a `var` declared with others: a hook belongs to a `var` declared alone",
+        ]
+    );
+    // a var of a block is no top-level var
+    assertEq(
+        errs("if (true) {\n    var score = 1.0\n    println(score)\n}\n@Migrate\nfn score(old: int): float = 1.0\n"),
+        ["LYS-SEM0935"]
+    );
+}
+
+@Test
+fn aMigrateHookGivesTheTypeOfItsVar(): void {
+    assertEq(
+        hookSays(hooked + "@Migrate\nfn score(old: int): int = 1\n"),
+        ["LYS-SEM0936: the hook 'score' gives 'int', but the `var score` is 'float'"]
+    );
+    assertEq(errs("var s: string = \"\"\n@Migrate\nfn s(old: int): ?string = null\n"), ["LYS-SEM0936"]);
+}
+
+@Test
+fn aVarHasOneMigrateHookAtMost(): void {
+    assertEq(
+        hookSays(
+            hooked + "@Migrate\nfn score(old: int): float = 1.0\n@Migrate\nfn score(old: string): float = 2.0\n"
+        ),
+        ["LYS-SEM0937: the `var score` has two `@Migrate` hooks"]
+    );
+    // a plain function of the name stands beside them
+    assertEq(errs(hooked + "@Migrate\nfn score(old: int): float = 1.0\nfn score(a: int, b: int): int = a\n"), []);
+}

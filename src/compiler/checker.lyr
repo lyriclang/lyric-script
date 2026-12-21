@@ -73,6 +73,7 @@ import lyric_script.compiler.typed {
     FnInfo,
     GlobalInfo,
     InitFn,
+    MigrateFn,
     ListOp,
     Native,
     ParamInfo,
@@ -218,6 +219,7 @@ fn checkModule(
     c.checkMain(module);
     c.checkImports();
     c.checkBodies();
+    c.checkMigrates();
     c.unusedImports();
     c.checkThrows();
     c.fillTextSlot();
@@ -672,6 +674,9 @@ class Checker {
     descThunks: Map<string, int>,
     // S9d: the functions that give the defaults of fields
     fieldInits: List<InitFn>,
+    // S9e: the functions that are `@Migrate` hooks, by index, and what `checkMigrates` made of them
+    hooks: List<int>,
+    migrates: List<MigrateFn>,
     // while a generic block's conformances are checked: its parameters (05 §13 rule 3)
     var blockCond: TypeParamInfo[] = [],
     // the entries of the built-in types that have methods or conformances, by name
@@ -710,6 +715,8 @@ class Checker {
             staticInits = List<StaticInit>.new(),
             descThunks = Map<string, int>.new(),
             fieldInits = List<InitFn>.new(),
+            hooks = List<int>.new(),
+            migrates = List<MigrateFn>.new(),
             ctx = FnCtx.new(-1, Ty.Void, false, false),
         };
     }
@@ -733,6 +740,7 @@ class Checker {
             modPaths = this.modNames,
             ownMods = this.ownMods(),
             fieldInits = this.fieldInits.toArray(),
+            migrates = this.migrates.toArray(),
         };
     }
 
@@ -750,6 +758,16 @@ class Checker {
             }
         }
         return own;
+    }
+
+    /// Whether the top-level function `f` is a `@Migrate` hook of the script's own modules (S9e).
+    mut fn isHook(f: FnDecl): bool {
+        for (a in f.attributes) {
+            if (a.name == "Migrate") {
+                return this.ownMods().contains(fileModule(f.span.file));
+            }
+        }
+        return false;
     }
 
     /// The key a declaration of the current module is registered under: "<path>::<name>" in a
@@ -1762,7 +1780,11 @@ class Checker {
                                 this.keepPrivate(a.name, a.isPub, a.isInternal);
                             }
                         }
-                        .Fn(f) => this.keepPrivate(f.name, f.isPub, f.isInternal),
+                        .Fn(f) => {
+                            if (!this.isHook(f)) {
+                                this.keepPrivate(f.name, f.isPub, f.isInternal);
+                            }
+                        }
                         .Import(im) => this.bindImport(im),
                     }
                 }
@@ -6570,7 +6592,7 @@ class Checker {
     mut fn checkAttributes(module: Module): void {
         for (item in module.items) {
             match (item) {
-                .Decl(.Fn(f)) => this.attributesOf(f.attributes, this.inHost(f.span)),
+                .Decl(.Fn(f)) => this.attributesOf(f.attributes, this.inHost(f.span), f),
                 .Decl(.Type(t)) => {
                     this.attributesOf(t.attributes, false);
                     // a method of a handle of the host may ask for a right (S8f3a)
@@ -6761,7 +6783,9 @@ class Checker {
         return keyed && t.args[1] != Ty.Void && this.crossesBoundary(t.args[1]);
     }
 
-    mut fn attributesOf(attrs: Attribute[], host: bool): void {
+    /// `top` is the declaration where the attribute stands on a top-level function, `null` on any
+    /// other declaration.
+    mut fn attributesOf(attrs: Attribute[], host: bool, top: ?FnDecl = null): void {
         let seen = Set<string>.new();
         for (a in attrs) {
             if (seen.contains(a.name)) {
@@ -6795,6 +6819,7 @@ class Checker {
                         );
                     }
                 }
+                "Migrate" => this.migrateAttribute(a, top),
                 _ => this.errorHelp(
                     "LYS-SEM0011",
                     f"there is no attribute '@{a.name}'",
@@ -6805,16 +6830,53 @@ class Checker {
         }
     }
 
-    /// Registers a function or a method and its signature; returns its index.
+    /// `@Migrate` (S9e; 01 S7a): the hook of a top-level `var` whose type a reload changes. It
+    /// stands on a top-level function of one of the script's own modules that takes one parameter
+    /// and has no type parameters; it is no name of the script and the host does not reach it.
+    /// That a `var` of its name stands beside it and its result is that `var`'s type is checked
+    /// once the globals are known (`checkMigrates`).
+    mut fn migrateAttribute(a: Attribute, top: ?FnDecl): void {
+        let f = top;
+        if (f == null || !this.ownMods().contains(fileModule(f.span.file))) {
+            this.error(
+                "LYS-SEM0933",
+                "'@Migrate' stands only on a top-level function of the script's own modules",
+                a.span
+            );
+            return;
+        }
+        if (a.args.length() > 0) {
+            this.error("LYS-SEM0934", "'@Migrate' takes no arguments", a.span);
+        }
+        if (f.params.length() != 1) {
+            this.error(
+                "LYS-SEM0934",
+                f"the hook '{f.name}' takes exactly one parameter, the old value of the `var`",
+                f.span
+            );
+        }
+        if (f.typeParams.length() > 0) {
+            this.error(
+                "LYS-SEM0934",
+                f"the hook '{f.name}' has no type parameters: the old type is known",
+                f.span
+            );
+        }
+    }
+
+    /// Registers a function or a method and its signature; returns its index. A `@Migrate` hook
+    /// of a top-level `var` (S9e) is registered under no name of the script, as `<migrate score>`:
+    /// it clashes with nothing, no code calls it, no host reaches it.
     mut fn declareFn(f: FnDecl, owner: int): int {
         let index = this.functions.length();
+        let hook = owner < 0 && this.isHook(f);
         let info = FnInfo {
-            name = f.name,
+            name = if (hook) f"<migrate {f.name}>" else f.name,
             owner = owner,
             isStatic = f.isStatic || owner < 0,
             line = f.span.line,
             file = this.fileText(fileModule(f.span.file)),
-            isPub = f.isPub && !f.isInternal,
+            isPub = f.isPub && !f.isInternal && !hook,
         };
         // `Self` in its signature: its type's (S3i)
         let savedSelf = this.selfTyIs;
@@ -6946,7 +7008,9 @@ class Checker {
         this.functions.push(info);
         this.fnDecls.push(f);
         this.fnStates.push(state);
-        if (owner < 0) {
+        if (hook) {
+            this.hooks.push(index);
+        } else if (owner < 0) {
             let same = this.fnByName.get(this.declKey(f.name));
             if (same != null) {
                 // counts that meet for any number, a default widening one (Lyric 5 08 §1.2 rule 2;
@@ -8193,6 +8257,80 @@ class Checker {
                 }
             }
             k += 1;
+        }
+    }
+
+    /// S9e: each `@Migrate` hook belongs to a top-level `var` of its module with its name, declared
+    /// alone, and gives that `var`'s type; a `var` has one hook at most.
+    mut fn checkMigrates(): void {
+        let hooked = Map<int, int>.new();
+        for (k in this.hooks.toArray()) {
+            let decl = this.fnDecls[k];
+            if (decl == null) {
+                continue;
+            }
+            let m = fileModule(decl.span.file);
+            let at = decl.span;
+            let name = decl.name;
+            let result = this.functions[k].returns;
+            if (result == .Void) {
+                this.error(
+                    "LYS-SEM0934",
+                    f"the hook '{name}' gives the new value of the `var`: its result is not void",
+                    at
+                );
+            }
+            let key = keyIn(this.modNames.get(m) ?? "", m, name);
+            let g = this.globalIndex.get(key);
+            if (g == null || this.globals[g].mod != m) {
+                this.error(
+                    "LYS-SEM0935",
+                    f"the hook '{name}' has no top-level `var {name}` in its module to migrate",
+                    at
+                );
+                continue;
+            }
+            let global = this.globals[g];
+            if (!global.isVar) {
+                this.error(
+                    "LYS-SEM0935",
+                    f"the hook '{name}' is for a `let`: a `let` is computed again by a reload, only a `var` has a value to migrate",
+                    at
+                );
+                continue;
+            }
+            var siblings = 0;
+            for (o in this.globals) {
+                if (o.mod == m && o.decl == global.decl && global.decl >= 0) {
+                    siblings += 1;
+                }
+            }
+            if (siblings > 1) {
+                this.error(
+                    "LYS-SEM0935",
+                    f"the hook '{name}' is for a `var` declared with others: a hook belongs to a `var` declared alone",
+                    at
+                );
+                continue;
+            }
+            if (result != .Void && result != .Unknown && tyKey(result) != tyKey(global.ty)) {
+                this.error(
+                    "LYS-SEM0936",
+                    f"the hook '{name}' gives '{this.tyName(result)}', but the `var {name}` is '{this.tyName(global.ty)}'",
+                    at
+                );
+                continue;
+            }
+            if (hooked.containsKey(g)) {
+                this.error(
+                    "LYS-SEM0937",
+                    f"the `var {name}` has two `@Migrate` hooks",
+                    at
+                );
+                continue;
+            }
+            hooked.insert(g, k);
+            this.migrates.push(MigrateFn { global = g, function = k });
         }
     }
 

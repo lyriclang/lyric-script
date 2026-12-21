@@ -3850,6 +3850,17 @@ Form eines Konformanzfalls mit mehreren Quellen. `run --watch` hält den Lauf of
 neu; läuft das Top-Level noch, wird es abgebrochen, und steht die Instanz danach nicht bereit, beginnt der Lauf
 neu. Dazu `lyrs_instance_reload`. S9f2 in lyric-spec: Kapitel 17 und 14, Konformanzfälle.
 
+**S9f1 ✔ (2026-12-21).** `run --reload`, `run --watch` (`src/livereload.lyr` entscheidet, `src/cli.lyr` führt aus),
+`lyrs_instance_reload` mit `lyrs_reload_applied`, `_report`, `_abandoned`, `_result`; die ABI-Version bleibt 1.
+Diagnosen `LYS-CLI0013` bis `0015`. Neu: `Instance.idle(budget)` lässt Tasks und Timer laufen, die ein beendetes
+Top-Level hinterließ. Befund: `abort` hinterlässt immer `Ended`; ändert sich die Datei, während das Top-Level noch
+läuft, beginnt `--watch` deshalb immer neu und behält keinen Zustand. Nicht geprüft: die Rechte-Abfrage am
+Terminal bei einem Reload, und `--watch` mit `--json` als Prozesstest.
+
+**Format (2026-12-21).** Der Formatter von 5.1.1 weicht von 5.0.2 nur in der Schreibweise eines Lambdas als
+letztem Argument ab. Mit dieser Rückwandlung trifft er alle 100 Dateien von `b692936` exakt; der Stand ist damit
+gegen das Format der CI geprüft.
+
 ## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
 
 - **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am

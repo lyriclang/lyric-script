@@ -3861,6 +3861,11 @@ Terminal bei einem Reload, und `--watch` mit `--json` als Prozesstest.
 letztem Argument ab. Mit dieser Rückwandlung trifft er alle 100 Dateien von `b692936` exakt; der Stand ist damit
 gegen das Format der CI geprüft.
 
+**S9f2 ✔ und Abschluss ✔ (2026-12-21).** Spec: Kapitel 17 (Regeln 7–14), 14 (Regeln 8 und 9), 13 (Regel 12),
+11; 59 Konformanzfälle zum Reload, im Runner `run-option:` und `in-case-dir`. Abschluss: jede Meldung der CLI
+leert zuerst stdout; unter `--json` ist jede Meldung eines Reloads ein Objekt; beide Beispiel-Hosts laden einen
+Mod neu und behalten seinen Zustand. Austrittskriterium erfüllt, sobald die CI auf allen Plattformen grün ist.
+
 ## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
 
 - **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am

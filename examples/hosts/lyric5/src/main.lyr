@@ -1,13 +1,17 @@
 //! A host of Lyric 5's (design/v1, 11 Emb a, Hst; S8i): a game that gives its mods the module
 //! `host.game`, written once as the static methods of a struct — `@ScriptApi` makes the `.lyrs`
 //! file and the registration. A mod runs under a budget: one that loops forever is halted, and the
-//! game goes on; one that asks for a right the game does not give does not load.
+//! game goes on; one that asks for a right the game does not give does not load. At its end the
+//! game reloads a mod while it runs (`Vm.reload`): the mod keeps its state, a new version that does
+//! not compile is refused, a `@Migrate` hook changes the type of a counter, and a callback kept
+//! before the reload is stale after it.
 import std.collections { Map };
 import std.io { println };
-import lyric_script.embed { LoadError, vmOf };
+import lyric_script.embed { LoadError, Vm, vmOf };
 import lyric_script.scriptapi { Requires, ScriptApi };
-import lyric_script.vm.interp { Budget, CallResult, Instance };
-import lyric_script.vm.value { Value };
+import lyric_script.vm.interp { Budget, CallResult, Instance, InstanceMisuse, MigrateError };
+import lyric_script.vm.reload { reportText };
+import lyric_script.vm.value { Callback, Value };
 
 /// What the game knows of its world.
 class World {
@@ -91,6 +95,86 @@ pub fn win() {
 }
 """;
 
+/// The callback the game kept last: what `host.events.hold` was given.
+class Events {
+    var kept: ?Callback = null,
+}
+
+let events: Events = Events { };
+
+// the mod of the reload scene, in four versions: the first, a second that changes `visit` and gives
+// `Hero` a field, one that does not compile, and one that changes the type of `visits`
+let reload1: string = """
+import host.events { hold }
+class Hero {
+    var name: string
+    var hp: int
+}
+var visits = 0
+var hero = Hero { name = "Ada", hp = 10 }
+var party: Hero[] = [hero]
+let edition = "one"
+fn bonus(n: int): int = n + 1
+hold(bonus)
+pub fn visit(): int {
+    visits += 1
+    hero.hp += 2
+    return visits
+}
+pub fn describe(): string = f"{edition}: visits={visits} hp={hero.hp} party={party[0].hp}"
+""";
+
+let reload2: string = """
+import host.events { hold }
+class Hero {
+    var name: string
+    var hp: int
+    var mana: int = 5
+}
+var visits = 0
+var hero = Hero { name = "Ada", hp = 10 }
+var party: Hero[] = [hero]
+let edition = "two"
+fn bonus(n: int): int = n + 100
+hold(bonus)
+pub fn visit(): int {
+    visits += 10
+    hero.hp += 2
+    return visits
+}
+pub fn describe(): string =
+    f"{edition}: visits={visits} hp={hero.hp} mana={hero.mana} party={party[0].hp}"
+""";
+
+let reload3: string = """
+var visits = 0
+pub fn visit(): int = "ten"
+""";
+
+let reload4: string = """
+import host.events { hold }
+class Hero {
+    var name: string
+    var hp: int
+    var mana: int = 5
+}
+var visits: float = 0.0
+@Migrate
+fn visits(old: int): float = old as float + 0.5
+var hero = Hero { name = "Ada", hp = 10 }
+var party: Hero[] = [hero]
+let edition = "four"
+fn bonus(n: int): int = n + 1000
+hold(bonus)
+pub fn visit(): int {
+    visits += 1.0
+    hero.hp += 2
+    return visits as int
+}
+pub fn describe(): string =
+    f"{edition}: visits={visits} hp={hero.hp} mana={hero.mana} party={party[0].hp}"
+""";
+
 // what a call gave, as the game shows it
 fn shown(r: CallResult): string {
     return match (r) {
@@ -110,9 +194,113 @@ fn call(inst: Instance, name: string, args: Value[], budget: Budget): string {
     }
 }
 
+// a function of the mod that gives an int or a string, as `name() = ...`
+fn callMod(inst: Instance, name: string): void {
+    var said = "ended otherwise";
+    try {
+        match (inst.call(name, [], Budget { })) {
+            .Ok(.Int(i)) => {
+                said = f"{i}";
+            }
+            .Ok(.Str(text)) => {
+                said = text;
+            }
+            _ => { }
+        }
+    } catch (e: Error) {
+        said = f"the host's mistake: {e.message()}";
+    }
+    println(f"{name}() = {said}");
+}
+
+// the callback the game kept, called with 4
+fn callKept(label: string, cb: Callback, inst: Instance): void {
+    var said = "ended otherwise";
+    try {
+        match (inst.invoke(cb, [Value.Int(4)], Budget { })) {
+            .Ok(.Int(i)) => {
+                said = f"{i}";
+            }
+            .Stale => {
+                said = "stale";
+            }
+            _ => { }
+        }
+    } catch (e: Error) {
+        said = f"the host's mistake: {e.message()}";
+    }
+    println(f"{label}(4) = {said}");
+}
+
+fn firstLine(text: string): string {
+    for (line in text.split("\n")) {
+        return line.toString();
+    }
+    return "";
+}
+
+// reloads the mod with `source`: the report of a reload that took place, or why none did
+fn reloadMod(vm: Vm, inst: Instance, what: string, source: string): void {
+    try {
+        let r = vm.reload(inst, "reload.lyrs", source, Budget { });
+        let state = if (r.applied) "applied" else "not applied";
+        println(f"reload {what}: {state}\n{reportText(r.report)}");
+    } catch (e: LoadError) {
+        println(f"reload {what}: refused: {firstLine(e.message())}");
+    } catch (e: InstanceMisuse) {
+        println(f"reload {what}: the host's mistake: {e.message()}");
+    } catch (e: MigrateError) {
+        println(f"reload {what}: the hook does not fit: {e.message()}");
+    }
+}
+
+// the close of S9: a mod is reloaded while it runs and keeps its state
+fn reloadScene(vm: Vm): void {
+    println("");
+    println("reload:");
+    let inst = try! vm.load("reload.lyrs", reload1);
+    try! inst.init(Budget { });
+    let first = events.kept!;
+    callMod(inst, "describe");
+    callMod(inst, "visit");
+    callMod(inst, "visit");
+    callMod(inst, "visit");
+    callMod(inst, "describe");
+    callKept("kept", first, inst);
+    // a new `visit`, a class with a field more: the counter and the object stay
+    reloadMod(vm, inst, "v2", reload2);
+    callMod(inst, "describe");
+    callMod(inst, "visit");
+    callMod(inst, "describe");
+    callKept("kept", first, inst);
+    callKept("kept anew", events.kept!, inst);
+    // a version that does not compile is refused, the mod answers as before
+    reloadMod(vm, inst, "v3", reload3);
+    callMod(inst, "visit");
+    // the counter changes its type: its hook gives the new value
+    reloadMod(vm, inst, "v4", reload4);
+    callMod(inst, "describe");
+    callMod(inst, "visit");
+}
+
 fn main(): void {
     let vm = vmOf();
     try! Game.register(vm);
+    try! vm.host("events", "fn hold(f: fn(int) -> int): void\n");
+    try! vm.implement(
+        "events",
+        "hold",
+        (caller, args) => {
+            match (args[0]) {
+                .Callback(cb) => {
+                    try! caller.keep(cb);
+                    events.kept = cb;
+                }
+                _ => { }
+            }
+            Value.Void
+        }
+    );
     println("host.game:");
     println(Game.scriptSource());
     let inst = try! vm.load("mod.lyrs", mod);
@@ -136,4 +324,5 @@ fn main(): void {
         println(f"the cheat: {e.message()}");
     }
     println(f"score = {world.score}");
+    reloadScene(vm);
 }

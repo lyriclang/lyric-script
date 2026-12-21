@@ -1,7 +1,9 @@
 /* A host of C's (design/v1, 11 Emb b; the close of S8): a game that gives its mods the module
  * `host.game`, implemented in C through liblyric_script. A mod runs under a budget: one that loops
  * forever is halted and aborted, and the game goes on; one that asks for a right the game does not
- * give does not load.
+ * give does not load. At its end the game reloads a mod while it runs (lyrs_instance_reload): the
+ * mod keeps its state, a new version that does not compile is refused, a @Migrate hook changes the
+ * type of a counter, and a callback kept before the reload is stale after it.
  *
  * Built against the library and its header from `lyric5 build --lib`:
  *   zig cc examples/hosts/c/host.c -I out/debug/<target> out/debug/<target>/liblyric_script.a <libs> */
@@ -23,6 +25,8 @@ static const char *gameModule =
     "@Requires(\"cheats\")\n"
     "fn setScore(n: int)\n";
 
+static const char *eventsModule = "fn hold(f: fn(int) -> int): void\n";
+
 static const char *mod =
     "import host.game { add, say, score }\n"
     "pub fn onTick(n: int): int {\n"
@@ -42,6 +46,75 @@ static const char *cheat =
     "pub fn win() {\n"
     "    setScore(1000000)\n"
     "}\n";
+
+/* the mod of the reload scene, in four versions: the first, a second that changes `visit` and gives
+ * `Hero` a field, one that does not compile, and one that changes the type of `visits` */
+static const char *reload1 =
+    "import host.events { hold }\n"
+    "class Hero {\n"
+    "    var name: string\n"
+    "    var hp: int\n"
+    "}\n"
+    "var visits = 0\n"
+    "var hero = Hero { name = \"Ada\", hp = 10 }\n"
+    "var party: Hero[] = [hero]\n"
+    "let edition = \"one\"\n"
+    "fn bonus(n: int): int = n + 1\n"
+    "hold(bonus)\n"
+    "pub fn visit(): int {\n"
+    "    visits += 1\n"
+    "    hero.hp += 2\n"
+    "    return visits\n"
+    "}\n"
+    "pub fn describe(): string = f\"{edition}: visits={visits} hp={hero.hp} party={party[0].hp}\"\n";
+
+static const char *reload2 =
+    "import host.events { hold }\n"
+    "class Hero {\n"
+    "    var name: string\n"
+    "    var hp: int\n"
+    "    var mana: int = 5\n"
+    "}\n"
+    "var visits = 0\n"
+    "var hero = Hero { name = \"Ada\", hp = 10 }\n"
+    "var party: Hero[] = [hero]\n"
+    "let edition = \"two\"\n"
+    "fn bonus(n: int): int = n + 100\n"
+    "hold(bonus)\n"
+    "pub fn visit(): int {\n"
+    "    visits += 10\n"
+    "    hero.hp += 2\n"
+    "    return visits\n"
+    "}\n"
+    "pub fn describe(): string =\n"
+    "    f\"{edition}: visits={visits} hp={hero.hp} mana={hero.mana} party={party[0].hp}\"\n";
+
+static const char *reload3 =
+    "var visits = 0\n"
+    "pub fn visit(): int = \"ten\"\n";
+
+static const char *reload4 =
+    "import host.events { hold }\n"
+    "class Hero {\n"
+    "    var name: string\n"
+    "    var hp: int\n"
+    "    var mana: int = 5\n"
+    "}\n"
+    "var visits: float = 0.0\n"
+    "@Migrate\n"
+    "fn visits(old: int): float = old as float + 0.5\n"
+    "var hero = Hero { name = \"Ada\", hp = 10 }\n"
+    "var party: Hero[] = [hero]\n"
+    "let edition = \"four\"\n"
+    "fn bonus(n: int): int = n + 1000\n"
+    "hold(bonus)\n"
+    "pub fn visit(): int {\n"
+    "    visits += 1.0\n"
+    "    hero.hp += 2\n"
+    "    return visits as int\n"
+    "}\n"
+    "pub fn describe(): string =\n"
+    "    f\"{edition}: visits={visits} hp={hero.hp} mana={hero.mana} party={party[0].hp}\"\n";
 
 /* what failed last, as the runtime says it */
 static const char *failure(void) {
@@ -93,6 +166,17 @@ static int64_t setScore(void *userdata, int64_t call, int64_t *args, int64_t cou
     return v;
 }
 
+/* host.events.hold: the game keeps the callback the mod gives it */
+static int64_t kept = 0;
+
+static int64_t hold(void *userdata, int64_t call, int64_t *args, int64_t count) {
+    int64_t v = 0;
+    (void)userdata, (void)count;
+    lyrs_call_keep(call, args[0], &kept);
+    lyrs_void(&v);
+    return v;
+}
+
 /* how a call ended, as the game shows it */
 static void show(const char *what, int64_t r) {
     int64_t kind = -1, v = 0, n = 0;
@@ -112,6 +196,103 @@ static void show(const char *what, int64_t r) {
     lyrs_release(r);
 }
 
+/* the text a value holds, in a buffer of the caller's */
+static const char *textOf(int64_t v, char *buf, size_t size) {
+    int64_t n = 0;
+    lyrs_value_text(v, (uint8_t *)buf, (int64_t)size - 1, &n);
+    buf[n < (int64_t)size - 1 ? n : (int64_t)size - 1] = 0;
+    return buf;
+}
+
+/* a function of the mod that gives an int or a string, printed as `name() = ...` */
+static void callMod(int64_t inst, const char *name) {
+    int64_t r = 0, v = 0, kind = -1, n = 0;
+    char buf[256];
+    lyrs_instance_call(inst, name, NULL, 0, unlimited, &r);
+    lyrs_result_kind(r, &kind);
+    lyrs_result_value(r, &v);
+    if (kind != 0) {
+        printf("%s() = ended as kind %lld\n", name, (long long)kind);
+    } else if (strcmp(name, "describe") == 0) {
+        printf("%s() = %s\n", name, textOf(v, buf, sizeof buf));
+    } else {
+        lyrs_value_int(v, &n);
+        printf("%s() = %lld\n", name, (long long)n);
+    }
+    lyrs_release(r);
+}
+
+/* the callback the game kept, called with 4 */
+static void callKept(const char *label, int64_t cb, int64_t inst) {
+    int64_t arg = intValue(4), r = 0, kind = -1, v = 0, n = 0;
+    lyrs_instance_invoke(inst, cb, &arg, 1, unlimited, &r);
+    lyrs_result_kind(r, &kind);
+    if (kind == 0) {
+        lyrs_result_value(r, &v);
+        lyrs_value_int(v, &n);
+        printf("%s(4) = %lld\n", label, (long long)n);
+    } else {
+        printf("%s(4) = %s\n", label, kind == 5 ? "stale" : "ended otherwise");
+    }
+    lyrs_release(arg);
+    lyrs_release(r);
+}
+
+/* reloads the mod with `source`: the report of a reload that took place, or why none did */
+static void reloadMod(int64_t inst, const char *what, const char *source) {
+    int64_t reload = 0, n = 0;
+    bool applied = false;
+    char buf[512];
+    if (lyrs_instance_reload(inst, "reload.lyrs", source, unlimited, &reload) != LYR_OK) {
+        char *line = (char *)failure();
+        char *end = strchr(line, '\n');
+        if (end != NULL) {
+            *end = 0;
+        }
+        printf("reload %s: refused: %s\n", what, line);
+        return;
+    }
+    lyrs_reload_applied(reload, &applied);
+    lyrs_reload_report(reload, (uint8_t *)buf, sizeof buf - 1, &n);
+    buf[n] = 0;
+    printf("reload %s: %s\n%s\n", what, applied ? "applied" : "not applied", buf);
+    lyrs_release(reload);
+}
+
+/* the close of S9: a mod is reloaded while it runs and keeps its state */
+static void reloadScene(int64_t vm) {
+    int64_t inst = 0, r = 0, first = 0;
+    printf("\nreload:\n");
+    if (lyrs_vm_load(vm, "reload.lyrs", reload1, NULL, 0, false, false, 0, &inst) != LYR_OK) {
+        printf("the reload mod: %s\n", failure());
+        return;
+    }
+    lyrs_instance_init(inst, unlimited, &r);
+    lyrs_release(r);
+    first = kept;
+    callMod(inst, "describe");
+    callMod(inst, "visit");
+    callMod(inst, "visit");
+    callMod(inst, "visit");
+    callMod(inst, "describe");
+    callKept("kept", first, inst);
+    /* a new `visit`, a class with a field more: the counter and the object stay */
+    reloadMod(inst, "v2", reload2);
+    callMod(inst, "describe");
+    callMod(inst, "visit");
+    callMod(inst, "describe");
+    callKept("kept", first, inst);
+    callKept("kept anew", kept, inst);
+    /* a version that does not compile is refused, the mod answers as before */
+    reloadMod(inst, "v3", reload3);
+    callMod(inst, "visit");
+    /* the counter changes its type: its hook gives the new value */
+    reloadMod(inst, "v4", reload4);
+    callMod(inst, "describe");
+    callMod(inst, "visit");
+    lyrs_release(inst);
+}
+
 int main(void) {
     if (lyr_init(NULL) != LYR_OK) {
         return 1;
@@ -126,6 +307,8 @@ int main(void) {
     lyrs_vm_implement(vm, "game", "add", add, NULL);
     lyrs_vm_implement(vm, "game", "score", getScore, NULL);
     lyrs_vm_implement(vm, "game", "setScore", setScore, NULL);
+    lyrs_vm_host(vm, "events", eventsModule);
+    lyrs_vm_implement(vm, "events", "hold", hold, NULL);
 
     if (lyrs_vm_load(vm, "mod.lyrs", mod, NULL, 0, false, false, 0, &inst) != LYR_OK) {
         printf("the mod: %s\n", failure());
@@ -157,6 +340,7 @@ int main(void) {
         lyrs_release(cheater);
     }
     printf("score = %lld\n", (long long)score);
+    reloadScene(vm);
     lyrs_release(vm);
     return 0;
 }

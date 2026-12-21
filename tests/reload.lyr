@@ -20,7 +20,9 @@ import lyric_script.vm.reload {
     carryOf,
     defaultUsable,
     demoted,
+    hookFor,
     mentions,
+    mismatches,
     planReload,
     reportOf,
     reportText,
@@ -845,4 +847,135 @@ fn aVariantWithAFieldAddedWithADefaultIsRebuiltAndOneWithoutIsNot(): void {
     assertTrue(!without.same.contains("E.A"), "A has no place");
     assertTrue(without.same.contains("E.B"), "B has");
     assertEq(without.blocked.length(), 0);
+}
+
+// `@Migrate` (S9e): a binding whose type changed is migrated where the new version has a hook that
+// takes the old type
+let oldScore: string = "var score = 0\nvar keep = 1\n";
+let plain: string = "var score: float = 0.0\nvar keep = 1\n";
+
+fn hook(name: string, from: string, to: string): string {
+    let widen = from == "int" && to == "float";
+    let body = if (widen) "old as float" else if (to == "float") "1.5" else "7";
+    return f"@Migrate\nfn {name}(old: {from}): {to} = {body}\n";
+}
+
+let migrated: string = plain + hook("score", "int", "float");
+
+@Test
+fn aVarWhoseTypeChangedAndHasAHookOfTheOldTypeIsMigrated(): void {
+    let p = planOf(oldScore, migrated);
+    assertEq(binding(p, "score").fate, BindingFate.Migrated);
+    assertEq(binding(p, "keep").fate, BindingFate.Carried);
+    assertEq(reportOf(p).migrated, ["score"]);
+    assertEq(reportOf(p).carried, ["keep"]);
+    assertEq(reportOf(p).reset.length(), 0);
+    // without the hook it is reset, as before
+    assertEq(binding(planOf(oldScore, plain), "score").fate, BindingFate.Reset);
+}
+
+@Test
+fn aHookIsIgnoredWhereThereIsNothingToMigrate(): void {
+    // the type did not change: carried, whatever the hook takes
+    let same = planOf(oldScore, oldScore + hook("score", "string", "int"));
+    assertEq(binding(same, "score").fate, BindingFate.Carried);
+    let ignored = compiled(oldScore + hook("score", "string", "int"));
+    assertEq(mismatches(compiled(oldScore), ignored).length(), 0);
+    // a new binding is computed
+    let added = "var keep = 1\nvar score: float = 0.0\n" + hook("score", "int", "float");
+    let fresh = planOf("var keep = 1\n", added);
+    assertEq(binding(fresh, "score").fate, BindingFate.Recomputed);
+    // it was a let: computed again
+    let was = planOf("let score = 0\n", "var score: float = 0.0\n" + hook("score", "int", "float"));
+    assertEq(binding(was, "score").fate, BindingFate.Recomputed);
+    // it is a let now
+    let now = planOf("var score = 0\n", "let score: float = 0.0\n");
+    assertEq(binding(now, "score").fate, BindingFate.Recomputed);
+    for (new in [
+        "var keep = 1\nvar score: float = 0.0\n" + hook("score", "string", "float"),
+        "var score = 0.5\n" + hook("score", "string", "float"),
+    ]) {
+        assertEq(mismatches(compiled("let score = 0\n"), compiled(new)).length(), 0);
+    }
+}
+
+@Test
+fn aHookThatDoesNotTakeTheOldTypeIsAMismatch(): void {
+    let new = compiled(plain + hook("score", "string", "float"));
+    let old = compiled(oldScore);
+    let said = mismatches(old, new);
+    assertEq(said.length(), 1);
+    assertEq(said[0].binding, "score");
+    assertEq(
+        said[0].reason,
+        "the hook takes 'string', but the old 'score' is 'int' and the new one 'float'"
+    );
+    // the plan itself resets it: the refusal is the instance's
+    assertEq(binding(planReload(old, new), "score").fate, BindingFate.Reset);
+    assertEq(mismatches(old, compiled(plain)).length(), 0);
+    assertEq(mismatches(new, new).length(), 0);
+}
+
+@Test
+fn theHooksOfTheNewModuleAreFoundByTheirBinding(): void {
+    let m = compiled("var a = 0\nvar b = 0.0\n" + hook("b", "int", "float"));
+    assertEq(hookFor(m, "b"), 0);
+    assertEq(hookFor(m, "a"), -1);
+    assertEq(hookFor(m, "nothing"), -1);
+}
+
+@Test
+fn aMigratedBindingReachesTheTypesOfItsOldValueAndNotTheNewOnes(): void {
+    let old = "struct Old {\n    n: int\n}\nvar cfg = Old { n = 1 }\n";
+    let new = "struct Old {\n    n: int\n    m: int = 0\n}\nstruct Fresh {\n    v: float\n}\n"
+        + "var cfg = Fresh { v = 1.0 }\n@Migrate\nfn cfg(old: Old): Fresh = Fresh { v = old.n as float }\n";
+    let p = planOf(old, new);
+    assertEq(binding(p, "cfg").fate, BindingFate.Migrated);
+    assertEq(binding(p, "cfg").reaches, ["Old"]);
+    assertEq(type(p, "Old").fate, TypeFate.Rebuilt);
+    assertEq(type(p, "Fresh").fate, TypeFate.New);
+}
+
+@Test
+fn aMigratedBindingThatCannotBeHandedOverIsDemotedToReset(): void {
+    let p = planOf(oldScore, migrated);
+    let names: Set<string> = [];
+    names.insert("score");
+    names.insert("keep");
+    let after = demoted(p, compiled(migrated), names);
+    assertEq(binding(after, "score").fate, BindingFate.Reset);
+    assertEq(binding(after, "keep").fate, BindingFate.Reset);
+    // a name the plan does not have, or has as another fate, changes nothing
+    let other: Set<string> = [];
+    other.insert("missing");
+    assertEq(binding(demoted(p, compiled(migrated), other), "score").fate, BindingFate.Migrated);
+}
+
+@Test
+fn theReportNamesTheMigratedBindingsAfterTheCarriedOnes(): void {
+    let p = planOf(oldScore, migrated);
+    assertEq(reportText(reportOf(p)), "carried: keep\nmigrated: score");
+    let q = planOf(
+        "var a = 0\nvar b = 0\nvar c = 1\n",
+        "var a: float = 0.0\nvar b: float = 0.0\nvar c = 1\n"
+            + hook("a", "int", "float")
+            + hook("b", "int", "float")
+    );
+    assertEq(reportText(reportOf(q)), "carried: c\nmigrated: a, b");
+}
+
+@Test
+fn aHookThatReadsATopLevelBindingOrCallsOneThatDoesIsNotUsable(): void {
+    let m = compiled(
+        "var base = 1.0\nvar score: float = 0.0\n@Migrate\nfn score(old: int): float = base + old as float\n"
+    );
+    assertEq(defaultUsable(m, m.migrates[0].function), false);
+    let viaFn = compiled(
+        "var base = 1.0\nfn plus(x: float): float = x + base\nvar score: float = 0.0\n@Migrate\nfn score(old: int): float = plus(old as float)\n"
+    );
+    assertEq(defaultUsable(viaFn, viaFn.migrates[0].function), false);
+    let pure = compiled(
+        "fn twice(x: float): float = x * 2.0\nvar score: float = 0.0\n@Migrate\nfn score(old: int): float = twice(old as float)\n"
+    );
+    assertEq(defaultUsable(pure, pure.migrates[0].function), true);
 }

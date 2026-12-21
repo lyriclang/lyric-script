@@ -7,6 +7,7 @@ import std.fs { createDir, removeAll, tempDir, writeText };
 import std.test { assertEq, assertTrue };
 import lyric_script.embed { LoadError, Vm, vmOf };
 import lyric_script.vm.interp { Budget, Instance, InstanceMisuse, MigrateError, Reloaded };
+import lyric_script.vm.reload { reportText };
 import lyric_script.vm.value { Callback, Value };
 
 // what the host's functions of the scripts count and keep
@@ -1854,4 +1855,628 @@ fn aNewTopLevelGetsWhatTheDefaultsLeftAndIsHaltedWhereItNeedsMore(): void {
     try! inst2.call("setup", [], Budget { });
     let r2 = reloaded(vm, inst2, spinning(1, 100, top), Budget { fuel = 1000 });
     assertTrue(r2.applied && ran(r2), "it ended");
+}
+
+// `@Migrate` (S9e): a `var` whose type changed takes what the hook of its old value gives, the hook
+// running on the new module after the objects are rebuilt and before the swap. Where it fails, the
+// old version stands, but for its tasks, and every object is as it was.
+
+fn txt(inst: Instance, name: string): string {
+    return match (try! inst.call(name, [], Budget { })) {
+        .Ok(.Str(s)) => s,
+        _ => "<not a string>",
+    };
+}
+
+let scoreV1: string = src(
+    ["var score = 0", "pub fn bump(): int {", "    score += 4", "    return score", "}"]
+);
+
+@Test
+fn aVarWhoseTypeChangedTakesTheResultOfItsHook(): void {
+    let vm = vmOf();
+    let inst = started(vm, scoreV1);
+    assertEq(num(inst, "bump"), 4);
+    let next = src(
+        [
+            "var score: float = 99.0",
+            "let doubled = score * 2.0",
+            "var seen = 0.0",
+            "seen = score",
+            "@Migrate",
+            "fn score(old: int): float = old as float + 0.5",
+            "pub fn get(): float = score",
+            "pub fn twice(): float = doubled",
+            "pub fn getSeen(): float = seen",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertTrue(ran(r));
+    assertEq(r.report.migrated, ["score"]);
+    assertEq(r.report.reset.length(), 0);
+    assertEq(r.report.carried.length(), 0);
+    assertEq(r.report.recomputed, ["doubled", "seen"]);
+    assertEq(reportText(r.report), "migrated: score\nrecomputed: doubled, seen");
+    assertEq(flt(inst, "get"), 4.5);
+    // a `let` and a later statement see the migrated value, not the initializer's 99.0
+    assertEq(flt(inst, "twice"), 9.0);
+    assertEq(flt(inst, "getSeen"), 4.5);
+}
+
+@Test
+fn theInitializerOfAMigratedVarDoesNotRun(): void {
+    let p = Probe { };
+    let vm = probeVm(p);
+    let inst = started(vm, "import host.probe { tick }\nvar score = tick()\n");
+    assertEq(p.ticks, 1);
+    let next = src(
+        [
+            "import host.probe { tick }",
+            "var score: float = tick() as float",
+            "@Migrate",
+            "fn score(old: int): float = old as float + 0.5",
+            "pub fn get(): float = score",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.migrated, ["score"]);
+    assertEq(p.ticks, 1);
+    assertEq(flt(inst, "get"), 1.5);
+}
+
+@Test
+fn theHookIsGivenTheOldObjectAndReadsItsFields(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(
+            [
+                "class OldShape {",
+                "    var a: int",
+                "    var b: string",
+                "}",
+                "var cfg = OldShape { a = 3, b = \"x\" }",
+                "pub fn a(): int = cfg.a",
+            ]
+        )
+    );
+    let next = src(
+        [
+            "class OldShape {",
+            "    var a: int",
+            "    var b: string",
+            "}",
+            "struct NewCfg {",
+            "    total: int",
+            "    label: string",
+            "}",
+            "var cfg: NewCfg = NewCfg { total = 0, label = \"\" }",
+            "@Migrate",
+            "fn cfg(old: OldShape): NewCfg = NewCfg { total = old.a * 10, label = old.b + \"!\" }",
+            "pub fn total(): int = cfg.total",
+            "pub fn label(): string = cfg.label",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.migrated, ["cfg"]);
+    assertEq(num(inst, "total"), 30);
+    assertEq(txt(inst, "label"), "x!");
+}
+
+@Test
+fn anOldValueHoldingAnObjectOfATypeRebuiltInTheSameReloadShowsTheNewFieldsDefault(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(
+            [
+                "class Item {",
+                "    var n: int",
+                "}",
+                "var item = Item { n = 4 }",
+                "var other = Item { n = 10 }",
+                "pub fn read(): int = item.n * 100 + other.n",
+            ]
+        )
+    );
+    assertEq(num(inst, "read"), 410);
+    let next = src(
+        [
+            "class Item {",
+            "    var bonus: int = 5",
+            "    var n: int",
+            "}",
+            "var item: float = 0.0",
+            "var other = Item { n = 10 }",
+            "@Migrate",
+            "fn item(old: Item): float = old.n as float + old.bonus as float / 10.0",
+            "pub fn get(): float = item",
+            "pub fn bonusOfOther(): int = other.bonus",
+            "pub fn nOfOther(): int = other.n",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.rebuilt, ["Item"]);
+    assertEq(r.report.migrated, ["item"]);
+    assertEq(r.report.carried, ["other"]);
+    assertEq(flt(inst, "get"), 4.5);
+    assertEq(num(inst, "bonusOfOther"), 5);
+    assertEq(num(inst, "nOfOther"), 10);
+}
+
+@Test
+fn aHookMayGiveAValueWithReferenceSlotsOrSeveralSlots(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        "var a = 1\nvar b = 2\nvar c = 3\nvar d = 4\nvar e = 5\nvar g = 6\nvar h = 7\n"
+    );
+    let next = src(
+        [
+            "class Pt {",
+            "    var x: int",
+            "    var y: int",
+            "}",
+            "var a: string = \"\"",
+            "var b: int[] = []",
+            "var c: Pt = Pt { x = 0, y = 0 }",
+            "var d: (int, float) = (0, 0.0)",
+            "var e: ?int = null",
+            "var g: ?string = null",
+            "var h: (string, int) = (\"\", 0)",
+            "@Migrate",
+            "fn a(old: int): string = f\"n{old}\"",
+            "@Migrate",
+            "fn b(old: int): int[] = [old, old * 2]",
+            "@Migrate",
+            "fn c(old: int): Pt = Pt { x = old, y = old + 1 }",
+            "@Migrate",
+            "fn d(old: int): (int, float) = (old, old as float / 2.0)",
+            "@Migrate",
+            "fn e(old: int): ?int = old",
+            "@Migrate",
+            "fn g(old: int): ?string = f\"s{old}\"",
+            "@Migrate",
+            "fn h(old: int): (string, int) = (f\"t{old}\", old * 3)",
+            "pub fn ra(): string = a",
+            "pub fn rb(): int = b[0] * 10 + b[1]",
+            "pub fn rc(): int = c.x * 10 + c.y",
+            "pub fn rd0(): int = d.0",
+            "pub fn rd1(): float = d.1",
+            "pub fn re(): int = e ?? -1",
+            "pub fn rg(): string = g ?? \"none\"",
+            "pub fn rh0(): string = h.0",
+            "pub fn rh1(): int = h.1",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.migrated, ["a", "b", "c", "d", "e", "g", "h"]);
+    assertEq(txt(inst, "ra"), "n1");
+    assertEq(num(inst, "rb"), 24);
+    assertEq(num(inst, "rc"), 34);
+    assertEq(num(inst, "rd0"), 4);
+    assertEq(flt(inst, "rd1"), 2.0);
+    assertEq(num(inst, "re"), 5);
+    assertEq(txt(inst, "rg"), "s6");
+    assertEq(txt(inst, "rh0"), "t7");
+    assertEq(num(inst, "rh1"), 21);
+}
+
+let levelV1: string = src(
+    [
+        "class Level {",
+        "    var n: int",
+        "    var runs: int",
+        "}",
+        "var level = Level { n = 7, runs = 0 }",
+        "var shadow = level",
+        "pub fn runs(): int = shadow.runs",
+    ]
+);
+
+let levelV2: string = src(
+    [
+        "class Level {",
+        "    var n: int",
+        "    var runs: int",
+        "}",
+        "var level: float = 0.0",
+        "var shadow = Level { n = 0, runs = 0 }",
+        "@Migrate",
+        "fn level(old: Level): float {",
+        "    old.runs += 1",
+        "    return old.n as float",
+        "}",
+        "pub fn runs(): int = shadow.runs",
+        "pub fn get(): float = level",
+        "pub fn set(x: float) {",
+        "    level = x",
+        "}",
+    ]
+);
+
+@Test
+fn theSameSourceReloadedAgainCarriesTheBindingAndRunsNoHook(): void {
+    let vm = vmOf();
+    let inst = started(vm, levelV1);
+    assertEq(num(inst, "runs"), 0);
+    // the hook counts its runs in the object it is given, which `shadow` shares
+    let first = reloaded(vm, inst, levelV2);
+    assertTrue(first.applied, "applied");
+    assertEq(first.report.migrated, ["level"]);
+    assertEq(first.report.carried, ["shadow"]);
+    assertEq(num(inst, "runs"), 1);
+    assertEq(flt(inst, "get"), 7.0);
+    try! inst.call("set", [Value.Float(2.5)], Budget { });
+    let again = reloaded(vm, inst, levelV2);
+    assertEq(again.report.migrated.length(), 0);
+    assertEq(again.report.carried, ["level", "shadow"]);
+    assertEq(num(inst, "runs"), 1);
+    assertEq(flt(inst, "get"), 2.5);
+}
+
+@Test
+fn aHookForACarriedBindingDoesNotRun(): void {
+    let vm = vmOf();
+    let inst = started(vm, "var score = 0\npub fn bump(): int {\n    score += 4\n    return score\n}\n");
+    assertEq(num(inst, "bump"), 4);
+    let next = src(
+        [
+            "var score = 0",
+            "@Migrate",
+            "fn score(old: int): int = old + 1000",
+            "pub fn bump(): int {",
+            "    score += 4",
+            "    return score",
+            "}",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertEq(r.report.carried, ["score"]);
+    assertEq(r.report.migrated.length(), 0);
+    assertEq(num(inst, "bump"), 8);
+}
+
+// the old version: an object that a rebuild moves the fields of, and the binding the hook is for
+let heldV1: string = src(
+    [
+        "class Item {",
+        "    var n: int",
+        "}",
+        "var item = Item { n = 4 }",
+        "var score = 1",
+        "var count = 0",
+        "pub fn bump(): int {",
+        "    count += 1",
+        "    return count",
+        "}",
+        "pub fn read(): int = item.n * 100 + score * 10 + count",
+    ]
+);
+
+fn heldV2(body: string): string {
+    return src(
+        [
+            "struct Oops :: Error {",
+            "    fn message(): string = \"oops\"",
+            "}",
+            "class Item {",
+            "    var extra: int = 7",
+            "    var n: int",
+            "}",
+            "var item = Item { n = 0 }",
+            "var score: float = 0.0",
+            "var count = 0",
+            "@Migrate",
+            "fn score(old: int): float throws Oops {",
+            body,
+            "}",
+            "pub fn get(): float = score",
+            "pub fn read(): int = item.n * 100 + item.extra + count",
+        ]
+    );
+}
+
+let goodHook: string = "    return old as float + 0.25";
+
+// a reload whose hook fails: not applied, and the old version reads what it read
+fn failedHook(body: string, budget: Budget = Budget { }): Reloaded {
+    let vm = vmOf();
+    let inst = started(vm, heldV1);
+    assertEq(num(inst, "bump"), 1);
+    assertEq(num(inst, "read"), 411);
+    let r = reloaded(vm, inst, heldV2(body), budget);
+    assertTrue(!r.applied, "not applied");
+    assertEq(r.report.migrated.length(), 0);
+    // the object that was rebuilt before the hook ran reads right to the old code, and the
+    // counter is where it was
+    assertEq(num(inst, "read"), 411);
+    assertEq(num(inst, "bump"), 2);
+    assertEq(num(inst, "read"), 412);
+    // a correct reload works
+    let ok = reloaded(vm, inst, heldV2(goodHook));
+    assertTrue(ok.applied, "applied");
+    assertEq(ok.report.migrated, ["score"]);
+    assertEq(ok.report.rebuilt, ["Item"]);
+    assertEq(flt(inst, "get"), 1.25);
+    assertEq(num(inst, "read"), 400 + 7 + 2);
+    return r;
+}
+
+@Test
+fn aHookThatThrowsLeavesTheOldVersionStanding(): void {
+    let r = failedHook("    throw Oops { }");
+    match (r.result) {
+        .Error(e) => assertEq(e.message, "oops"),
+        _ => assertTrue(false, "an error"),
+    }
+}
+
+@Test
+fn aHookThatPanicsLeavesTheOldVersionStanding(): void {
+    let r = failedHook("    panic(\"no\")");
+    match (r.result) {
+        .Panic(p) => assertEq(p.message, "no"),
+        _ => assertTrue(false, "a panic"),
+    }
+}
+
+@Test
+fn aHookThatRunsOutOfFuelLeavesTheOldVersionStanding(): void {
+    let spin = "    var i = 0\n    while (i < 100000000) {\n        i += 1\n    }\n    return old as float";
+    let r = failedHook(spin, Budget { fuel = 2000 });
+    match (r.result) {
+        .Suspended => { }
+        _ => assertTrue(false, "the budget ended it"),
+    }
+}
+
+@Test
+fn aHookThatExitsLeavesTheOldVersionStanding(): void {
+    let vm = vmOf();
+    let inst = started(vm, heldV1);
+    let r = reloaded(vm, inst, heldV2("    exit(3)\n    return 0.0"));
+    assertTrue(!r.applied, "not applied");
+    match (r.result) {
+        .Exit(code) => assertEq(code, 3),
+        _ => assertTrue(false, "an exit"),
+    }
+}
+
+@Test
+fn twoHooksInOneReloadWhereTheSecondFailsApplyNeither(): void {
+    let vm = vmOf();
+    let first = src(
+        [
+            "class Item {",
+            "    var n: int",
+            "}",
+            "var item = Item { n = 4 }",
+            "var a = 1",
+            "var b = 2",
+            "pub fn read(): int = item.n * 100 + a * 10 + b",
+        ]
+    );
+    let inst = started(vm, first);
+    let next = (second: string) => src(
+        [
+            "struct Oops :: Error {",
+            "    fn message(): string = \"oops\"",
+            "}",
+            "class Item {",
+            "    var extra: int = 7",
+            "    var n: int",
+            "}",
+            "var item = Item { n = 0 }",
+            "var a: float = 0.0",
+            "var b: float = 0.0",
+            "@Migrate",
+            "fn a(old: int): float = old as float * 10.0",
+            "@Migrate",
+            "fn b(old: int): float throws Oops {",
+            second,
+            "}",
+            "pub fn ra(): float = a",
+            "pub fn rb(): float = b",
+            "pub fn read(): int = item.n * 100 + item.extra",
+        ]
+    );
+    let r = reloaded(vm, inst, next("    throw Oops { }"));
+    assertTrue(!r.applied, "not applied");
+    assertEq(r.report.migrated.length(), 0);
+    assertEq(num(inst, "read"), 412);
+    let ok = reloaded(vm, inst, next("    return old as float * 100.0"));
+    assertTrue(ok.applied, "applied");
+    assertEq(ok.report.migrated, ["a", "b"]);
+    assertEq(flt(inst, "ra"), 10.0);
+    assertEq(flt(inst, "rb"), 200.0);
+    assertEq(num(inst, "read"), 407);
+}
+
+@Test
+fn theHooksRunOnceEachInTheOrderOfTheNewStateTable(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        src(
+            [
+                "class Log {",
+                "    var s: string",
+                "}",
+                "class Wrap {",
+                "    var log: Log",
+                "    var n: int",
+                "}",
+                "var log = Log { s = \"\" }",
+                "var a = Wrap { log = log, n = 1 }",
+                "var b = Wrap { log = log, n = 2 }",
+                "pub fn read(): string = log.s",
+            ]
+        )
+    );
+    let next = src(
+        [
+            "class Log {",
+            "    var s: string",
+            "}",
+            "class Wrap {",
+            "    var log: Log",
+            "    var n: int",
+            "}",
+            "var log = Log { s = \"\" }",
+            "var b: int = 0",
+            "var a: int = 0",
+            "@Migrate",
+            "fn a(old: Wrap): int {",
+            "    old.log.s += \"a\"",
+            "    return old.n",
+            "}",
+            "@Migrate",
+            "fn b(old: Wrap): int {",
+            "    old.log.s += \"b\"",
+            "    return old.n",
+            "}",
+            "pub fn read(): string = log.s",
+            "pub fn sum(): int = a * 10 + b",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.migrated, ["b", "a"]);
+    // what a hook changed in an object it was given stays: both ran, once, `b` first
+    assertEq(txt(inst, "read"), "ba");
+    assertEq(num(inst, "sum"), 12);
+}
+
+@Test
+fn aHookThatDoesNotTakeTheOldTypeRefusesTheReloadAndTouchesNothing(): void {
+    let vm = vmOf();
+    let source = parked + "var score = 0\npub fn getScore(): int = score\n";
+    let inst = started(vm, source);
+    assertEq(num(inst, "started"), 1);
+    let next = parked
+        + "var score: float = 0.0\n@Migrate\nfn score(old: string): float = 1.0\n"
+        + "pub fn getScore(): float = score\n";
+    assertEq(
+        refusal(vm, inst, next),
+        "migrate: the @Migrate hook of 'score': the hook takes 'string', but the old 'score' is 'int' and the new one 'float'"
+    );
+    // the instance runs on, its task parked where it was: not cancelled, its defer not run
+    assertEq(num(inst, "ended"), 0);
+    assertEq(num(inst, "started"), 1);
+    assertEq(num(inst, "bump"), 1);
+    assertEq(num(inst, "getScore"), 0);
+    try! inst.call("wake", [], Budget { });
+    assertEq(num(inst, "ended"), 1);
+    // and a good hook is taken
+    let good = parked
+        + "var score: float = 0.0\n@Migrate\nfn score(old: int): float = 1.0\n"
+        + "pub fn getScore(): float = score\n";
+    assertTrue(reloaded(vm, inst, good).applied, "applied");
+    assertEq(flt(inst, "getScore"), 1.0);
+}
+
+@Test
+fn aHookThatReadsATopLevelBindingThroughAFunctionRefusesTheReload(): void {
+    let vm = vmOf();
+    let inst = started(vm, parked + "var score = 0\nvar base = 1.5\n");
+    let next = parked
+        + "var base = 1.5\nfn plus(x: float): float = x + base\nvar score: float = 0.0\n"
+        + "@Migrate\nfn score(old: int): float = plus(old as float)\n";
+    let said = refusal(vm, inst, next);
+    assertTrue(said.startsWith("migrate: the @Migrate hook of 'score': "), said);
+    assertTrue(said.contains("top-level binding"), said);
+    assertEq(num(inst, "ended"), 0);
+    assertEq(num(inst, "bump"), 1);
+    // a hook of the same kind that reads one directly
+    let direct = parked
+        + "var base = 1.5\nvar score: float = 0.0\n@Migrate\nfn score(old: int): float = base\n";
+    assertTrue(refusal(vm, inst, direct).startsWith("migrate: "), "direct");
+    assertEq(num(inst, "ended"), 0);
+}
+
+@Test
+fn aHookForABindingWhoseOldValueHoldsAClosureIsResetAndTheHookDoesNotRun(): void {
+    let vm = vmOf();
+    let inst = started(
+        vm,
+        "var action: fn(int) -> int = (x: int) => x + 1\nvar keep = 1\npub fn run(): int = action(1)\n"
+    );
+    assertEq(num(inst, "run"), 2);
+    let next = src(
+        [
+            "var action: int = 3",
+            "var keep = 1",
+            "@Migrate",
+            "fn action(old: fn(int) -> int): int = 99",
+            "pub fn get(): int = action",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.reset, ["action"]);
+    assertEq(r.report.migrated.length(), 0);
+    assertEq(num(inst, "get"), 3);
+}
+
+@Test
+fn aHookForAnObjectThatCannotBeRebuiltIsResetAndTheHookDoesNotRun(): void {
+    let vm = vmOf();
+    let inst = started(vm, "class Item {\n    var n: int\n}\nvar item = Item { n = 4 }\n");
+    let next = src(
+        [
+            "class Item {",
+            "    var n: int",
+            "    var must: int",
+            "}",
+            "var item: float = 0.5",
+            "@Migrate",
+            "fn item(old: Item): float = 99.0",
+            "pub fn get(): float = item",
+        ]
+    );
+    let r = reloaded(vm, inst, next);
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.reset, ["item"]);
+    assertEq(r.report.migrated.length(), 0);
+    assertEq(flt(inst, "get"), 0.5);
+}
+
+@Test
+fn aHookInAnImportedModuleOfTheScriptMigratesItsVar(): void {
+    let dir = try! tempDir();
+    try! createDir(f"{dir}/util");
+    try! writeText(f"{dir}/util/cfg.lyrs", "pub var level = 1\n");
+    let vm = vmOf();
+    let source = src(
+        [
+            "import util.cfg { level }",
+            "pub fn raise(): int {",
+            "    level += 1",
+            "    return level",
+            "}",
+        ]
+    );
+    let inst = try! vm.load(f"{dir}/main.lyrs", source);
+    try! inst.init(Budget { });
+    assertEq(num(inst, "raise"), 2);
+    let moved = src(
+        [
+            "import util.cfg { level }",
+            "pub fn get(): float = level",
+        ]
+    );
+    try! writeText(
+        f"{dir}/util/cfg.lyrs",
+        "pub var level: float = 0.5\n@Migrate\nfn level(old: int): float = old as float * 10.0\n"
+    );
+    let r = try! vm.reload(inst, f"{dir}/main.lyrs", moved, Budget { });
+    assertTrue(r.applied, "applied");
+    assertEq(r.report.migrated, ["util.cfg.level"]);
+    assertEq(flt(inst, "get"), 20.0);
+    try? removeAll(dir);
 }

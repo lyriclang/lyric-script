@@ -3826,6 +3826,18 @@ Global, gilt das Feld als ohne Default. Scheitert ein Default, bleibt die alte V
 Umordnung oder Wegfall bleibt die Bindung zurückgesetzt, bis ein typgeführter Gang über die Slots existiert
 (nach 1.0 oder auf Bedarf).
 
+**S9d ✔ (2026-12-21).** Bytecode-Format 57: der Default eines Felds ist eine eigene Funktion
+(`FieldDecl.init`). `carryOf` in `src/vm/reload.lyr` entscheidet, welche Typen übernommen, umgebaut oder
+gesperrt sind. Das Budget eines Reloads gilt für den ganzen Reload: Abbruch der Tasks, alle Defaults und das neue
+Top-Level zehren davon; reicht es für das Top-Level nicht, steht die neue Version und der Host setzt mit `resume`
+fort. `Reloaded.applied` sagt, ob die neue Version steht. Ein Struct liegt nie inline, immer als eigenes Objekt.
+
+**Zuschnitt S9e (2026-12-21).** Ein `@Migrate`-Hook gehört zu einer Top-Level-`var` desselben Moduls mit seinem
+Namen; er selbst ist kein Name im Geltungsbereich. Er läuft nur, wenn die Bindung sonst zurückgesetzt würde, weil
+ihr Typ sich geändert hat. Passt sein Parametertyp nicht zum alten Typ oder erreicht er eine Global, wird der
+Reload abgelehnt, bevor etwas angefasst ist. Der Hook bekommt den alten Wert selbst, keine tiefe Kopie: scheitert
+er, werden Umbau und Deskriptoren zurückgenommen; was er an Objekten geändert hat, die er bekam, bleibt.
+
 ## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
 
 - **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am

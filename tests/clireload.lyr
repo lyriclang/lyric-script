@@ -1,0 +1,469 @@
+// `lyric-script run --reload` and `run --watch` (S9f1; Script 01 S7, 12): the command line run as a
+// process, as the binary `lyric build` made — its output, its report on standard error, its exit
+// code. The decisions of the watch are tested in livereload.lyr; here a real file changes on disk.
+import std.core { StringBuilder };
+import std.fs { exists, readDir, removeAll, tempDir, writeText };
+import std.os { Platform, platform };
+import std.process { Child, Command, PipeReader, Stdio };
+import std.task { sleep, spawnDetached };
+import std.test { assertEq, assertTrue };
+import std.time { Duration };
+
+/// The binary of the command line, as `lyric build` leaves it under `out/`; the tests of this file
+/// run it, so the build comes before them.
+fn binary(): string {
+    let name = if (platform() == Platform.Windows) "lyric-script.exe" else "lyric-script";
+    for (profile in ["debug", "release"]) {
+        try {
+            for (e in readDir(f"out/{profile}")) {
+                if (e.isDir) {
+                    let candidate = f"{e.path}/{name}";
+                    if (exists(candidate)) {
+                        return candidate;
+                    }
+                }
+            }
+        } catch (_: Error) { }
+    }
+    assertTrue(false, "no binary of lyric-script under out/: run `lyric build` before the tests");
+    return "";
+}
+
+/// How a run of the binary ended.
+struct Ran {
+    code: int,
+    out: string,
+    err: string,
+}
+
+fn decoded(bytes: Slice<uint8>): string {
+    let s = try? string.fromUtf8(bytes);
+    return (s ?? "").replace("\r\n", "\n");
+}
+
+// the environment of every run: a trust list of its own, empty, and no terminal
+fn environment(dir: string): (string, string)[] {
+    return [("LYRIC_SCRIPT_CONFIG", f"{dir}/config")];
+}
+
+/// Runs the binary in `dir` with `args` to its end.
+fn run(dir: string, args: string[]): Ran {
+    let done = try! Command {
+        program = binary(),
+        args = args,
+        cwd = dir,
+        env = environment(dir),
+    }.output();
+    return Ran { code = done.status.code() ?? -1, out = decoded(done.stdout[..]), err = decoded(done.stderr[..]) };
+}
+
+fn inDir(body: fn(string) -> void): void {
+    let dir = try! tempDir();
+    body(dir);
+    try? removeAll(dir);
+}
+
+fn put(dir: string, name: string, lines: string[]): void {
+    try! writeText(f"{dir}/{name}", lines.join("\n") + "\n");
+}
+
+// the program of the counter that survives: a `var` carried, a `let` computed again, and statements
+// that run again, each version saying which it is
+fn version(dir: string, name: string, label: string): void {
+    put(
+        dir,
+        name,
+        [
+            "var counter = 0",
+            f"let label = \"{label}\"",
+            "counter += 1",
+            "println(f\"{label} counter={counter}\")",
+        ]
+    );
+}
+
+@Test
+fn aCounterSurvivesAReloadAndTheLetAndTheStatementsRunAgain(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            version(dir, "v2.lyrs", "v2");
+            version(dir, "v3.lyrs", "v3");
+            let r = run(dir, ["run", "--reload", "v2.lyrs", "--reload", "v3.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1 counter=1\nv2 counter=2\nv3 counter=3\n");
+            assertEq(
+                r.err,
+                "reload v2.lyrs: applied\ncarried: counter\nrecomputed: label\nreload v3.lyrs: applied\ncarried: counter\nrecomputed: label\n"
+            );
+            assertEq(r.code, 0);
+        }
+    );
+}
+
+@Test
+fn aSourceThatDoesNotCompileLeavesTheVersionAndTheNextFileGoesOn(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            put(dir, "bad.lyrs", ["var counter = 0", "let label ="]);
+            version(dir, "v3.lyrs", "v3");
+            let r = run(dir, ["run", "--reload", "bad.lyrs", "--reload", "v3.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1 counter=1\nv3 counter=2\n");
+            assertTrue(r.err.contains("error[LYS-PAR"), r.err);
+            assertTrue(r.err.contains(" --> bad.lyrs:"), "the diagnostic names the file read");
+            assertTrue(r.err.contains("reload bad.lyrs: not applied\n"), r.err);
+            assertTrue(r.err.contains("reload v3.lyrs: applied\ncarried: counter\n"), r.err);
+            // the program itself ended with 0: a file that did not load is the exit code's reason
+            assertEq(r.code, 1);
+        }
+    );
+}
+
+@Test
+fn aMigrateHookRunsAndOneThatDoesNotFitIsTold(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["var score = 3", "println(f\"v1 {score}\")"]);
+            put(
+                dir,
+                "v2.lyrs",
+                [
+                    "var score: float = 0.0",
+                    "@Migrate",
+                    "fn score(old: int): float = old as float + 0.5",
+                    "println(f\"v2 {score}\")",
+                ]
+            );
+            put(
+                dir,
+                "v3.lyrs",
+                [
+                    "var score: string = \"\"",
+                    "@Migrate",
+                    "fn score(old: int): string = \"x\"",
+                    "println(\"v3\")",
+                ]
+            );
+            let r = run(dir, ["run", "--reload", "v2.lyrs", "--reload", "v3.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1 3\nv2 3.5\n");
+            assertTrue(r.err.contains("reload v2.lyrs: applied\nmigrated: score\n"), r.err);
+            // the hook of v3 takes the old type of `score`, which is a float by now
+            assertTrue(r.err.contains("error[LYS-CLI0013]: the @Migrate hook of 'score'"), r.err);
+            assertTrue(r.err.contains("reload v3.lyrs: not applied\n"), r.err);
+            assertEq(r.code, 1);
+        }
+    );
+}
+
+@Test
+fn aRightTheRunWasNotGivenIsRefusedAndOneItWasGivenIsNot(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["var n = 0", "n += 1", "println(f\"v1 {n}\")"]);
+            put(
+                dir,
+                "v2.lyrs",
+                [
+                    "import std.fs { exists }",
+                    "var n = 0",
+                    "n += 1",
+                    "println(f\"v2 {n} {exists(\".\")}\")",
+                ]
+            );
+            let refused = run(dir, ["run", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertEq(refused.out, "v1 1\n");
+            assertTrue(refused.err.contains("error[LYS-CAP0001]: the right 'file'"), refused.err);
+            assertTrue(refused.err.contains("reload v2.lyrs: not applied\n"), refused.err);
+            assertEq(refused.code, 1);
+            let given = run(dir, ["run", "--allow", "file", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertEq(given.out, "v1 1\nv2 2 true\n");
+            assertEq(given.err, "reload v2.lyrs: applied\ncarried: n\n");
+            assertEq(given.code, 0);
+        }
+    );
+}
+
+@Test
+fn theJsonFormSaysEachReloadAsOneObjectOnStandardOutput(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            version(dir, "v2.lyrs", "v2");
+            let r = run(dir, ["run", "--json", "--reload", "v2.lyrs", "main.lyrs"]);
+            assertEq(r.err, "");
+            let reload = "{\"type\":\"reload\",\"version\":1,\"file\":\"v2.lyrs\",\"applied\":true,\"carried\":[\"counter\"],\"recomputed\":[\"label\"],\"reset\":[],\"dropped\":[],\"rebuilt\":[],\"gone\":[],\"migrated\":[],\"abandoned\":0}";
+            assertTrue(r.out.contains(f"{reload}\n"), r.out);
+            assertTrue(r.out.contains("v1 counter=1\n"), r.out);
+            assertTrue(r.out.contains("v2 counter=2\n"), r.out);
+            assertEq(r.code, 0);
+        }
+    );
+}
+
+@Test
+fn aProgramThatEndedLoadsNoMoreFiles(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["println(\"v1\")", "exit(3)"]);
+            version(dir, "v2.lyrs", "v2");
+            version(dir, "v3.lyrs", "v3");
+            let r = run(dir, ["run", "--reload", "v2.lyrs", "--reload", "v3.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1\n");
+            assertEq(
+                r.err,
+                "reload v2.lyrs: not loaded: the program has ended\nreload v3.lyrs: not loaded: the program has ended\n"
+            );
+            assertEq(r.code, 3);
+        }
+    );
+}
+
+@Test
+fn aNewTopLevelThatEndsTheProgramEndsTheReloads(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            put(dir, "v2.lyrs", ["var counter = 0", "println(\"v2\")", "exit(5)"]);
+            version(dir, "v3.lyrs", "v3");
+            let r = run(dir, ["run", "--reload", "v2.lyrs", "--reload", "v3.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1 counter=1\nv2\n");
+            assertTrue(r.err.contains("reload v2.lyrs: applied\ncarried: counter\n"), r.err);
+            assertTrue(r.err.contains("reload v3.lyrs: not loaded: the program has ended\n"), r.err);
+            assertEq(r.code, 5);
+        }
+    );
+}
+
+@Test
+fn aFileThatCannotBeReadIsNotApplied(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            let r = run(dir, ["run", "--reload", "nothere.lyrs", "main.lyrs"]);
+            assertEq(r.out, "v1 counter=1\n");
+            assertTrue(r.err.contains("error[LYS-CLI0003]: cannot read 'nothere.lyrs'"), r.err);
+            assertTrue(r.err.contains("reload nothere.lyrs: not applied\n"), r.err);
+            assertEq(r.code, 1);
+        }
+    );
+}
+
+fn usageError(r: Ran, needle: string): void {
+    assertEq(r.code, 2);
+    assertTrue(r.err.contains("error[LYS-CLI0014]"), r.err);
+    assertTrue(r.err.contains(needle), r.err);
+    assertEq(r.out, "");
+}
+
+@Test
+fn reloadAndWatchBelongToRunOfAFileAndAreOneOrTheOther(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            version(dir, "v2.lyrs", "v2");
+            usageError(run(dir, ["check", "--reload", "v2.lyrs", "main.lyrs"]), "not to `check`");
+            usageError(run(dir, ["asm", "--reload", "v2.lyrs", "main.lyrs"]), "not to `asm`");
+            usageError(run(dir, ["check", "--watch", "main.lyrs"]), "'--watch' belongs to `run`");
+            usageError(
+                run(dir, ["run", "--watch", "--reload", "v2.lyrs", "main.lyrs"]),
+                "one or the other"
+            );
+            usageError(run(dir, ["run", "--reload"]), "'--reload' takes a file");
+            usageError(run(dir, ["--reload", "v2.lyrs", "-e", "1"]), "not to a script from");
+            usageError(run(dir, ["--watch", "-e", "1"]), "not to a script from");
+            usageError(run(dir, ["--reload", "v2.lyrs", "-"]), "not to a script from");
+        }
+    );
+}
+
+@Test
+fn theHelpListsTheOptions(): void {
+    inDir(
+        (dir) => {
+            let r = run(dir, ["help"]);
+            assertTrue(r.out.contains("--reload FILE"), r.out);
+            assertTrue(r.out.contains("--watch"), r.out);
+        }
+    );
+}
+
+// a started `run --watch`: what it wrote on each stream so far, read by tasks as it comes
+
+class Pipe {
+    // what was read so far: a builder the reading task appends to, and its text
+    seen: StringBuilder,
+    var text: string = "",
+}
+
+fn drain(source: ?PipeReader): Pipe {
+    let p = Pipe { seen = StringBuilder.new() };
+    if (let found = source) {
+        var r = found;
+        spawnDetached(
+            () => {
+                let buf = [0u8] * 4096;
+                try {
+                    while (true) {
+                        let n = r.read(buf[0..buf.length()]);
+                        if (n <= 0) {
+                            break;
+                        }
+                        p.seen.appendStr(decoded(buf[0..n]));
+                        p.text = p.seen.toString();
+                    }
+                } catch (_: Error) { }
+                try? r.close();
+            }
+        );
+    }
+    return p;
+}
+
+class Watched {
+    child: Child,
+    out: Pipe,
+    err: Pipe,
+
+    /// Waits, with no fixed pause as the assertion, until `needle` shows on `which`, or `seconds`
+    /// pass; the text then.
+    fn waitFor(which: Pipe, needle: string, seconds: int): bool {
+        var waited = 0;
+        while (waited < seconds * 20) {
+            if (which.text.contains(needle)) {
+                return true;
+            }
+            try? sleep(Duration.ofMillis(50));
+            waited += 1;
+        }
+        return which.text.contains(needle);
+    }
+
+    /// Ends the process: killed, as an interrupt would end it.
+    fn stop(): void {
+        try? this.child.kill();
+        try? this.child.wait();
+    }
+}
+
+fn watching(dir: string, file: string): Watched {
+    let child = try! Command {
+        program = binary(),
+        args = ["run", "--watch", file],
+        cwd = dir,
+        env = environment(dir),
+        stdin = Stdio.Null,
+        stdout = Stdio.Piped,
+        stderr = Stdio.Piped,
+    }.spawn();
+    return Watched { child = child, out = drain(child.stdout), err = drain(child.stderr) };
+}
+
+// generous: a loaded machine takes its time, a quiet one answers within a second
+let patience: int = 90;
+
+@Test
+fn aWatchReloadsWhenTheEntryChangesAndKeepsTheRunWhenItDoesNotCompile(): void {
+    inDir(
+        (dir) => {
+            version(dir, "main.lyrs", "v1");
+            let w = watching(dir, "main.lyrs");
+            assertTrue(w.waitFor(w.out, "v1 counter=1\n", patience), w.out.text + w.err.text);
+            // a change that compiles is loaded: the counter goes on
+            version(dir, "main.lyrs", "v2");
+            assertTrue(w.waitFor(w.out, "v2 counter=2\n", patience), w.out.text + w.err.text);
+            assertTrue(w.waitFor(w.err, "reload main.lyrs: applied\ncarried: counter\n", patience));
+            // one that does not is said, and the run stands
+            put(dir, "main.lyrs", ["var counter = 0", "let label ="]);
+            assertTrue(w.waitFor(w.err, "reload main.lyrs: not applied\n", patience), w.err.text);
+            assertTrue(w.err.text.contains("error[LYS-PAR"), w.err.text);
+            // and the next one that compiles goes on from the counter the run still has
+            version(dir, "main.lyrs", "v3");
+            assertTrue(w.waitFor(w.out, "v3 counter=3\n", patience), w.out.text + w.err.text);
+            w.stop();
+        }
+    );
+}
+
+@Test
+fn aWatchLooksAtTheFilesOfTheProgramsOwnModules(): void {
+    inDir(
+        (dir) => {
+            put(dir, "helper.lyrs", ["pub fn word(): string = \"one\""]);
+            put(
+                dir,
+                "main.lyrs",
+                ["import helper { word }", "var runs = 0", "runs += 1", "println(f\"{word()} {runs}\")"]
+            );
+            let w = watching(dir, "main.lyrs");
+            assertTrue(w.waitFor(w.out, "one 1\n", patience), w.out.text + w.err.text);
+            // only the module changes: the entry's text is the same
+            put(dir, "helper.lyrs", ["pub fn word(): string = \"two\""]);
+            assertTrue(w.waitFor(w.out, "two 2\n", patience), w.out.text + w.err.text);
+            assertTrue(w.err.text.contains("reload main.lyrs: applied\ncarried: runs\n"), w.err.text);
+            w.stop();
+        }
+    );
+}
+
+@Test
+fn aWatchStartsAgainAfterTheProgramEnded(): void {
+    inDir(
+        (dir) => {
+            put(dir, "main.lyrs", ["println(\"first\")", "exit(2)"]);
+            let w = watching(dir, "main.lyrs");
+            assertTrue(w.waitFor(w.out, "first\n", patience), w.out.text + w.err.text);
+            // the process goes on: the next change starts a fresh instance
+            put(dir, "main.lyrs", ["println(\"second\")"]);
+            assertTrue(w.waitFor(w.err, "restart main.lyrs\n", patience), w.err.text);
+            assertTrue(w.waitFor(w.out, "second\n", patience), w.out.text);
+            w.stop();
+        }
+    );
+}
+
+@Test
+fn aWatchAbortsATopLevelThatStillRunsAndStartsAgain(): void {
+    inDir(
+        (dir) => {
+            put(
+                dir,
+                "main.lyrs",
+                [
+                    "println(\"working\")",
+                    "while (true) {",
+                    "    sleep(Duration.ofMillis(10))",
+                    "}",
+                ]
+            );
+            let w = watching(dir, "main.lyrs");
+            assertTrue(w.waitFor(w.out, "working\n", patience), w.out.text + w.err.text);
+            // the top level has not ended: it is aborted, which leaves the instance ended
+            put(dir, "main.lyrs", ["println(\"fresh\")"]);
+            assertTrue(w.waitFor(w.err, "restart main.lyrs\n", patience), w.err.text);
+            assertTrue(w.waitFor(w.out, "fresh\n", patience), w.out.text);
+            w.stop();
+        }
+    );
+}
+
+@Test
+fn aWatchLetsTheTasksATopLevelLeftBehindGoOn(): void {
+    inDir(
+        (dir) => {
+            put(
+                dir,
+                "main.lyrs",
+                [
+                    "spawnDetached {",
+                    "    sleep(Duration.ofMillis(300))",
+                    "    println(\"later\")",
+                    "}",
+                    "println(\"now\")",
+                ]
+            );
+            let w = watching(dir, "main.lyrs");
+            assertTrue(w.waitFor(w.out, "now\nlater\n", patience), w.out.text + w.err.text);
+            w.stop();
+        }
+    );
+}

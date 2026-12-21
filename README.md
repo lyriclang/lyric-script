@@ -13,6 +13,8 @@ for hosts with a sandbox, an instruction budget and hot reload, and embedding in
 ```
 lyric-script run examples/scripts/tally.lyrs    # or: lyric-script examples/scripts/tally.lyrs
 lyric-script check --json script.lyrs           # diagnostics as JSON lines
+lyric-script run --reload v2.lyrs main.lyrs    # run, then load v2.lyrs as the new version, with a report
+lyric-script run --watch main.lyrs              # keep running, reload when a file of the program changes
 ```
 
 ## The family

@@ -3,10 +3,12 @@
 //! its text form.
 import std.collections { List };
 import std.core { StringBuilder };
-import std.fs { exists, readText };
+import std.fs { exists, metadata, readText };
 import std.io { eprintln, flush, println, stdin };
 import std.os { args };
+import std.task { sleep };
 import std.term { StdStream, isTerminal };
+import std.time { Duration, Instant };
 import lyric_script.toolchain { version };
 import lyric_script.cache { clean, load, store };
 import lyric_script.compiler.diagnostic { Diagnostic };
@@ -14,6 +16,28 @@ import lyric_script.compiler.mainform { commandLineEntry };
 import lyric_script.compiler.checker { EntryForm };
 import lyric_script.compiler.render { SourceLines, renderJson, renderSummary, renderText };
 import lyric_script.embed { compileLoaded };
+import lyric_script.livereload {
+    Action,
+    Change,
+    Read,
+    Seen,
+    Stamp,
+    Standing,
+    Verdict,
+    decide,
+    merged,
+    noReport,
+    observe,
+    pathsOf,
+    readOf,
+    reloadJson,
+    reloadText,
+    restartJson,
+    restartText,
+    standingOf,
+    textAt,
+    verdict,
+};
 import lyric_script.loader { LoadOptions, Loaded, loadProgram, packageRoot };
 import lyric_script.oneliner { Assembled, Shape, assemble, locate };
 import lyric_script.package { manifestName };
@@ -41,8 +65,21 @@ import lyric_script.trust {
 import lyric_script.vm { bytecodeFormat };
 import lyric_script.vm.asm { AsmError, assemble };
 import lyric_script.vm.heap { ScriptString };
-import lyric_script.vm.interp { Budget, Outcome, commandLineScopes, execute, instanceOf };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    Instance,
+    InstanceMisuse,
+    InstancePhase,
+    MigrateError,
+    Outcome,
+    Reloaded,
+    commandLineScopes,
+    execute,
+    instanceOf,
+};
 import lyric_script.vm.module { Module, check };
+import lyric_script.vm.reload { ReloadReport };
 
 fn usage(): void {
     println(
@@ -62,6 +99,10 @@ fn usage(): void {
     println("  --locked   take lyric-script.lock as it is, and write nothing");
     println("  --allow R  allow rights, between commas: file, net, process, os, native, clock");
     println("  -A         allow every right");
+    println("options of run, before the file:");
+    println("  --reload FILE  once the top level has ended, load FILE as the new source of the");
+    println("             program, and report what carried over on standard error; repeatable");
+    println("  --watch    keep the run open, and reload when a file of the program changes");
     println("  update [PACKAGE…]  read the git dependencies anew and write the lock");
     println("  lock FILE  write a script's lock beside it, FILE.lock");
     println(
@@ -137,6 +178,10 @@ fn main(): int {
         if (o.fault != 0) {
             return o.fault;
         }
+        let misfit = liveFault(o, command);
+        if (misfit != 0) {
+            return misfit;
+        }
         // in a package's folder `run` and `check` take its program, `src/main.lyrs` (S5b)
         var file = o.file;
         if (file == null && command != "asm" && exists(manifestName)) {
@@ -156,7 +201,7 @@ fn main(): int {
             return 2;
         }
         return match (command) {
-            "run" => runScript(file, o.json, how(o), grantOf(o, file)),
+            "run" => runScript(file, o.json, how(o), grantOf(o, file), liveOf(o, file)),
             "check" => checkScript(file, o.json, how(o)),
             _ => runAsm(file),
         };
@@ -167,7 +212,7 @@ fn main(): int {
         if (o.fault != 0) {
             return o.fault;
         }
-        return runScript(command, o.json, how(o), grantOf(o, command));
+        return runScript(command, o.json, how(o), grantOf(o, command), null);
     }
     eprintln(f"error[LYS-CLI0001]: unknown command '{command}'");
     eprintln("  = help: lyric-script help lists the commands");
@@ -290,6 +335,9 @@ fn oneLiner(given: string[]): int {
             }
             k += 1;
             continue;
+        }
+        if (a == "--reload" || a.startsWith("--reload=") || a == "--watch") {
+            return liveMessage(f"'{a}' belongs to `run` of a script's file, not to a script from the command line");
         }
         if (a == "--begin" || a == "--end") {
             k += 1;
@@ -480,6 +528,9 @@ struct Options {
     // the rights given: `--allow`, and `-A` for all (S5e)
     allow: string[] = [],
     all: bool = false,
+    // `--reload FILE`, each in the order given, and `--watch` (S9f1)
+    reloads: string[] = [],
+    watch: bool = false,
     // what follows the file, the script's
     rest: string[] = [],
     // the exit code of a fault in them, reported already; 0 for none
@@ -493,6 +544,8 @@ fn options(given: string[], from: int, file: ?string, takesArguments: bool): Opt
     var offline = false;
     var locked = false;
     var all = false;
+    var watch = false;
+    let reloads = List<string>.new();
     let allow = List<string>.new();
     var k = from;
     while (k < given.length()) {
@@ -515,6 +568,21 @@ fn options(given: string[], from: int, file: ?string, takesArguments: bool): Opt
             locked = true;
         } else if (a == "-A") {
             all = true;
+        } else if (a == "--watch") {
+            watch = true;
+        } else if (a == "--reload" || a.startsWith("--reload=")) {
+            var named = "";
+            if (a == "--reload") {
+                k += 1;
+                named = if (k < given.length()) given[k] else "";
+            } else {
+                named = a[9..a.length()].toString();
+            }
+            if (named == "") {
+                liveMessage("'--reload' takes a file");
+                return Options { file = null, json = json, fault = 2 };
+            }
+            reloads.push(named);
         } else if (a == "--allow" || a.startsWith("--allow=")) {
             var list = "";
             if (a == "--allow") {
@@ -553,9 +621,53 @@ fn options(given: string[], from: int, file: ?string, takesArguments: bool): Opt
         locked = locked,
         allow = allow.toArray(),
         all = all,
+        reloads = reloads.toArray(),
+        watch = watch,
         rest = rest.toArray(),
         fault = 0,
     };
+}
+
+/// A command line of `--reload` or `--watch` that does not fit: said with its code, exit 2.
+fn liveMessage(message: string): int {
+    eprintln(f"error[LYS-CLI0014]: {message}");
+    eprintln("  = help: lyric-script run --reload v2.lyrs --reload v3.lyrs main.lyrs");
+    eprintln("          lyric-script run --watch main.lyrs");
+    return 2;
+}
+
+/// Whether the options `--reload` and `--watch` of `o` fit `command`: they belong to `run`, and
+/// are one or the other. 0 where they do, else the exit code of what was said.
+fn liveFault(o: Options, command: string): int {
+    if (o.reloads.length() == 0 && !o.watch) {
+        return 0;
+    }
+    if (command != "run") {
+        let option = if (o.watch) "--watch" else "--reload";
+        return liveMessage(f"'{option}' belongs to `run`, not to `{command}`");
+    }
+    if (o.watch && o.reloads.length() > 0) {
+        return liveMessage("'--watch' and '--reload' are one or the other");
+    }
+    return 0;
+}
+
+/// What a run does after its top level (S9f1): the files `--reload` named, or `--watch`.
+struct Live {
+    reloads: string[],
+    watch: bool,
+    json: bool,
+    how: LoadOptions,
+    // the program's entry: the path imports are looked for from, whatever file a version is read from
+    entry: string,
+}
+
+/// What the options of a run of `file` ask after its top level; `null` for neither.
+fn liveOf(o: Options, file: string): ?Live {
+    if (o.reloads.length() == 0 && !o.watch) {
+        return null;
+    }
+    return Live { reloads = o.reloads, watch = o.watch, json = o.json, how = how(o), entry = file };
 }
 
 fn readScript(path: string): ?string {
@@ -580,12 +692,17 @@ fn checkScript(path: string, json: bool, how: LoadOptions): int {
 
 /// Runs a script: 0 at its end, 1 where it does not compile or an error leaves it, 101 for a
 /// panic.
-fn runScript(path: string, json: bool, how: LoadOptions, grant: Grant): int {
+fn runScript(path: string, json: bool, how: LoadOptions, grant: Grant, live: ?Live): int {
     let text = readScript(path);
     if (text == null) {
         return 2;
     }
-    return runSource(path, text, json, how, grant, "", null);
+    if (let l = live) {
+        if (l.watch) {
+            return watchScript(path, text, l, grant);
+        }
+    }
+    return runSource(path, text, json, how, grant, "", null, live);
 }
 
 /// What the cache keys a source by: the text itself for a script of a file, else the text with the
@@ -604,14 +721,16 @@ fn runSource(
     how: LoadOptions,
     grant: Grant,
     form: string,
-    assembled: ?Assembled
+    assembled: ?Assembled,
+    live: ?Live = null
 ): int {
     // a script compiled before, without a warning, runs from its bytecode (11 Fmt); a program of
     // modules is keyed by all of its files' texts, a script without an import and outside a
     // package by its own before it is parsed; a program whose reading found a fault never runs
     // from the cache
     let alone = !text.contains("import") && (how.detached || packageRoot(path) == null);
-    if (alone) {
+    // a run that reloads goes through its instance: it is never the cache's
+    if (alone && live == null) {
         let done = runCached(keyOf(form, text), json, grant);
         if (done != null) {
             return done;
@@ -619,7 +738,7 @@ fn runSource(
     }
     let loaded = loadProgram(path, text, how);
     let key = keyOf(form, loaded.cacheText());
-    if (!alone && loaded.errors.length() == 0 && loaded.exit == 0) {
+    if (!alone && live == null && loaded.errors.length() == 0 && loaded.exit == 0) {
         let done = runCached(key, json, grant);
         if (done != null) {
             return done;
@@ -634,7 +753,7 @@ fn runSource(
         // a source that stands alone is found by its own text, whatever its modules
         store(if (alone) keyOf(form, text) else key, module);
     }
-    return runModule(module, grant);
+    return runModule(module, grant, live);
 }
 
 /// The rights a run is given: those `--allow` names, or all with `-A` (01 S4).
@@ -650,6 +769,9 @@ struct Grant {
     /// The script was read from standard input: it is from elsewhere, so no trust list and no
     /// question, only what `--allow` and `-A` give.
     fromStdin: bool = false,
+    /// The classes a question was answered for in this run (`j` or `i`): a version that comes by
+    /// reload holds them too, and is not asked for them again (S9f1).
+    earlier: List<string> = List<string>.new(),
 }
 
 /// Runs a module once the command line its `main` declares is read and the rights its imports ask for
@@ -657,42 +779,77 @@ struct Grant {
 /// given and no trust entry covers is asked for once before the start where stdin and stderr are
 /// a terminal; else every missing right is reported at once, with the import that asks
 /// (`LYS-CAP0001`), exit 2. A run from the command line holds the clock without being given it.
-fn runModule(module: Module, grant: Grant): int {
+fn runModule(module: Module, grant: Grant, live: ?Live = null): int {
     // what `--allow` scopes of `file` give: the run's file scopes (01 S1; S8e), the same for the
     // reading of the command line and the script
     let scopes = commandLineScopes(grant.allow, grant.all);
     // an entry whose `main` takes parameters reads the command line first: the help and an argument
     // that does not fit end the run here, before a right is asked for and before a statement runs
-    for (f in module.functions) {
-        if (f.name == commandLineEntry) {
-            let read = execute(module, commandLineEntry, [], -1, grant.argv, scopes);
-            match (read) {
-                .Void => { }
-                _ => {
-                    return finish(read);
-                }
-            }
-            break;
-        }
+    let read = readCommandLine(module, grant, scopes);
+    if (read != null) {
+        return finish(read);
     }
-    if (!grant.own
-        && missing(module.rights, grant.allow, grant.all, commandLineHolds).length() > 0) {
-        let code = settleRights(module, grant);
-        if (code != 0) {
-            return code;
-        }
+    if (!holds(module, grant)) {
+        return 2;
     }
     // the run of a script is an instance's top level (S8a1): the host's API, used by its own CLI
     let inst = instanceOf(module, grant.argv, scopes);
     let out = try! inst.initOutcome(Budget { });
+    if (let l = live) {
+        return reloadRun(inst, out, l, grant);
+    }
     inst.close();
     return finishScript(out);
+}
+
+/// What reading the command line `main` declares ended in, for a module whose `main` takes
+/// parameters: the help or an argument that does not fit; `null` where it read them, or there is
+/// nothing to read.
+fn readCommandLine(module: Module, grant: Grant, scopes: ?string[]): ?Outcome {
+    for (f in module.functions) {
+        if (f.name == commandLineEntry) {
+            let read = execute(module, commandLineEntry, [], -1, grant.argv, scopes);
+            match (read) {
+                .Void => {
+                    return null;
+                }
+                _ => {
+                    return read;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// The grants of the run and the classes a question was answered for since.
+fn givenOf(grant: Grant): string[] {
+    let out = List<string>.new();
+    for (g in grant.allow) {
+        out.push(g);
+    }
+    for (c in grant.earlier) {
+        out.push(c);
+    }
+    return out.toArray();
+}
+
+/// Whether the module may run: nothing it asks for is lacking, or what is lacking was decided as
+/// the start decides it (`settleRights`) — said where it was not given.
+fn holds(module: Module, grant: Grant): bool {
+    if (grant.own) {
+        return true;
+    }
+    if (missing(module.rights, givenOf(grant), grant.all, commandLineHolds).length() == 0) {
+        return true;
+    }
+    return settleRights(module, grant) == 0;
 }
 
 /// Decides on the rights a run lacks: 0 where it may start, else the exit code that ends it.
 fn settleRights(module: Module, grant: Grant): int {
     if (grant.fromStdin) {
-        let lacking = missing(module.rights, grant.allow, grant.all, commandLineHolds);
+        let lacking = missing(module.rights, givenOf(grant), grant.all, commandLineHolds);
         for (u in lacking) {
             eprintln(f"error[LYS-CAP0001]: the right '{u.right}' was not given: {askedBy(u)}");
         }
@@ -708,10 +865,16 @@ fn settleRights(module: Module, grant: Grant): int {
         return 2;
     }
     let script = canonicalPath(grant.script);
-    var held: string[] = [];
+    let heldNow = List<string>.new();
     if (script != null) {
-        held = classesFor(listed.entries, script);
+        for (c in classesFor(listed.entries, script)) {
+            heldNow.push(c);
+        }
     }
+    for (c in grant.earlier) {
+        heldNow.push(c);
+    }
+    let held = heldNow.toArray();
     let terminal = isTerminal(StdStream.Stdin) && isTerminal(StdStream.Stderr);
     let verdict = decide(module.rights, grant.allow, grant.all, commandLineHolds, held, terminal);
     match (verdict) {
@@ -747,9 +910,15 @@ fn settleRights(module: Module, grant: Grant): int {
                     return 2;
                 }
                 .Once => {
+                    for (c in classesOf(lacking)) {
+                        grant.earlier.push(c);
+                    }
                     return 0;
                 }
                 .Always => {
+                    for (c in classesOf(lacking)) {
+                        grant.earlier.push(c);
+                    }
                     if (script == null) {
                         eprintln(
                             "warning: the script's path cannot be resolved: allowed for this run only"
@@ -764,6 +933,350 @@ fn settleRights(module: Module, grant: Grant): int {
                     return 0;
                 }
             }
+        }
+    }
+}
+
+/// An end of a call as the VM's end, to be shown as `finish` shows it.
+fn outcomeOf(r: CallResult): Outcome {
+    return match (r) {
+        .Ok(_) | .Aborted | .Stale => Outcome.Void,
+        .Error(e) => Outcome.Error(e),
+        .Panic(p) => Outcome.Panic(p),
+        .Suspended => Outcome.Suspended,
+        .Exit(code) => Outcome.Exit(code),
+    };
+}
+
+/// Whether an end leaves the program running on: it is no error, no panic and no `exit`.
+fn ranOn(out: Outcome): bool {
+    return match (out) {
+        .Void | .Scalar(_) | .Ref(_) | .Slots(_, _) | .Suspended => true,
+        _ => false,
+    };
+}
+
+/// Says the report of the reload of `file`: a block of lines on standard error, or one JSON line
+/// on standard output (S9f1), after what the script printed so far.
+fn sayReload(
+    live: Live,
+    file: string,
+    applied: bool,
+    report: ReloadReport,
+    abandoned: int
+): void {
+    flush();
+    if (live.json) {
+        println(reloadJson(file, applied, report, abandoned));
+    } else {
+        eprintln(reloadText(file, applied, report));
+    }
+}
+
+/// A new version of the program, read and compiled: its module, `null` where it has errors —
+/// which were said —, and the files it was read from.
+struct Version {
+    module: ?Module,
+    read: Read[],
+}
+
+/// The program whose entry is `live.entry`, read as the text `text` of `file` and compiled; the
+/// diagnostics are said as a run says them, naming `file` for the entry.
+fn versionOf(live: Live, file: string, text: string): Version {
+    let loaded = loadProgram(live.entry, text, live.how);
+    let compiled = compile(loaded, live.json, null, file);
+    return Version {
+        module = compiled.module,
+        read = readOf(loaded.paths.toArray(), loaded.texts.toArray()),
+    };
+}
+
+/// How the reload of a version went (S9f1).
+struct Stepped {
+    applied: bool,
+    // the program ended: the new top level ended in an exit, a panic or an error, or the instance
+    // did
+    over: bool,
+    // the new top level was halted by its budget
+    suspended: bool,
+    // how a run shows the end of the new top level, where it was no end of a program that goes on
+    code: int,
+    // nothing was changed, or the new top level failed
+    failed: bool,
+}
+
+/// Loads `module`, read from `file`, into `inst` within `budget` and says what came of it: the
+/// report of the reload, then how the new top level ended where it did not end well. A hook that
+/// does not fit the old version (`LYS-CLI0013`), or an instance that takes no reload now
+/// (`LYS-CLI0015`), leave the old version standing.
+fn applyReload(
+    inst: Instance,
+    live: Live,
+    file: string,
+    module: Module,
+    budget: Budget
+): Stepped {
+    var done: ?Reloaded = null;
+    try {
+        done = inst.reload(module, [], budget);
+    } catch (e: MigrateError) {
+        eprintln(f"error[LYS-CLI0013]: {e.message()}");
+    } catch (e: InstanceMisuse) {
+        eprintln(f"error[LYS-CLI0015]: the program cannot be reloaded now: {e.message()}");
+    }
+    if (done == null) {
+        sayReload(live, file, false, noReport(), 0);
+        return Stepped { applied = false, over = false, suspended = false, code = 0, failed = true };
+    }
+    let r = done;
+    sayReload(live, file, r.applied, r.report, r.abandoned);
+    let out = outcomeOf(r.result);
+    let phase = inst.phase();
+    var over = phase == InstancePhase.Ended || phase == InstancePhase.Broken;
+    var code = 0;
+    var failed = !r.applied;
+    if (!ranOn(out)) {
+        code = finish(out);
+        failed = true;
+        if (r.applied) {
+            over = true;
+        }
+    }
+    return Stepped {
+        applied = r.applied,
+        over = over,
+        suspended = phase == InstancePhase.Suspended,
+        code = code,
+        failed = failed,
+    };
+}
+
+/// The run of a script whose top level ended (`out`), and which `--reload` goes on with (S9f1):
+/// each file in turn is read, compiled and loaded as the new source of the entry, and its report
+/// said. A file that does not compile or whose rights are refused leaves the version that runs
+/// and the next file goes on, the exit code at the end being 1 unless the program ended with
+/// another; once the program has ended, no file is loaded.
+fn reloadRun(inst: Instance, out: Outcome, live: Live, grant: Grant): int {
+    var code = finishScript(out);
+    var over = !ranOn(out) || inst.phase() != InstancePhase.Ready;
+    var failed = false;
+    for (file in live.reloads) {
+        if (over) {
+            eprintln(f"reload {file}: not loaded: the program has ended");
+            continue;
+        }
+        let text = readScript(file);
+        if (text == null) {
+            sayReload(live, file, false, noReport(), 0);
+            failed = true;
+            continue;
+        }
+        let v = versionOf(live, file, text);
+        let module = v.module;
+        if (module == null) {
+            sayReload(live, file, false, noReport(), 0);
+            failed = true;
+            continue;
+        }
+        if (!holds(module, grant)) {
+            sayReload(live, file, false, noReport(), 0);
+            failed = true;
+            continue;
+        }
+        let s = applyReload(inst, live, file, module, Budget { });
+        if (s.failed) {
+            failed = true;
+        }
+        if (s.over) {
+            over = true;
+            code = s.code;
+        }
+    }
+    inst.close();
+    return if (code != 0) code else if (failed) 1 else 0;
+}
+
+// how long a slice of a top level the watch runs lasts, how long it lets the instance's tasks
+// go between two of them, how often it looks at the files, in milliseconds; and the fuel of a step
+// of the tasks a finished top level left
+let sliceMillis: int = 50;
+let idleMillis: int = 20;
+let pollMillis: int = 200;
+let idleFuel: int = 100000;
+
+// what the watch saw of a file: its size and time, none where it is not there
+fn statOf(path: string): ?Seen {
+    let m = try metadata(path) catch (_) {
+        return null;
+    };
+    return Seen { size = m.size, mtime = m.modified.since(Instant.ofEpochMillis(0)).nanos() };
+}
+
+fn textOrNull(path: string): ?string {
+    return try readText(path) catch (_) {
+        return null;
+    };
+}
+
+/// The state of `run --watch` (S9f1): the instance of the version that runs, whether its top level
+/// ended the program, the files the version was read from and the last look at them. Every
+/// decision is `decide`'s; this does what it says.
+class Watching {
+    live: Live,
+    grant: Grant,
+    scopes: ?string[],
+    var inst: ?Instance = null,
+    var over: bool = true,
+    var read: Read[] = [],
+    var last: Stamp[] = [],
+
+    fn standing(): Standing {
+        if (let i = this.inst) {
+            return standingOf(i.phase(), i.resting(), this.over);
+        }
+        return Standing.Over;
+    }
+
+    /// Ends what runs and starts a fresh instance of `module`: its top level runs for a slice.
+    mut fn start(module: Module): void {
+        if (let old = this.inst) {
+            old.close();
+        }
+        this.inst = null;
+        this.over = true;
+        let first = readCommandLine(module, this.grant, this.scopes);
+        if (first != null) {
+            let _ = finish(first);
+            return;
+        }
+        let i = instanceOf(module, this.grant.argv, this.scopes);
+        this.inst = i;
+        this.over = false;
+        this.ended(try! i.initOutcome(Budget { deadline = Duration.ofMillis(sliceMillis) }));
+    }
+
+    // what a top level's slice or a step of its tasks ended in: an end that is no way on is
+    // shown as a run shows it, and the version is over; the watch goes on
+    mut fn ended(out: Outcome): void {
+        if (!ranOn(out)) {
+            let _ = finish(out);
+            this.over = true;
+        }
+    }
+
+    /// Lets the version go on: a halted top level for another slice, a finished one's tasks for a
+    /// step. The milliseconds it took where the slice was a wait itself.
+    mut fn advance(): int {
+        let found = this.inst;
+        if (found == null || this.over) {
+            return 0;
+        }
+        let i = found;
+        let phase = i.phase();
+        if (phase == InstancePhase.Suspended) {
+            let r = try! i.resume(Budget { deadline = Duration.ofMillis(sliceMillis) });
+            this.ended(outcomeOf(r));
+            return sliceMillis;
+        }
+        if (phase == InstancePhase.Ready) {
+            let r = try! i.idle(Budget { fuel = idleFuel });
+            this.ended(outcomeOf(r));
+        }
+        return 0;
+    }
+
+    /// Looks at the files once and acts on a change that has settled.
+    mut fn poll(): void {
+        let now = observe(this.last, pathsOf(this.read), statOf, textOrNull);
+        let v = verdict(this.read, this.last, now);
+        this.last = now;
+        if (v == Verdict.Changed) {
+            this.changed();
+        }
+    }
+
+    // a change of the files that has settled: the entry compiled again, its rights decided as
+    // the start decides them, then what `decide` says for the state the instance is in
+    mut fn changed(): void {
+        let file = this.live.entry;
+        // an entry that cannot be read now — an editor between two writes — waits for the next look
+        let text = textAt(this.last, file);
+        if (text == null) {
+            return;
+        }
+        let v = versionOf(this.live, file, text);
+        let module = v.module;
+        if (module == null) {
+            // the files it read stay watched beside the version's
+            this.read = merged(this.read, v.read);
+            sayReload(this.live, file, false, noReport(), 0);
+            return;
+        }
+        if (!holds(module, this.grant)) {
+            this.read = merged(this.read, v.read);
+            sayReload(this.live, file, false, noReport(), 0);
+            return;
+        }
+        this.read = v.read;
+        var action = decide(this.standing(), Change.Compiles);
+        if (action == Action.Abort) {
+            // `abort` leaves the instance `Ended`: the next decision is a restart
+            if (let i = this.inst) {
+                try? i.abort();
+            }
+            action = decide(this.standing(), Change.Compiles);
+        }
+        if (action == Action.Reload) {
+            if (let i = this.inst) {
+                let slice = Budget { deadline = Duration.ofMillis(sliceMillis) };
+                let s = applyReload(i, this.live, file, module, slice);
+                if (s.over) {
+                    this.over = true;
+                }
+            }
+            return;
+        }
+        flush();
+        if (this.live.json) {
+            println(restartJson(file));
+        } else {
+            eprintln(restartText(file));
+        }
+        this.start(module);
+    }
+}
+
+/// `run --watch` (S9f1): the script runs, in slices of its top level, and the process stays open
+/// until it is interrupted. A change of the entry or of a file of the program's own modules that
+/// the running version imports, once it has settled, is loaded as `reload` loads a file; a source
+/// that does not compile leaves the run standing. A program that ended — `exit`, a panic, an error
+/// — ends that version, not the watch: the next change starts a fresh instance.
+fn watchScript(path: string, text: string, live: Live, grant: Grant): int {
+    let w = Watching {
+        live = live,
+        grant = grant,
+        scopes = commandLineScopes(grant.allow, grant.all),
+    };
+    let v = versionOf(live, path, text);
+    w.read = v.read;
+    w.last = observe([], pathsOf(v.read), statOf, textOrNull);
+    if (let module = v.module) {
+        if (!holds(module, grant)) {
+            return 2;
+        }
+        w.start(module);
+    }
+    var waited = 0;
+    while (true) {
+        waited += w.advance();
+        flush();
+        if (w.standing() != Standing.Suspended) {
+            try? sleep(Duration.ofMillis(idleMillis));
+            waited += idleMillis;
+        }
+        if (waited >= pollMillis) {
+            waited = 0;
+            w.poll();
         }
     }
 }
@@ -798,18 +1311,28 @@ struct Compiled {
 
 /// The module of a script, its diagnostics reported — as text on standard error, or as JSON
 /// lines on standard output that a summary closes.
-fn compile(l: Loaded, json: bool, assembled: ?Assembled = null): Compiled {
+fn compile(
+    l: Loaded,
+    json: bool,
+    assembled: ?Assembled = null,
+    label: ?string = null
+): Compiled {
     let lines = List<SourceLines>.new();
     for (t in l.texts) {
         lines.push(SourceLines.of(t));
     }
-    let path = l.paths[0];
+    // a new version read from another file than the entry is named by that file (S9f1)
+    let shown = l.paths.toArray();
+    if (let name = label) {
+        shown[0] = name;
+    }
+    let path = shown[0];
     let docLines = List<SourceLines>.new();
     for (t in l.docTexts) {
         docLines.push(SourceLines.of(t));
     }
     let r = Reporter {
-        paths = l.paths.toArray(),
+        paths = shown,
         lines = lines.toArray(),
         docPaths = l.docPaths.toArray(),
         docLines = docLines.toArray(),

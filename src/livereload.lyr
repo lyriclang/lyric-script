@@ -1,0 +1,268 @@
+//! What the command line does around a reload (design/v1, 01 S7, 12; S9f1): the report of one as
+//! text and as a JSON line, and the decisions of `run --watch` — which files it watches, when a
+//! change has settled, and what a settled change does to the instance in the state it is in.
+//! Nothing here reads a file or a clock: the loop that drives it hands in what it saw, so that every
+//! decision can be tested.
+import std.collections { List };
+import lyric_script.compiler.render { jsonString, jsonVersion };
+import lyric_script.vm.interp { InstancePhase };
+import lyric_script.vm.reload { ReloadReport, reportText };
+
+/// A report of a reload that touched nothing: where the new version was not applied for a reason
+/// the report has no part in — it did not compile, a right was refused, a hook did not fit.
+fn noReport(): ReloadReport {
+    return ReloadReport {
+        carried = [],
+        migrated = [],
+        recomputed = [],
+        reset = [],
+        dropped = [],
+        rebuilt = [],
+        gone = [],
+    };
+}
+
+/// The report of the reload of `file` on standard error: `reload FILE: applied` or
+/// `reload FILE: not applied`, then the lines of `reportText`.
+fn reloadText(file: string, applied: bool, report: ReloadReport): string {
+    let head = if (applied) f"reload {file}: applied" else f"reload {file}: not applied";
+    let body = reportText(report);
+    return if (body == "") head else f"{head}\n{body}";
+}
+
+// a list of names as a JSON array of strings
+fn jsonNames(names: string[]): string {
+    let parts = List<string>.new();
+    for (n in names) {
+        parts.push(jsonString(n));
+    }
+    return f"[{parts.toArray().join(",")}]";
+}
+
+/// The report of the reload of `file` as one JSON line, in the form of the CLI's other objects: its
+/// `type` and the schema's `version`.
+fn reloadJson(file: string, applied: bool, report: ReloadReport, abandoned: int): string {
+    let lists = f"\"carried\":{jsonNames(report.carried)},\"recomputed\":{jsonNames(report.recomputed)},\"reset\":{jsonNames(report.reset)},\"dropped\":{jsonNames(report.dropped)},\"rebuilt\":{jsonNames(report.rebuilt)},\"gone\":{jsonNames(report.gone)},\"migrated\":{jsonNames(report.migrated)}";
+    return f"{{\"type\":\"reload\",\"version\":{jsonVersion},\"file\":{jsonString(file)},\"applied\":{applied},{lists},\"abandoned\":{abandoned}}}";
+}
+
+/// The line that says the watch started a fresh instance of `file`, as text or as JSON.
+fn restartText(file: string): string {
+    return f"restart {file}";
+}
+
+fn restartJson(file: string): string {
+    return f"{{\"type\":\"restart\",\"version\":{jsonVersion},\"file\":{jsonString(file)}}}";
+}
+
+/// What the watch saw of a file: its size and when it was last written, in nanoseconds.
+struct Seen {
+    size: int,
+    mtime: int,
+}
+
+/// A file at one poll: what `Seen` said, and the text, `null` where it could not be read.
+struct Stamp {
+    path: string,
+    size: int,
+    mtime: int,
+    text: ?string,
+}
+
+/// A file as the running version was read: its path and its text.
+struct Read {
+    path: string,
+    text: string,
+}
+
+/// What a version was read from: the files of a program that are its own — not the standard
+/// library's and the host's, whose names stand between `<` and `>` —, each with its text.
+fn readOf(paths: string[], texts: string[]): Read[] {
+    let out = List<Read>.new();
+    var k = 0;
+    while (k < paths.length() && k < texts.length()) {
+        if (!paths[k].startsWith("<")) {
+            out.push(Read { path = paths[k], text = texts[k] });
+        }
+        k += 1;
+    }
+    return out.toArray();
+}
+
+/// `read` with the files of `more` added or replaced: a version that did not compile keeps the
+/// watch on what it read, and the files it read before.
+fn merged(read: Read[], more: Read[]): Read[] {
+    let out = List<Read>.new();
+    for (r in read) {
+        var replaced = false;
+        for (m in more) {
+            if (m.path == r.path) {
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            out.push(r);
+        }
+    }
+    for (m in more) {
+        out.push(m);
+    }
+    return out.toArray();
+}
+
+/// The paths of `read`.
+fn pathsOf(read: Read[]): string[] {
+    let out = List<string>.new();
+    for (r in read) {
+        out.push(r.path);
+    }
+    return out.toArray();
+}
+
+/// The files of `paths` as they are now. A file whose size and time are those of the poll before is
+/// not read again: its stamp stands; else its text is read, so a content that is the same under
+/// another time is found the same. A file that is not there has a stamp without a text.
+fn observe(
+    last: Stamp[],
+    paths: string[],
+    stat: fn(string) -> ?Seen,
+    read: fn(string) -> ?string
+): Stamp[] {
+    let out = List<Stamp>.new();
+    for (p in paths) {
+        let seen = stat(p);
+        if (seen == null) {
+            out.push(Stamp { path = p, size = -1, mtime = 0, text = null });
+        } else {
+            let s = seen;
+            var kept: ?Stamp = null;
+            for (l in last) {
+                if (l.path == p && l.size == s.size && l.mtime == s.mtime && l.text != null) {
+                    kept = l;
+                }
+            }
+            if (let k = kept) {
+                out.push(k);
+            } else {
+                out.push(Stamp { path = p, size = s.size, mtime = s.mtime, text = read(p) });
+            }
+        }
+    }
+    return out.toArray();
+}
+
+// the text a poll saw of `path`, `null` where it saw none or the path was not in it
+fn textAt(stamps: Stamp[], path: string): ?string {
+    for (s in stamps) {
+        if (s.path == path) {
+            return s.text;
+        }
+    }
+    return null;
+}
+
+fn sameText(a: ?string, b: ?string): bool {
+    if (a == null || b == null) {
+        return a == null && b == null;
+    }
+    return a == b;
+}
+
+/// Whether a poll found the files changed.
+enum Verdict :: [Equatable] {
+    /// Every watched file has the text the running version was read from.
+    Quiet,
+    /// A file differs, but it differed from the poll before too: it may still be written.
+    Settling,
+    /// A file differs and has been the same for two polls: the change is over.
+    Changed,
+}
+
+/// What the poll `now` says of the files the running version was read from (`read`), given the poll
+/// before it (`last`): a change is acted on once its content has stayed the same for one poll —
+/// an editor that writes in steps, or a tool that rewrites several files, is waited for.
+fn verdict(read: Read[], last: Stamp[], now: Stamp[]): Verdict {
+    var differs = false;
+    var stable = true;
+    for (r in read) {
+        let t = textAt(now, r.path);
+        if (t == null || t != r.text) {
+            differs = true;
+        }
+        if (!sameText(t, textAt(last, r.path))) {
+            stable = false;
+        }
+    }
+    if (!differs) {
+        return .Quiet;
+    }
+    return if (stable) .Changed else .Settling;
+}
+
+/// Where the program of the watch stands, as far as a change can use it.
+enum Standing :: [Equatable] {
+    /// Its top level has ended and the instance rests: it takes a reload.
+    Ready,
+    /// A call is in flight, or a native or a signal is waited for: it takes no reload, but an abort.
+    Running,
+    /// The top level was halted at the end of a slice: it takes an abort.
+    Suspended,
+    /// The program ended — `exit`, a panic or an error of its top level —, or the instance did.
+    Over,
+    /// The VM failed in it.
+    Broken,
+}
+
+/// The standing of an instance in `phase`, `resting` or not, whose top level ended the program
+/// (`over`) or not. A panic or an error leaves the phase `Ready`; the watch knows it ended the
+/// version.
+fn standingOf(phase: InstancePhase, resting: bool, over: bool): Standing {
+    return match (phase) {
+        .Broken => Standing.Broken,
+        .Ended => Standing.Over,
+        .Suspended => Standing.Suspended,
+        .Ready => if (over) Standing.Over else if (resting) Standing.Ready else Standing.Running,
+        _ => Standing.Running,
+    };
+}
+
+/// What a settled change is, once the new source was read and compiled.
+enum Change :: [Equatable] {
+    /// Nothing changed.
+    None,
+    /// The new source compiled and its rights are held.
+    Compiles,
+    /// It did not compile, or a right it asks for was refused: the diagnostics were shown.
+    Fails,
+}
+
+/// What the watch does about a change.
+enum Action :: [Equatable] {
+    Nothing,
+    /// Show it and let the running version stand.
+    Keep,
+    /// Load the new source into the instance.
+    Reload,
+    /// End the instance, then decide again on what is left: `abort` leaves it `Ended`, so the next
+    /// decision is `Restart`.
+    Abort,
+    /// Start a fresh instance of the new source.
+    Restart,
+}
+
+/// What the watch does for a `change` while the program is `standing`: nothing for no change,
+/// the old version stands for one that does not compile, a ready instance is reloaded, one that is
+/// running or halted is aborted first, and one that is over or broken starts again.
+fn decide(standing: Standing, change: Change): Action {
+    if (change == Change.None) {
+        return Action.Nothing;
+    }
+    if (change == Change.Fails) {
+        return Action.Keep;
+    }
+    return match (standing) {
+        .Ready => Action.Reload,
+        .Running | .Suspended => Action.Abort,
+        .Over | .Broken => Action.Restart,
+    };
+}

@@ -97,3 +97,35 @@ Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it 
 **Processes**
 
 - A command literal whose task is cancelled, by `withTimeout` for one, ends its child process.
+
+### Hot reload (milestone S9)
+
+**Reloading a script that runs**
+
+- A host replaces the script of an instance with a new source while it runs: `Vm.reload(inst, name, source,
+  budget)` in Lyric 5, `lyrs_instance_reload` in C. A `var` of the same name and type keeps its value, a `let`
+  and the statements of the top level run again, a `var` that is new takes its initializer. The report says
+  which: `carried`, `migrated`, `recomputed`, `reset`, `dropped`, `rebuilt`, `gone`.
+- A source that does not compile, or asks for a right the instance lacks, is refused before anything changes:
+  the instance runs on. The tasks of the old version are cancelled and their `defer`s run on the old code.
+  Callbacks the host kept before a reload answer `Stale` after it.
+- The objects of a class, struct or variant that changed are rebuilt in place: the same object, so every
+  reference to it still reaches it; a new field takes its default, a removed one is dropped, a field whose type
+  changed takes its default (or the binding is reset where it has none).
+- `@Migrate fn score(old: int): float` before a `var` whose type changes gives it the new value from the old one.
+  A hook that does not fit, or one that throws, leaves the old version standing (`LYS-SEM0933` to `0937`).
+- Bytecode format 58: a module carries its state table, its field defaults and its hooks.
+
+**The command line**
+
+- `lyric-script run --reload v2.lyrs main.lyrs` runs `main.lyrs`, then loads each `--reload` file as the new
+  source and says its report on standard error; with `--json` each is one `reload` object on standard output.
+- `lyric-script run --watch main.lyrs` keeps the process open and reloads when the file, or a module of the
+  program's own that it imports, changes; a change that does not compile shows its diagnostics and leaves the
+  run standing; a program that ended starts again (`restart main.lyrs`).
+- Everything the reload and watch paths say on standard error comes after what the program printed before it.
+  With `--json` every message is one JSON object on standard output: a version that was not applied or not
+  loaded says `"applied":false` and a `"reason"`.
+- New diagnostics: `LYS-CLI0013` (a hook that does not fit the old version), `0014` (a misplaced `--reload` or
+  `--watch`), `0015` (an instance that takes no reload now).
+- The example hosts in `examples/hosts` reload a mod and keep its counter.

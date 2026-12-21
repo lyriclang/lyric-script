@@ -17,6 +17,10 @@ lyric-script run --reload v2.lyrs main.lyrs    # run, then load v2.lyrs as the n
 lyric-script run --watch main.lyrs              # keep running, reload when a file of the program changes
 ```
 
+A host reloads a script that runs with `Vm.reload` (Lyric 5) or `lyrs_instance_reload` (C): a `var` of the
+same name and type keeps its value, the objects of a class that gained a field stay the same objects, and
+`@Migrate` changes the type of a `var`. The example hosts in [`examples/hosts`](examples/hosts) show it.
+
 ## The family
 
 - **[Lyric 5](https://github.com/lyriclang/lyric)** is the native language: performance,

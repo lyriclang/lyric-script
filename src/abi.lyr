@@ -18,7 +18,8 @@ import std.ffi { CStr, Ptr };
 import std.sync { Atomic, Mutex };
 import std.time { Duration };
 import lyric_script.embed { Vm, setHeapLimit, vmOf };
-import lyric_script.vm.interp { Budget as VmBudget, CallResult, Caller, Instance, Step };
+import lyric_script.vm.interp { Budget as VmBudget, CallResult, Caller, Instance, Reloaded, Step };
+import lyric_script.vm.reload { reportText };
 import lyric_script.vm.value { Callback, Handle, HostFailure, MapValue, StructValue, Value };
 
 /// The version of the C ABI (`lyrs_abi_version`): it changes with every incompatible change of an
@@ -50,6 +51,7 @@ enum Held {
     Inst(Instance),
     Val(Value),
     Res(CallResult),
+    Reload(Reloaded),
     Bytes(uint8[]),
     Call(HostCallState),
 }
@@ -71,6 +73,32 @@ pub type HostFn = extern "C" fn(?Ptr<void>, int, ?Ptr<int>, int) -> int;
 let held: Mutex<Map<int, Held>> = Mutex<Map<int, Held>>.new(Map<int, Held>.new());
 
 let lastNumber: Atomic<int> = Atomic<int>.new(0);
+
+// the VM each instance came from, by the instance's number: a reload compiles with it (S9f1)
+let owners: Mutex<Map<int, Vm>> = Mutex<Map<int, Vm>>.new(Map<int, Vm>.new());
+
+// the number of a new instance of `vm`
+fn holdInstance(vm: Vm, inst: Instance): int throws Error {
+    let n = try hold(Held.Inst(inst));
+    try owners.lock { &m => m[n] = vm; };
+    return n;
+}
+
+// the VM the instance `n` came from
+fn ownerOf(n: int): Vm throws Error {
+    let found = try owners.lock { &m => m[n] };
+    if (let vm = found) {
+        return vm;
+    }
+    throw AbiMisuse { reason = f"{n} is no instance" };
+}
+
+fn reloadAt(n: int): Reloaded throws Error {
+    return match (try heldAt(n)) {
+        .Reload(r) => r,
+        _ => throw AbiMisuse { reason = f"{n} is no reload's result" },
+    };
+}
 
 // a new number for `h`
 fn hold(h: Held): int throws Error {
@@ -280,7 +308,7 @@ pub fn vmLoad(
         all,
         if (seeded) seed else null
     );
-    return try hold(Held.Inst(inst));
+    return try holdInstance(machine, inst);
 }
 
 /// Gives the function `name` of the module `host.<module>` its implementation in C (S8f2; S8h2):
@@ -426,7 +454,7 @@ pub fn vmLoadTrusted(
         all,
         if (seeded) seed else null
     );
-    return try hold(Held.Inst(inst));
+    return try holdInstance(machine, inst);
 }
 
 /// Sets the process's heap limit in bytes (01 S6), 0 for none.
@@ -498,6 +526,51 @@ pub fn instanceAbort(inst: int): int throws Error {
     return try hold(Held.Res((instanceAt(inst)).abort()));
 }
 
+/// Replaces the script of the instance with `source`, the new version of the module `name`, within
+/// `budget` (S9f1; 01 S7): compiled and checked by the VM the instance came from, as `lyrs_vm_load`
+/// would, then the instance is reloaded as `Instance.reload` does. The number of the reload, which
+/// `lyrs_reload_applied`, `lyrs_reload_report`, `lyrs_reload_abandoned` and `lyrs_reload_result` read;
+/// the new top level's end is its result, told as `lyrs_instance_init` tells its own — a budget that
+/// ends it first is a halted result, and `lyrs_instance_resume` goes on. A source with an error, a
+/// right the instance lacks, a function of the host with no implementation, a `@Migrate` hook that
+/// does not fit and an instance that takes no reload now are statuses, as a load's mistakes are,
+/// with the message: the instance is untouched then, and runs on.
+@Export("lyrs_instance_reload")
+pub fn instanceReload(inst: int, name: CStr, source: CStr, budget: Budget): int throws Error {
+    let i = try instanceAt(inst);
+    let machine = try ownerOf(inst);
+    let r = try machine.reload(i, textOf(name), textOf(source), budgetOf(budget));
+    return try hold(Held.Reload(r));
+}
+
+/// Whether the new version of a reload is in place: not where a `defer` of the old tasks ended the
+/// instance, or a default of a rebuilt object failed — the old version stays then, and the result
+/// says what ended.
+@Export("lyrs_reload_applied")
+pub fn reloadApplied(r: int): bool throws Error {
+    return (try reloadAt(r)).applied;
+}
+
+/// The report of a reload as text, a line for each list that is not empty (`carried: a, b`),
+/// joined by newlines: copied as `lyrs_value_text` copies; empty where there is nothing to report.
+@Export("lyrs_reload_report")
+pub fn reloadReport(r: int, buffer: ?Ptr<uint8>, capacity: int): int throws Error {
+    return copyOut(reportText((try reloadAt(r)).report), buffer, capacity);
+}
+
+/// How many tasks the budget left standing, which the reload dropped without their `defer`s.
+@Export("lyrs_reload_abandoned")
+pub fn reloadAbandoned(r: int): int throws Error {
+    return (try reloadAt(r)).abandoned;
+}
+
+/// How the new top level of a reload ended: the number of a result, which `lyrs_result_kind` and
+/// the others read.
+@Export("lyrs_reload_result")
+pub fn reloadResult(r: int): int throws Error {
+    return try hold(Held.Res((try reloadAt(r)).result));
+}
+
 /// Calls the callback `cb` a function of the host's kept (S8f3c), with the `count` values at `args`,
 /// within `budget`; the number of its result.
 @Export("lyrs_instance_invoke")
@@ -546,6 +619,7 @@ pub fn instancePhase(inst: int): int throws Error {
 @Export("lyrs_release")
 pub fn release(n: int): void throws Error {
     let gone = try held.lock { &m => m.remove(n) };
+    try owners.lock { &m => m.remove(n); };
     match (gone) {
         null => throw AbiMisuse {
             reason = f"{n} is no number of the ABI's: never given, or released",

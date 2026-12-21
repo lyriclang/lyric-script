@@ -287,6 +287,157 @@ static void host(void) {
     lyrs_release(vm);
 }
 
+/* a reload (S9f1): the instance goes on with a new version of its script */
+
+static const char *reportOf(int64_t reload) {
+    static char buf[256];
+    int64_t n = 0;
+    if (lyrs_reload_report(reload, (uint8_t *)buf, sizeof buf - 1, &n) != LYR_OK) {
+        return taken();
+    }
+    buf[n < (int64_t)sizeof buf - 1 ? n : (int64_t)sizeof buf - 1] = 0;
+    return buf;
+}
+
+/* the int a value number holds */
+static int64_t intOf(int64_t v) {
+    int64_t n = 0;
+    lyrs_value_int(v, &n);
+    return n;
+}
+
+static int64_t bumped(int64_t inst) {
+    int64_t r = callFor(inst, "bump"), v = 0;
+    lyrs_result_value(r, &v);
+    return intOf(v);
+}
+
+static const char *counterV1 =
+    "import host.io { hold }\n"
+    "var counter = 0\n"
+    "let label = \"one\"\n"
+    "fn seven(): int = 7\n"
+    "pub fn keep() {\n"
+    "    hold(seven)\n"
+    "}\n"
+    "pub fn bump(): int {\n"
+    "    counter += 1\n"
+    "    return counter\n"
+    "}\n"
+    "pub fn name(): string = label\n";
+
+static const char *counterV2 =
+    "import host.io { hold }\n"
+    "var counter = 0\n"
+    "let label = \"two\"\n"
+    "fn seven(): int = 8\n"
+    "pub fn keep() {\n"
+    "    hold(seven)\n"
+    "}\n"
+    "pub fn bump(): int {\n"
+    "    counter += 10\n"
+    "    return counter\n"
+    "}\n"
+    "pub fn name(): string = label\n";
+
+static void reloading(void) {
+    lyric_script_abi_Budget none = { -1, -1, -1 };
+    int64_t vm = 0, inst = 0, r = 0, v = 0, n = 0, kind = -1, reload = 0;
+    bool applied = false;
+    ok(lyrs_vm_new(NULL, &vm), 0, "a VM for the reload");
+    ok(lyrs_vm_host(vm, "io", "fn hold(f: fn() -> int): void\n"), 0, "host.io for the reload");
+    ok(lyrs_vm_implement(vm, "io", "hold", hold, NULL), 0, "hold for the reload");
+    ok(lyrs_vm_load(vm, "counter.lyrs", counterV1, NULL, 0, false, false, 0, &inst), 0, "load v1");
+    ok(lyrs_instance_init(inst, none, &r), 0, "init v1");
+    check(bumped(inst) == 1 && bumped(inst) == 2, "the counter counts");
+    callFor(inst, "keep");
+    check(keptCallback != 0, "a callback kept before the reload");
+    ok(lyrs_instance_invoke(inst, keptCallback, NULL, 0, none, &r), 0, "invoke before");
+    lyrs_result_value(r, &v);
+    check(intOf(v) == 7, "the callback of v1 answers");
+
+    /* a source with an error is a status, and the instance is untouched */
+    check(lyrs_instance_reload(inst, "bad.lyrs", "pub fn f(): int = \"no\"\n", none, &reload) == LYR_ERROR,
+          "a reload of a bad source");
+    check(strstr(taken(), "bad.lyrs:1:") != NULL, "its message names the place");
+    check(bumped(inst) == 3, "the instance runs on after a reload that did not compile");
+
+    /* a right the instance was not given is a status too */
+    check(lyrs_instance_reload(inst, "fs.lyrs", "import std.fs { exists }\npub fn bump(): int = 1\n", none, &reload) == LYR_ERROR,
+          "a reload that needs a right");
+    check(strstr(taken(), "rights") != NULL, "said so");
+    check(bumped(inst) == 4, "and the instance runs on after it");
+
+    /* the counter survives, the let is computed again, the report names what was carried */
+    ok(lyrs_instance_reload(inst, "counter.lyrs", counterV2, none, &reload), 0, "reload v2");
+    ok(lyrs_reload_applied(reload, &applied), 0, "applied?");
+    check(applied, "the new version is in place");
+    check(strstr(reportOf(reload), "carried: counter") != NULL, "the report names the carried binding");
+    check(strstr(reportOf(reload), "recomputed: label") != NULL, "and the one computed again");
+    int64_t abandoned = -1;
+    ok(lyrs_reload_abandoned(reload, &abandoned), 0, "abandoned");
+    check(abandoned == 0, "no task was left standing");
+    int64_t ended = 0;
+    ok(lyrs_reload_result(reload, &ended), 0, "the new top level's result");
+    lyrs_result_kind(ended, &kind);
+    check(kind == 0, "the new top level ended with a value");
+    check(bumped(inst) == 14, "the counter went on, with v2's step");
+    r = callFor(inst, "name");
+    lyrs_result_value(r, &v);
+    check(strcmp(text(v), "two") == 0, "the let is v2's");
+
+    /* the callback kept before the reload is stale after it */
+    ok(lyrs_instance_invoke(inst, keptCallback, NULL, 0, none, &r), 0, "invoke after the reload");
+    lyrs_result_kind(r, &kind);
+    check(kind == 5, "a callback of the old version is stale");
+    callFor(inst, "keep");
+    ok(lyrs_instance_invoke(inst, keptCallback, NULL, 0, none, &r), 0, "invoke the new callback");
+    lyrs_result_value(r, &v);
+    check(intOf(v) == 8, "a callback kept by v2 answers");
+
+    /* the budget of a reload halts the new top level, the instance goes on with resume */
+    ok(lyrs_instance_reload(inst, "counter.lyrs",
+                            "var counter = 0\nvar i = 0\nwhile (i < 100000) {\n    i += 1\n}\npub fn bump(): int = counter\n",
+                            (lyric_script_abi_Budget){ 100, -1, -1 }, &reload), 0, "reload under a budget");
+    lyrs_reload_result(reload, &ended);
+    lyrs_result_kind(ended, &kind);
+    check(kind == 3, "the new top level is halted");
+    int64_t phase = -1;
+    lyrs_instance_phase(inst, &phase);
+    check(phase == 4, "suspended on the new version");
+    /* a reload of a halted instance is the host's mistake, the instance untouched */
+    check(lyrs_instance_reload(inst, "counter.lyrs", "var counter = 0\n", none, &reload) == LYR_ERROR,
+          "a reload of a halted instance");
+    check(strstr(taken(), "reload on an instance that is suspended") != NULL, "said so");
+    ok(lyrs_instance_resume(inst, none, &r), 0, "resume the new top level");
+    lyrs_result_kind(r, &kind);
+    check(kind == 0, "it ends");
+    ok(lyrs_instance_reload(inst, "counter.lyrs", "var counter = 0\n", none, &reload), 0, "a reload of a ready instance");
+
+    /* a misuse: a number that is no instance */
+    check(lyrs_instance_reload(vm, "x.lyrs", "var x = 0\n", none, &reload) == LYR_ERROR, "a VM as an instance");
+    check(strstr(taken(), "is no instance") != NULL, "said so");
+    check(lyrs_reload_applied(inst, &applied) == LYR_ERROR, "an instance as a reload");
+    check(strstr(taken(), "is no reload") != NULL, "said so");
+    lyrs_release(inst);
+
+    /* a `defer` of a cancelled task that ends the instance: the new version is not applied */
+    int64_t quit = 0;
+    ok(lyrs_vm_load(vm, "quit.lyrs",
+                    "let ch = Channel<int>.new(1)\nspawnDetached {\n    defer {\n        exit(4)\n    }\n    ch.recv()\n}\nyieldNow()\npub fn f(): int = 1\n",
+                    NULL, 0, false, false, 0, &quit), 0, "load a script whose task exits in its defer");
+    ok(lyrs_instance_init(quit, none, &r), 0, "init it");
+    ok(lyrs_instance_reload(quit, "quit.lyrs", "pub fn f(): int = 2\n", none, &reload), 0, "reload it");
+    ok(lyrs_reload_applied(reload, &applied), 0, "applied?");
+    check(!applied, "the new version is not in place");
+    lyrs_reload_result(reload, &ended);
+    lyrs_result_kind(ended, &kind);
+    check(kind == 6, "the exit of the defer is the result");
+    check(strcmp(reportOf(reload), "") == 0, "and the report has nothing in it");
+    lyrs_release(quit);
+    lyrs_release(vm);
+}
+
 int main(void) {
     lyr_init(NULL);
     lyric_script_abi_Budget none = { -1, -1, -1 };
@@ -446,6 +597,7 @@ int main(void) {
     lyrs_release(vm);
 
     host();
+    reloading();
     printf("abi: %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }

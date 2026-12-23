@@ -18,7 +18,11 @@
 import std.collections { List, Map, Set };
 import std.core { StringBuilder, UnicodeCategory };
 import std.core { arrayOf };
+import std.core { ParseError };
+import std.encoding { Base64, Base64Url, EncodingError, Hex, Utf16 };
+import std.hash { FixedHasher, adler32, crc32, crc32c };
 import std.regex { Regex, RegexError };
+import std.uri { Component, Percent, Uri, removeDotSegments };
 import std.math {
     checkedAdd,
     checkedDiv,
@@ -138,6 +142,7 @@ import lyric_script.vm.heap {
     ScriptFile,
     ScriptRandom,
     ScriptRegex,
+    ScriptSipHasher,
     ScriptBuilder,
     ErrorRecord,
     HeapRef,
@@ -3679,6 +3684,16 @@ fn callNative(
         .RegexNew | .RegexCompile | .RegexFind | .RegexBefore => {
             return regexNative(which, s, r, x, y, shared);
         }
+        .EncodingEncode | .EncodingDecode | .EncodingUtf16Encode | .EncodingUtf16Decode => {
+            return encodingNative(which, s, r, x, y, shared);
+        }
+        .HashSum | .HashFnvStep | .HashSipNew | .HashSipStep | .HashSipWrite | .HashSipFinish => {
+            return hashNative(which, s, r, x, y, shared);
+        }
+        .UriParse | .UriResolve | .UriNormalize
+        | .UriRemoveDotSegments | .UriPercentEncode | .UriPercentDecode => {
+            return uriNative(which, s, r, x, y, shared);
+        }
         .RandomSeeded => r[y] = ScriptRandom { gen = Random.seeded(s[x]) },
         .RandomFresh => r[y] = ScriptRandom { gen = Random.fresh() },
         .RandomInt | .RandomInRange | .RandomFloat | .RandomNormal => {
@@ -4407,6 +4422,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                         || recv is ScriptDir
                         || recv is ScriptRandom
                         || recv is ScriptRegex
+                        || recv is ScriptSipHasher
                         || recv is ScriptBuilder
                         || recv is ScriptIndex) {
                         return panicOut(
@@ -7318,6 +7334,386 @@ fn regexNative(
             s[x] = m.start as uint64;
         }
     }
+    return null;
+}
+
+/// Leaves `detail` in the first place of a holder, for the script to read.
+fn hold(holder: ScriptArray, values: HeapRef[]) {
+    holder.r.clear();
+    holder.n = 0;
+    for (v in values) {
+        holder.r.push(v);
+        holder.n += 1;
+    }
+    holder.changes += 1;
+}
+
+fn holdText(holder: ScriptArray, detail: string) {
+    hold(holder, [ScriptString { text = detail }]);
+}
+
+/// The encoding of bytes: 0 Base64, 1 Base64Url, 2 and 3 their unpadded forms, 4 Hex.
+fn encodeBytes(kind: int, data: Slice<uint8>): string {
+    if (kind == 0) {
+        return Base64.encode(data);
+    }
+    if (kind == 1) {
+        return Base64Url.encode(data);
+    }
+    if (kind == 3) {
+        return Base64Url.encodeUnpadded(data);
+    }
+    if (kind == 4) {
+        return Hex.encode(data);
+    }
+    // the standard alphabet without its padding, which is ASCII at the end
+    let padded = Base64.encode(data);
+    var n = padded.length();
+    while (n > 0 && padded[n - 1..n].toString() == "=") {
+        n -= 1;
+    }
+    return padded[0..n].toString();
+}
+
+fn decodeText(kind: int, text: string): uint8[] throws EncodingError {
+    if (kind == 0) {
+        return try Base64.decode(text);
+    }
+    if (kind == 1) {
+        return try Base64Url.decode(text);
+    }
+    if (kind == 3) {
+        return try Base64Url.decodeUnpadded(text);
+    }
+    if (kind == 4) {
+        return try Hex.decode(text);
+    }
+    // the standard alphabet unpadded, as strict as Lyric 5's unpadded URL form
+    let n = text.length();
+    if (n % 4 == 1) {
+        throw EncodingError { offset = n, detail = "the text ends inside a group of four" };
+    }
+    if (let at = text.find('=')) {
+        throw EncodingError { offset = at, detail = "no Base64 digit" };
+    }
+    return try Base64.decode(text + "=" * ((4 - n % 4) % 4));
+}
+
+/// The natives of `std.encoding` (S10a): Lyric 5's, charging by the input before they work.
+fn encodingNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.EncodingEncode) {
+        let o = r[y];
+        if (!(o is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        if (charge(shared, bytesCost(o.data.length()))) {
+            r[y] = ScriptString { text = encodeBytes(s[x] as int, o.data.toArray()) };
+        }
+        return null;
+    }
+    if (which == NativeFn.EncodingDecode) {
+        let text = textOf(r[y]);
+        let holder = r[y + 1];
+        let into = r[y + 2];
+        if (!(holder is ScriptArray) || !(into is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a decoder's holder is no list or no bytes");
+        }
+        if (charge(shared, bytesCost(text.length()))) {
+            let out = try decodeText(s[x] as int, text) catch (e: EncodingError) {
+                holdText(holder, e.detail);
+                s[x] = e.offset as uint64;
+                return null;
+            };
+            for (b in out) {
+                into.data.push(b);
+            }
+            s[x] = -1 as uint64;
+        }
+        return null;
+    }
+    if (which == NativeFn.EncodingUtf16Encode) {
+        let text = textOf(r[y]);
+        if (charge(shared, bytesCost(text.length()))) {
+            let units = Utf16.encode(text);
+            let out = List<uint64>.withCapacity(units.length());
+            for (u in units) {
+                out.push(u as uint64);
+            }
+            let n = units.length();
+            r[y] = ScriptArray { ns = 1, nr = 0, s = out, r = List<HeapRef>.new(), n = n };
+        }
+        return null;
+    }
+    let units = r[y];
+    let holder = r[y + 1];
+    if (!(units is ScriptArray) || !(holder is ScriptArray)) {
+        return bytesFault("LYS-RT0007", "a list of code units is no list");
+    }
+    // a unit is two bytes of UTF-16
+    if (!charge(shared, bytesCost(units.n * 2))) {
+        return null;
+    }
+    let narrow = List<uint16>.withCapacity(units.n);
+    var k = 0;
+    while (k < units.n) {
+        let v = units.s[k] as int;
+        if (v < 0 || v > 65535) {
+            holdText(holder, "a number that is no UTF-16 code unit");
+            s[x] = k as uint64;
+            return null;
+        }
+        narrow.push(v as uint16);
+        k += 1;
+    }
+    let text = try Utf16.decode(narrow.toArray()) catch (e: EncodingError) {
+        holdText(holder, e.detail);
+        s[x] = e.offset as uint64;
+        return null;
+    };
+    holdText(holder, text);
+    s[x] = -1 as uint64;
+    return null;
+}
+
+/// The natives of `std.hash` (S10a). `hash.sum` is a checksum of kind 0 CRC-32, 1 CRC-32C,
+/// 2 Adler-32, or 3, FNV-1a continued from a state; `hash.fnvStep` reads the low bytes of a number
+/// into one.
+fn hashNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.HashSipNew) {
+        r[y] = ScriptSipHasher { h = FixedHasher.new() };
+        return null;
+    }
+    if (which == NativeFn.HashFnvStep) {
+        var h = s[x];
+        let v = s[x + 1];
+        var k = 0;
+        while (k < s[x + 2] as int) {
+            h = (h ^ ((v >> ((8 * k) as uint64)) & 0xFF)) *% 0x100000001b3;
+            k += 1;
+        }
+        s[x] = h;
+        return null;
+    }
+    if (which == NativeFn.HashSum) {
+        let o = r[y];
+        if (!(o is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        if (!charge(shared, bytesCost(o.data.length()))) {
+            return null;
+        }
+        let data = o.data.toArray();
+        let kind = s[x] as int;
+        let running = s[x + 1];
+        if (kind == 3) {
+            var h = running;
+            for (b in data) {
+                h = (h ^ (b as uint64)) *% 0x100000001b3;
+            }
+            s[x] = h;
+            return null;
+        }
+        let from = running as uint32;
+        let sum = if (kind == 0) crc32(data, from) else if (kind == 1) crc32c(data, from)
+            else adler32(data, from);
+        s[x] = sum as uint64;
+        return null;
+    }
+    let o = r[y];
+    if (!(o is ScriptSipHasher)) {
+        return bytesFault("LYS-RT0007", "a FixedHasher's field holds no hasher");
+    }
+    if (which == NativeFn.HashSipFinish) {
+        s[x] = o.h.finish();
+        return null;
+    }
+    if (which == NativeFn.HashSipStep) {
+        let v = s[x];
+        var k = 0;
+        while (k < s[x + 1] as int) {
+            o.h.writeByte(((v >> ((8 * k) as uint64)) & 0xFF) as uint8);
+            k += 1;
+        }
+        return null;
+    }
+    let input = r[y + 1];
+    if (!(input is ScriptBytes)) {
+        return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+    }
+    if (!charge(shared, bytesCost(input.data.length()))) {
+        return null;
+    }
+    for (b in input.data) {
+        o.h.writeByte(b);
+    }
+    return null;
+}
+
+/// The part `k` of a URI's parts, `null` where it is absent.
+fn uriPart(parts: ScriptArray, k: int): ?string {
+    if (k >= parts.n) {
+        return null;
+    }
+    let v = parts.r[k];
+    if (v is ScriptString) {
+        return v.text;
+    }
+    return null;
+}
+
+/// The URI of the parts a script holds: scheme, user information, host, port, path, query,
+/// fragment.
+fn uriOfParts(parts: ScriptArray): Uri {
+    var port: ?int = null;
+    if (let p = uriPart(parts, 3)) {
+        port = try? int.parse(p);
+    }
+    return Uri {
+        scheme = uriPart(parts, 0),
+        userinfo = uriPart(parts, 1),
+        host = uriPart(parts, 2),
+        port = port,
+        path = uriPart(parts, 4) ?? "",
+        query = uriPart(parts, 5),
+        fragment = uriPart(parts, 6),
+    };
+}
+
+fn textRef(t: ?string): HeapRef {
+    if (let v = t) {
+        return ScriptString { text = v };
+    }
+    return nilRef();
+}
+
+fn holdUri(holder: ScriptArray, u: Uri) {
+    var port: ?string = null;
+    if (let p = u.port) {
+        port = f"{p}";
+    }
+    let parts = [
+        textRef(u.scheme),
+        textRef(u.userinfo),
+        textRef(u.host),
+        textRef(port),
+        textRef(u.path),
+        textRef(u.query),
+        textRef(u.fragment),
+    ];
+    hold(holder, parts);
+}
+
+fn uriLength(parts: ScriptArray): int {
+    var n = 0;
+    var k = 0;
+    while (k < parts.n) {
+        n += (uriPart(parts, k) ?? "").length();
+        k += 1;
+    }
+    return n;
+}
+
+fn componentOf(k: int): Component {
+    return match (k) {
+        0 => Component.Userinfo,
+        1 => Component.Host,
+        2 => Component.Path,
+        3 => Component.Segment,
+        4 => Component.Query,
+        5 => Component.Fragment,
+        _ => Component.Pair,
+    };
+}
+
+/// The natives of `std.uri` (S10a): Lyric 5's parser, resolution, normalization and
+/// percent-encoding, each charging by the length of the text before it starts.
+fn uriNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.UriResolve || which == NativeFn.UriNormalize) {
+        let base = r[y];
+        if (!(base is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "a URI's parts are no list");
+        }
+        if (which == NativeFn.UriNormalize) {
+            if (charge(shared, bytesCost(uriLength(base)))) {
+                holdUri(base, uriOfParts(base).normalize());
+            }
+            return null;
+        }
+        let reference = r[y + 1];
+        if (!(reference is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "a URI's parts are no list");
+        }
+        if (charge(shared, bytesCost(uriLength(base) + uriLength(reference)))) {
+            holdUri(base, uriOfParts(base).resolve(uriOfParts(reference)));
+        }
+        return null;
+    }
+    if (which == NativeFn.UriPercentEncode) {
+        let text = textOf(r[y]);
+        if (charge(shared, bytesCost(text.length()))) {
+            r[y] = ScriptString { text = Percent.encode(text, componentOf(s[x] as int)) };
+        }
+        return null;
+    }
+    let text = textOf(r[y]);
+    if (which == NativeFn.UriRemoveDotSegments) {
+        if (charge(shared, bytesCost(text.length()))) {
+            r[y] = ScriptString { text = removeDotSegments(text) };
+        }
+        return null;
+    }
+    let holder = r[y + 1];
+    if (!(holder is ScriptArray)) {
+        return bytesFault("LYS-RT0007", "a URI's holder is no list");
+    }
+    if (!charge(shared, bytesCost(text.length()))) {
+        return null;
+    }
+    if (which == NativeFn.UriPercentDecode) {
+        let decoded = try Percent.decode(text) catch (e: ParseError) {
+            holdText(holder, e.detail);
+            s[x] = (e.offset ?? 0) as uint64;
+            return null;
+        };
+        holdText(holder, decoded);
+        s[x] = -1 as uint64;
+        return null;
+    }
+    let u = try Uri.parse(text) catch (e: ParseError) {
+        var detail = e.detail;
+        var at = e.offset ?? 0;
+        // Lyric 5 hands on the refusal of the address in brackets, its place counted within them
+        if (e.kind == .Empty || detail.startsWith("neither an IPv4")) {
+            detail = "the brackets hold no IPv6 address";
+            at = (text.find('[') ?? 0) + 1;
+        }
+        holdText(holder, detail);
+        s[x] = at as uint64;
+        return null;
+    };
+    holdUri(holder, u);
+    s[x] = -1 as uint64;
     return null;
 }
 

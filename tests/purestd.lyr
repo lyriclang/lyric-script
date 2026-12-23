@@ -1,0 +1,603 @@
+// The pure adapters of the standard library (S10a; 12 rules 43 to 45): std.encoding, std.hash and
+// std.uri, each run as a script and compared against the published vectors, and each native of
+// theirs
+// halted by a budget that does not cover its input.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.embed { vmOf };
+import lyric_script.loader { loadProgram };
+import lyric_script.vm.interp { Budget, CallResult, Instance, run };
+import lyric_script.vm.value { Value };
+
+/// What the function `f` of `source` gives: its number, or the code and message of its panic. A
+/// script
+/// that asserts gives the assertion's own message.
+fn outcomeOf(source: string): string {
+    let l = loadProgram("t.lyrs", source);
+    assertEq(l.errors.length(), 0, "the source loads");
+    let units = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            units.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                }
+            );
+        }
+    }
+    let c = checkModule(l.parses[0].module, units.toArray(), l.collections, l.numbers, l.bytes);
+    for (e in c.errors) {
+        assertEq(e.message, "", "the source checks");
+    }
+    return match (run(generate(c.program, "t"), "f", [], -1)) {
+        .Scalar(bits) => f"{bits as int}",
+        .Panic(p) => f"{p.code}: {p.message}",
+        .Exit(n) => f"exit {n}",
+        _ => "other",
+    };
+}
+
+/// Runs the body of `fn f` after `imports` and the helpers; every assertion in it holds.
+fn holds(imports: string, body: string) {
+    assertEq(
+        outcomeOf(
+            "import std.test { assertEq }\n"
+                + imports
+                + "\nfn f(): int {\n"
+                + body
+                + "\nreturn 0\n}\n"
+        ),
+        "0"
+    );
+}
+
+let encodingImports: string = """
+    import std.encoding { Base64, Base64Url, Hex, Utf16, EncodingError }
+    fn refused(decode: fn() -> Bytes): string {
+        try {
+            decode()
+        } catch (e: EncodingError) {
+            return e.message()
+        }
+        return "accepted"
+    }
+    """;
+
+@Test
+fn base64AnswersTheVectorsOfRfc4648(): void {
+    holds(
+        encodingImports,
+        """
+        let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+        let padded = ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg==", "Zm9vYmE=", "Zm9vYmFy"]
+        let unpadded = ["", "Zg", "Zm8", "Zm9v", "Zm9vYg", "Zm9vYmE", "Zm9vYmFy"]
+        var i = 0
+        while (i < plain.length()) {
+            let data = plain[i].bytes()
+            assertEq(Base64.encode(data), padded[i])
+            assertEq(Base64.encodeUnpadded(data), unpadded[i])
+            assertEq(Base64Url.encode(data), padded[i])
+            assertEq(Base64Url.encodeUnpadded(data), unpadded[i])
+            assertEq(Base64.decode(padded[i]), data)
+            assertEq(Base64.decodeUnpadded(unpadded[i]), data)
+            assertEq(Base64Url.decode(padded[i]), data)
+            assertEq(Base64Url.decodeUnpadded(unpadded[i]), data)
+            i += 1
+        }
+        """
+    );
+}
+
+@Test
+fn theTwoBase64AlphabetsDifferInTheirLastDigits(): void {
+    holds(
+        encodingImports,
+        """
+        let data = Bytes.of([251, 239, 255, 251])
+        assertEq(Base64.encode(data), "++//+w==")
+        assertEq(Base64Url.encode(data), "--__-w==")
+        assertEq(Base64.encodeUnpadded(data), "++//+w")
+        assertEq(Base64Url.encodeUnpadded(data), "--__-w")
+        assertEq(Base64.decode("++//+w=="), data)
+        assertEq(Base64Url.decode("--__-w=="), data)
+        assertEq(refused(() => Base64.decode("--__")), "no Base64 digit at offset 0")
+        assertEq(refused(() => Base64Url.decode("++//")), "no Base64 digit at offset 0")
+        assertEq(refused(() => Base64.decodeUnpadded("--__")), "no Base64 digit at offset 0")
+        assertEq(refused(() => Base64Url.decodeUnpadded("++//")), "no Base64 digit at offset 0")
+        """
+    );
+}
+
+@Test
+fn aBase64TextThatIsNoneSaysWhere(): void {
+    holds(
+        encodingImports,
+        """
+        assertEq(
+            refused(() => Base64.decode("Zg")),
+            "the text ends inside a group of four at offset 2"
+        )
+        assertEq(refused(() => Base64.decode("Z!==")), "no Base64 digit at offset 1")
+        assertEq(refused(() => Base64.decode("Zm9 ")), "no Base64 digit at offset 3")
+        assertEq(
+            refused(() => Base64.decode("Zm9é")),
+            "the text ends inside a group of four at offset 5"
+        )
+        assertEq(refused(() => Base64.decode("====")), "no Base64 digit at offset 0")
+        assertEq(refused(() => Base64.decode("Zg==Zg==")), "no Base64 digit at offset 2")
+        assertEq(refused(() => Base64.decode("Zh==")), "bits past the last byte at offset 1")
+        assertEq(refused(() => Base64.decode("Zm9=")), "bits past the last byte at offset 2")
+        assertEq(refused(() => Base64.decodeUnpadded("Zg==")), "no Base64 digit at offset 2")
+        assertEq(
+            refused(() => Base64.decodeUnpadded("Zm9vY")),
+            "the text ends inside a group of four at offset 5"
+        )
+        assertEq(refused(() => Base64.decodeUnpadded("Zh")), "bits past the last byte at offset 1")
+        assertEq(refused(() => Base64Url.decodeUnpadded("Zg=")), "no Base64 digit at offset 2")
+        """
+    );
+}
+
+@Test
+fn hexAnswersTheVectorsOfRfc4648(): void {
+    holds(
+        encodingImports,
+        """
+        let plain = ["", "f", "fo", "foo", "foob", "fooba", "foobar"]
+        let hex = ["", "66", "666f", "666f6f", "666f6f62", "666f6f6261", "666f6f626172"]
+        var i = 0
+        while (i < plain.length()) {
+            assertEq(Hex.encode(plain[i].bytes()), hex[i])
+            assertEq(Hex.decode(hex[i]), plain[i].bytes())
+            i += 1
+        }
+        assertEq(Hex.decode("FfaB"), Bytes.of([255, 171]))
+        assertEq(Hex.encode(Bytes.of([0, 10, 255])), "000aff")
+        assertEq(refused(() => Hex.decode("abc")), "the text ends inside a pair at offset 3")
+        assertEq(refused(() => Hex.decode("0g")), "no hexadecimal digit at offset 1")
+        assertEq(refused(() => Hex.decode("é0")), "no hexadecimal digit at offset 0")
+        """
+    );
+}
+
+@Test
+fn utf16GivesAndReadsCodeUnits(): void {
+    holds(
+        encodingImports + "\n" + """
+            fn unit(units: int[]): string {
+                try {
+                    Utf16.decode(units)
+                } catch (e: EncodingError) {
+                    return e.message()
+                }
+                return "accepted"
+            }
+            """,
+        """
+        assertEq(Utf16.encode(""), [])
+        assertEq(Utf16.encode("Aé€😀"), [65, 233, 8364, 55357, 56832])
+        assertEq(Utf16.decode([65, 233, 8364, 55357, 56832]), "Aé€😀")
+        assertEq(Utf16.decode([]), "")
+        assertEq(unit([65, 56320]), "a low surrogate without its high one at offset 1")
+        assertEq(unit([55357]), "a high surrogate without its low one at offset 0")
+        assertEq(unit([55357, 65]), "a high surrogate without its low one at offset 0")
+        assertEq(unit([65, 65536]), "a number that is no UTF-16 code unit at offset 1")
+        assertEq(unit([-1]), "a number that is no UTF-16 code unit at offset 0")
+        """
+    );
+}
+
+let hashImports: string = "import std.hash { crc32, crc32c, adler32, Fnv1a64, FixedHasher, hex64 }";
+
+@Test
+fn theChecksumsAnswerTheirPublishedVectors(): void {
+    holds(
+        hashImports,
+        """
+        assertEq(crc32("123456789"), 0xCBF43926)
+        assertEq(crc32("123456789".bytes()), 0xCBF43926)
+        assertEq(crc32c("123456789"), 0xE3069283)
+        assertEq(crc32c("123456789".bytes()), 0xE3069283)
+        assertEq(adler32("Wikipedia"), 0x11E60398)
+        assertEq(adler32("Wikipedia".bytes()), 0x11E60398)
+        assertEq(crc32(""), 0)
+        assertEq(crc32c(""), 0)
+        assertEq(adler32(""), 1)
+        // in pieces, one after the other
+        assertEq(crc32("56789", crc32("1234")), crc32("123456789"))
+        assertEq(crc32c("56789", crc32c("1234")), crc32c("123456789"))
+        assertEq(adler32("pedia", adler32("Wiki")), adler32("Wikipedia"))
+        // non-ASCII text is its UTF-8
+        assertEq(crc32("é€"), crc32(Bytes.of([195, 169, 226, 130, 172])))
+        """
+    );
+}
+
+@Test
+fn aRunningChecksumOutsideItsRangePanics(): void {
+    assertEq(
+        outcomeOf("import std.hash { crc32 }\nfn f(): int = crc32(\"a\", -1)\n"),
+        "LYS-RT0008: a checksum of -1: one is 0 to 4294967295"
+    );
+    assertEq(
+        outcomeOf("import std.hash { adler32 }\nfn f(): int = adler32(\"a\", 4294967296)\n"),
+        "LYS-RT0008: a checksum of 4294967296: one is 0 to 4294967295"
+    );
+    assertEq(
+        outcomeOf("import std.hash { crc32c }\nfn f(): int = crc32c(\"a\", -5)\n"),
+        "LYS-RT0008: a checksum of -5: one is 0 to 4294967295"
+    );
+}
+
+@Test
+fn fnvAnswersItsPublishedVectors(): void {
+    holds(
+        hashImports,
+        """
+        assertEq(hex64(Fnv1a64.hash("")), "cbf29ce484222325")
+        assertEq(hex64(Fnv1a64.hash("a")), "af63dc4c8601ec8c")
+        assertEq(hex64(Fnv1a64.hash("foobar")), "85944171f73967e8")
+        assertEq(Fnv1a64.hash("foobar".bytes()), Fnv1a64.hash("foobar"))
+        let f = Fnv1a64.new()
+        assertEq(hex64(f.finish()), "cbf29ce484222325")
+        f.writeByte(102)
+        f.write("oo")
+        f.write("bar".bytes())
+        assertEq(hex64(f.finish()), "85944171f73967e8")
+        // a byte's high bits are not read, a number is its eight bytes, the lowest first
+        let g = Fnv1a64.new()
+        g.writeByte(256 + 97)
+        assertEq(g.finish(), Fnv1a64.hash("a"))
+        let h = Fnv1a64.new()
+        h.writeInt(0x6867666564636261)
+        assertEq(h.finish(), Fnv1a64.hash("abcdefgh"))
+        assertEq(hex64(-1), "ffffffffffffffff")
+        assertEq(hex64(1), "0000000000000001")
+        """
+    );
+}
+
+@Test
+fn theFixedHasherIsSipHash13UnderAZeroKey(): void {
+    // the values of CPython's `hash(bytes)` with PYTHONHASHSEED=0, which is SipHash-1-3 under a
+    // zero key, and of Rust's `DefaultHasher::new()` for no input
+    holds(
+        hashImports,
+        """
+        assertEq(hex64(FixedHasher.hash("")), "d1fba762150c532c")
+        assertEq(FixedHasher.hash("a"), 4644417185603328019)
+        assertEq(FixedHasher.hash("abc"), -4594863902769663758)
+        assertEq(FixedHasher.hash("héllo wörld, this is long"), -6768359596478008922)
+        assertEq(FixedHasher.hash("abcdefgh"), 4574395652268504554)
+        assertEq(FixedHasher.hash("abc".bytes()), FixedHasher.hash("abc"))
+        let h = FixedHasher.new()
+        h.writeByte(97)
+        h.write("b")
+        h.write("c".bytes())
+        assertEq(h.finish(), FixedHasher.hash("abc"))
+        // `finish` takes nothing from the hasher
+        assertEq(h.finish(), FixedHasher.hash("abc"))
+        h.write("defgh")
+        assertEq(h.finish(), FixedHasher.hash("abcdefgh"))
+        let i = FixedHasher.new()
+        i.writeInt(0x6867666564636261)
+        assertEq(i.finish(), FixedHasher.hash("abcdefgh"))
+        """
+    );
+}
+
+let uriImports: string = """
+    import std.uri { Uri, Query, Percent, Component, removeDotSegments }
+    fn refused(text: string): string {
+        try {
+            Uri.parse(text)
+        } catch (e: ParseError) {
+            return f"{e.detail} @{e.offset!}"
+        }
+        return "accepted"
+    }
+    """;
+
+@Test
+fn aReferenceResolvesAsRfc3986Section54Says(): void {
+    holds(
+        uriImports,
+        """
+        let base = Uri.parse("http://a/b/c/d;p?q")
+        let cases = [
+            ("g:h", "g:h"), ("g", "http://a/b/c/g"), ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"), ("/g", "http://a/g"), ("//g", "http://g"),
+            ("?y", "http://a/b/c/d;p?y"), ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q#s"),
+            ("g#s", "http://a/b/c/g#s"), ("g?y#s", "http://a/b/c/g?y#s"), (";x", "http://a/b/c/;x"),
+            ("g;x", "http://a/b/c/g;x"), ("g;x?y#s", "http://a/b/c/g;x?y#s"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"), ("./", "http://a/b/c/"), ("..", "http://a/b/"),
+            ("../", "http://a/b/"),
+            ("../g", "http://a/b/g"), ("../..", "http://a/"), ("../../", "http://a/"),
+            ("../../g", "http://a/g"), ("../../../g", "http://a/g"),
+            ("../../../../g", "http://a/g"),
+            ("/./g", "http://a/g"), ("/../g", "http://a/g"), ("g.", "http://a/b/c/g."),
+            (".g", "http://a/b/c/.g"), ("g..", "http://a/b/c/g.."), ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"), ("./g/.", "http://a/b/c/g/"), ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"), ("g;x=1/./y", "http://a/b/c/g;x=1/y"),
+            ("g;x=1/../y", "http://a/b/c/y"), ("g?y/./x", "http://a/b/c/g?y/./x"),
+            ("g?y/../x", "http://a/b/c/g?y/../x"), ("g#s/./x", "http://a/b/c/g#s/./x"),
+            ("g#s/../x", "http://a/b/c/g#s/../x"), ("http:g", "http:g"),
+        ]
+        assertEq(cases.length(), 42)
+        for ((reference, target) in cases) {
+            assertEq(base.resolve(Uri.parse(reference)).show(), target)
+        }
+        // a base with an authority and no path
+        assertEq(Uri.parse("http://h").resolve(Uri.parse("x")).show(), "http://h/x")
+        """
+    );
+}
+
+@Test
+fn aUriHasItsPartsAndWritesThemBack(): void {
+    holds(
+        uriImports,
+        """
+        let u = Uri.parse("HTTP://us%C3%A9r:pw@Example.COM:8080/a%20b/c?x=1&y=%2f#top")
+        assertEq(u.scheme, "HTTP")
+        assertEq(u.userinfo, "us%C3%A9r:pw")
+        assertEq(u.host, "Example.COM")
+        assertEq(u.port, 8080)
+        assertEq(u.path, "/a%20b/c")
+        assertEq(u.query, "x=1&y=%2f")
+        assertEq(u.fragment, "top")
+        assertEq(u.authority(), "us%C3%A9r:pw@Example.COM:8080")
+        assertEq(u.show(), "HTTP://us%C3%A9r:pw@Example.COM:8080/a%20b/c?x=1&y=%2f#top")
+        assertEq(f"{u}", u.show())
+        assertEq(u.isAbsolute(), true)
+        assertEq(Uri.parse(u.show()), u)
+        let empty = Uri.parse("")
+        assertEq(empty, Uri { })
+        assertEq(empty.show(), "")
+        assertEq(empty.isAbsolute(), false)
+        assertEq(empty.host, null)
+        assertEq(empty.authority(), null)
+        assertEq(empty.port, null)
+        assertEq(Uri.parse("file:///etc").host, "")
+        assertEq(Uri.parse("http://h:/x").port, null)
+        assertEq(Uri.parse("http://[::1]:80/").host, "::1")
+        assertEq(Uri.parse("http://[::1]:80/").show(), "http://[::1]:80/")
+        assertEq(Uri { scheme = "mailto", path = "a@b.c" }.show(), "mailto:a@b.c")
+        let set = Set<Uri>.new()
+        set.insert(u)
+        set.insert(Uri.parse(u.show()))
+        assertEq(set.length(), 1)
+        """
+    );
+}
+
+@Test
+fn normalizingFollowsSection62(): void {
+    holds(
+        uriImports,
+        """
+        assertEq(
+            Uri.parse("HTTP://Ex.COM:80/%7ea/./b/../c%2f?%41=%3d#%7E").normalize().show(),
+            "http://ex.com/~a/c%2F?A=%3D#~"
+        )
+        assertEq(Uri.parse("https://h:443").normalize().show(), "https://h/")
+        assertEq(Uri.parse("ws://h:80").normalize().show(), "ws://h/")
+        assertEq(Uri.parse("wss://h:443").normalize().show(), "wss://h/")
+        assertEq(Uri.parse("ftp://h:21/x").normalize().show(), "ftp://h/x")
+        assertEq(Uri.parse("http://h:8080/x").normalize().port, 8080)
+        assertEq(Uri.parse("a/./b/../c").normalize().path, "a/./b/../c")
+        assertEq(removeDotSegments("/a/b/c/./../../g"), "/a/g")
+        assertEq(removeDotSegments("mid/content=5/../6"), "mid/6")
+        assertEq(removeDotSegments(""), "")
+        """
+    );
+}
+
+@Test
+fn aTextThatIsNoUriSaysWhere(): void {
+    holds(
+        uriImports,
+        """
+        assertEq(refused("a b"), "a character the path does not allow @0")
+        assertEq(refused("http://h/p q"), "a character the path does not allow @8")
+        assertEq(refused("http://h/?a b"), "a character the query does not allow @10")
+        assertEq(refused("#a b"), "a character the fragment does not allow @1")
+        assertEq(refused("http://é/"), "a character the host does not allow @7")
+        assertEq(refused("http://u u@h/"), "a character the user information does not allow @7")
+        assertEq(refused("http://h:99999/"), "the port is beyond 65535 @9")
+        assertEq(refused("http://h:x/"), "the port is digits @9")
+        assertEq(
+            refused("1:2"),
+            "a ':' in the first segment of a relative path reads as a scheme @1"
+        )
+        assertEq(refused("%zz"), "a character the path does not allow @0")
+        assertEq(refused("http://[::1/"), "an '[' without its ']' @7")
+        assertEq(refused("http://[::1]x"), "only a ':' and a port may follow the brackets @12")
+        assertEq(refused("http://[x]/"), "the brackets hold no IPv6 address @8")
+        assertEq(refused("http://[]/"), "the brackets hold no IPv6 address @8")
+        assertEq(refused("http://u@[1.2.3.4]/"), "the brackets hold no IPv6 address @10")
+        try {
+            Uri.parse("a b")
+        } catch (e: ParseError) {
+            assertEq(
+                e.message(),
+                "the text is not a value of the type: a character the path does not allow"
+                    + " (at byte 0)"
+            )
+        }
+        """
+    );
+}
+
+@Test
+fn percentEncodingKeepsWhatItsComponentAllows(): void {
+    holds(
+        uriImports,
+        """
+        let text = "a:@/?!&=+ é%"
+        assertEq(Percent.encode(text, Component.Userinfo), "a:%40%2F%3F!&=+%20%C3%A9%25")
+        assertEq(Percent.encode(text, Component.Host), "a%3A%40%2F%3F!&=+%20%C3%A9%25")
+        assertEq(Percent.encode(text, Component.Path), "a:@/%3F!&=+%20%C3%A9%25")
+        assertEq(Percent.encode(text, Component.Segment), "a:@%2F%3F!&=+%20%C3%A9%25")
+        assertEq(Percent.encode(text, Component.Query), "a:@/?!&=+%20%C3%A9%25")
+        assertEq(Percent.encode(text, Component.Fragment), "a:@/?!&=+%20%C3%A9%25")
+        assertEq(Percent.encode(text, Component.Pair), "a%3A%40%2F%3F%21%26%3D%2B%20%C3%A9%25")
+        assertEq(Percent.encode("", Component.Pair), "")
+        assertEq(Percent.encode("-._~", Component.Pair), "-._~")
+        assertEq(Percent.decode("a%20%C3%a9+"), "a é+")
+        assertEq(Percent.decode("é"), "é")
+        assertEq(Percent.decode(""), "")
+        for ((bad, detail, at) in [
+            ("ab%zz", "a '%' without two hexadecimal digits after it", 2),
+            ("%4", "a '%' without two hexadecimal digits after it", 0),
+            ("%ff", "the decoded bytes are no UTF-8", 0),
+        ]) {
+            var said = "accepted"
+            try {
+                Percent.decode(bad)
+            } catch (e: ParseError) {
+                said = f"{e.detail} @{e.offset!}"
+            }
+            assertEq(said, f"{detail} @{at}")
+        }
+        """
+    );
+}
+
+@Test
+fn aQueryHoldsItsPairsInTheirOrder(): void {
+    holds(
+        uriImports,
+        """
+        let q = Query.parse("a=1&b=two+words&a=3&c&&d=%C3%A9ß&e=x=y")
+        assertEq(q.length(), 6)
+        assertEq(q.get("a"), "1")
+        assertEq(q.all("a"), ["1", "3"])
+        assertEq(q.get("b"), "two words")
+        assertEq(q.get("c"), "")
+        assertEq(q.get("d"), "éß")
+        assertEq(q.get("e"), "x=y")
+        assertEq(q.get("z"), null)
+        assertEq(q.all("z"), [])
+        assertEq(q.has("c"), true)
+        assertEq(q.has("z"), false)
+        assertEq(q.isEmpty(), false)
+        q.set("a", "9")
+        q.remove("c")
+        q.remove("z")
+        q.add("f", "&= +")
+        q.set("g", "")
+        assertEq(q.show(), "a=9&b=two%20words&d=%C3%A9%C3%9F&e=x%3Dy&f=%26%3D%20%2B&g=")
+        assertEq(q.pairs()[0], ("a", "9"))
+        assertEq(Query.parse(q.show()), q)
+        assertEq(Query.parse("").isEmpty(), true)
+        assertEq(Query.new().show(), "")
+        assertEq(Uri.parse("http://h/?a=1").queryPairs().get("a"), "1")
+        assertEq(Uri.parse("http://h/").queryPairs().isEmpty(), true)
+        var said = "accepted"
+        try {
+            Query.parse("a=1&bb=x%zz")
+        } catch (e: ParseError) {
+            said = f"{e.detail} @{e.offset!}"
+        }
+        assertEq(said, "a '%' without two hexadecimal digits after it @8")
+        try {
+            Query.parse("a=1&%q=2")
+        } catch (e: ParseError) {
+            said = f"@{e.offset!}"
+        }
+        assertEq(said, "@4")
+        """
+    );
+}
+
+/// An instance of `source`, its statements run without a limit.
+fn ready(source: string): Instance {
+    let inst = try! vmOf().load("t.lyrs", source);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn halted(r: CallResult): bool {
+    return match (r) {
+        .Suspended => true,
+        _ => false,
+    };
+}
+
+/// Each function of `names` reads 6400 bytes or more, held by the statements: with 50 units it
+/// halts
+/// before the native that reads them, and with more it goes on to its end.
+fn isPaidFor(source: string, names: string[]) {
+    let inst = ready(source);
+    for (name in names) {
+        assertTrue(halted(try! inst.call(name, [], Budget { fuel = 50 })), name);
+        match (try! inst.resume(Budget { fuel = 2000 })) {
+            .Ok(v) => assertEq(v, Value.Int(1), name),
+            _ => assertTrue(false, name),
+        }
+    }
+}
+
+@Test
+fn theNativesOfEncodingPayForTheirInput(): void {
+    isPaidFor(
+        """
+        import std.encoding { Base64, Hex, Utf16 }
+        let data = Bytes.zeroed(9600)
+        let text = "a" * 9600
+        let digits = "AAAA" * 2400
+        let units = [97] * 4800
+        fn encode(): int = if (Base64.encode(data).length() > 0) 1 else 0
+        fn decode(): int = if (Base64.decode(digits).length() > 0) 1 else 0
+        fn hex(): int = if (Hex.encode(data).length() > 0) 1 else 0
+        fn units16(): int = if (Utf16.encode(text).length() > 0) 1 else 0
+        fn text16(): int = if (Utf16.decode(units).length() > 0) 1 else 0
+        """,
+        ["encode", "decode", "hex", "units16", "text16"]
+    );
+}
+
+@Test
+fn theNativesOfHashingPayForTheirInput(): void {
+    isPaidFor(
+        """
+        import std.hash { crc32, Fnv1a64, FixedHasher }
+        let data = Bytes.zeroed(9600)
+        fn crc(): int = if (crc32(data) >= 0) 1 else 0
+        fn fnv(): int = if (Fnv1a64.hash(data) != 0) 1 else 0
+        fn sip(): int = if (FixedHasher.hash(data) != 0) 1 else 0
+        """,
+        ["crc", "fnv", "sip"]
+    );
+}
+
+@Test
+fn theNativesOfUrisPayForTheirInput(): void {
+    isPaidFor(
+        """
+        import std.uri { Uri, Percent, Component, removeDotSegments }
+        let long = "http://h/" + "a" * 9600
+        let path = "/a" * 4800
+        let spaces = " " * 9600
+        let encoded = "%20" * 3200
+        let uri = Uri.parse(long)
+        let relative = Uri.parse("x")
+        fn parse(): int = if (Uri.parse(long).isAbsolute()) 1 else 0
+        fn resolve(): int = if (uri.resolve(relative).isAbsolute()) 1 else 0
+        fn normalize(): int = if (uri.normalize().isAbsolute()) 1 else 0
+        fn dots(): int = if (removeDotSegments(path).length() > 0) 1 else 0
+        fn encode(): int = if (Percent.encode(spaces, Component.Pair).length() > 0) 1 else 0
+        fn decode(): int = if (Percent.decode(encoded).length() > 0) 1 else 0
+        """,
+        ["parse", "resolve", "normalize", "dots", "encode", "decode"]
+    );
+}

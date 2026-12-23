@@ -1,0 +1,306 @@
+//! URI references as RFC 3986 defines them (12 rule 45; Lyric 5's `std.uri`): `Uri` holds the five parts,
+//! `Uri.parse` reads them and refuses what the grammar refuses, `resolve` resolves a reference against a base,
+//! `normalize` normalizes, `Percent` encodes and decodes a text for a `Component`, and `Query` holds the pairs of
+//! a query. A module of no right. A text that is no URI throws a `ParseError` with the byte it refuses. The
+//! reading is the VM's, and each call charges the budget by the length of its input.
+
+/// A component of a URI, for percent-encoding: each keeps another set of characters as they are.
+enum Component {
+    /// Before the `@`: unreserved, sub-delims and `:`.
+    Userinfo,
+    /// A registered name: unreserved and sub-delims.
+    Host,
+    /// A whole path: pchar and `/`.
+    Path,
+    /// One segment of a path: pchar — a `/` is encoded.
+    Segment,
+    /// A query: pchar, `/` and `?`.
+    Query,
+    /// A fragment: pchar, `/` and `?`.
+    Fragment,
+    /// A key or a value of a `Query`: unreserved alone — `&`, `=`, `+` and the rest are encoded.
+    Pair,
+}
+
+private fn codeOf(c: Component): int = match (c) {
+    .Userinfo => 0,
+    .Host => 1,
+    .Path => 2,
+    .Segment => 3,
+    .Query => 4,
+    .Fragment => 5,
+    .Pair => 6,
+}
+
+private fn nativeEncode(component: int, s: string): string = __uri_percentEncode(component, s)
+private fn nativeDecode(s: string, holder: (?string)[]): int = __uri_percentDecode(s, holder)
+private fn nativeParse(s: string, holder: (?string)[]): int = __uri_parse(s, holder)
+private fn nativeResolve(base: (?string)[], reference: (?string)[]): void = __uri_resolve(base, reference)
+private fn nativeNormalize(parts: (?string)[]): void = __uri_normalize(parts)
+private fn nativeDots(path: string): string = __uri_removeDotSegments(path)
+
+private fn invalid(detail: string, offset: int): ParseError =
+    ParseError { kind = ParseErrorKind.Invalid, detail = detail, offset = offset }
+
+/// Percent-encoding (§2.1).
+struct Percent {
+    /// `s` percent-encoded for the component: each byte of its UTF-8 the component does not keep becomes `%`
+    /// and two hexadecimal digits in capitals.
+    static fn encode(s: string, component: Component): string = nativeEncode(codeOf(component), s)
+
+    /// `s` with its percent-encodings decoded; a `+` stays a `+`. A `ParseError` for a `%` without two
+    /// hexadecimal digits, at its byte, and for decoded bytes that are no UTF-8, at byte 0.
+    static fn decode(s: string): string throws ParseError {
+        let holder: (?string)[] = []
+        let at = nativeDecode(s, holder)
+        if (at >= 0) {
+            throw invalid(holder[0] ?? "", at)
+        }
+        return holder[0] ?? ""
+    }
+}
+
+/// `path` with its `.` and `..` segments resolved (§5.2.4).
+fn removeDotSegments(path: string): string = nativeDots(path)
+
+/// A URI reference (§4.1): absolute where it has a scheme, relative otherwise. The host is held without its
+/// brackets; a `null` host means no authority, an empty one the empty authority of `file:///etc`. `port` is
+/// `null` where none or an empty one was written.
+struct Uri :: Equatable & Hashable & Debug & Display & Parse {
+    scheme: ?string = null
+    userinfo: ?string = null
+    host: ?string = null
+    port: ?int = null
+    path: string = ""
+    query: ?string = null
+    fragment: ?string = null
+
+    /// The parts of the reference `s`, checked against the grammar; the empty text is the empty reference. A
+    /// `ParseError` for a part that does not match it, a port that is no number up to 65535, an unclosed
+    /// bracket, and a `:` in the first segment of a relative path.
+    static fn parse(s: string): Uri throws ParseError {
+        let holder: (?string)[] = []
+        let at = nativeParse(s, holder)
+        if (at >= 0) {
+            throw invalid(holder[0] ?? "", at)
+        }
+        return uriOf(holder)
+    }
+
+    /// Whether the reference has a scheme.
+    fn isAbsolute(): bool = this.scheme != null
+
+    /// The authority as written between `//` and the path, `null` where there is none.
+    fn authority(): ?string {
+        if (let host = this.host) {
+            let out = StringBuilder.new()
+            if (let user = this.userinfo) {
+                out.appendStr(user)
+                out.appendStr("@")
+            }
+            if (host.contains(":")) {
+                out.appendStr(f"[{host}]")
+            } else {
+                out.appendStr(host)
+            }
+            if (let port = this.port) {
+                out.appendStr(f":{port}")
+            }
+            return out.toString()
+        }
+        return null
+    }
+
+    /// The query as its pairs, none where there is no query; a `ParseError` as `Query.parse` throws it.
+    fn queryPairs(): Query throws ParseError {
+        if (let q = this.query) {
+            return Query.parse(q)
+        }
+        return Query.new()
+    }
+
+    /// `ref` resolved against this base (§5.2.2, strict: a reference with a scheme is absolute). The base
+    /// should be absolute; a relative one gives a relative result.
+    fn resolve(ref: Uri): Uri {
+        let base = partsOf(this)
+        nativeResolve(base, partsOf(ref))
+        return uriOf(base)
+    }
+
+    /// The reference normalized (§6.2): scheme and host in small letters, an encoded unreserved character
+    /// decoded and the other encodings' digits in capitals, the dot segments of the path removed, an empty path
+    /// with an authority made `/`, and the scheme's default port dropped.
+    fn normalize(): Uri {
+        let parts = partsOf(this)
+        nativeNormalize(parts)
+        return uriOf(parts)
+    }
+
+    /// The parts joined again into the reference's text (§5.3).
+    fn show(): string {
+        let out = StringBuilder.new()
+        if (let scheme = this.scheme) {
+            out.appendStr(f"{scheme}:")
+        }
+        if (let authority = this.authority()) {
+            out.appendStr("//")
+            out.appendStr(authority)
+        }
+        out.appendStr(this.path)
+        if (let query = this.query) {
+            out.appendStr("?")
+            out.appendStr(query)
+        }
+        if (let fragment = this.fragment) {
+            out.appendStr("#")
+            out.appendStr(fragment)
+        }
+        return out.toString()
+    }
+}
+
+// the parts as the VM reads and writes them: scheme, user information, host, port, path, query, fragment
+private fn partsOf(u: Uri): (?string)[] {
+    var port: ?string = null
+    if (let p = u.port) {
+        port = f"{p}"
+    }
+    let parts: (?string)[] = [u.scheme, u.userinfo, u.host, port, u.path, u.query, u.fragment]
+    return parts
+}
+
+private fn uriOf(parts: (?string)[]): Uri {
+    var port: ?int = null
+    if (let p = parts[3]) {
+        port = try! int.parse(p)
+    }
+    return Uri {
+        scheme = parts[0],
+        userinfo = parts[1],
+        host = parts[2],
+        port = port,
+        path = parts[4] ?? "",
+        query = parts[5],
+        fragment = parts[6],
+    }
+}
+
+/// The pairs of a query, `key=value` joined by `&`, in the order written; a key may appear more than once.
+class Query :: Equatable & Display {
+    var items: (string, string)[]
+
+    /// A query of no pair.
+    static fn new(): Query = Query { items = [] }
+
+    /// The pairs of `a=1&b=2&a=3`: a part without `=` is a key with the empty value, an empty part is skipped, a
+    /// `+` is a space and the percent-encodings are decoded. A `ParseError` for a key or value that does not
+    /// decode, at its byte in `s`.
+    static fn parse(s: string): Query throws ParseError {
+        let q = Query.new()
+        var at = 0
+        for (part in s.split("&")) {
+            if (!part.isEmpty()) {
+                if (let (k, v) = part.splitOnce("=")) {
+                    q.items.push((formDecode(k, at), formDecode(v, at + k.length() + 1)))
+                } else {
+                    q.items.push((formDecode(part, at), ""))
+                }
+            }
+            at += part.length() + 1
+        }
+        return q
+    }
+
+    /// The pairs in their order.
+    fn pairs(): (string, string)[] = this.items
+
+    /// The first value of the key, `null` where it is not there.
+    fn get(key: string): ?string {
+        for ((k, v) in this.items) {
+            if (k == key) {
+                return v
+            }
+        }
+        return null
+    }
+
+    /// Every value of the key, in order.
+    fn all(key: string): string[] {
+        let out: string[] = []
+        for ((k, v) in this.items) {
+            if (k == key) {
+                out.push(v)
+            }
+        }
+        return out
+    }
+
+    /// Whether the key is there.
+    fn has(key: string): bool = this.get(key) != null
+
+    /// The number of pairs.
+    fn length(): int = this.items.length()
+
+    /// Whether there are no pairs.
+    fn isEmpty(): bool = this.items.length() == 0
+
+    /// Adds a pair at the end.
+    fn add(key: string, value: string) {
+        this.items.push((key, value))
+    }
+
+    /// Sets the key's first pair to `value` and removes its others; a key not there is added at the end.
+    fn set(key: string, value: string) {
+        let kept: (string, string)[] = []
+        var seen = false
+        for ((k, v) in this.items) {
+            if (k != key) {
+                kept.push((k, v))
+            } else if (!seen) {
+                kept.push((key, value))
+                seen = true
+            }
+        }
+        if (!seen) {
+            kept.push((key, value))
+        }
+        this.items = kept
+    }
+
+    /// Removes every pair of the key.
+    fn remove(key: string) {
+        let kept: (string, string)[] = []
+        for ((k, v) in this.items) {
+            if (k != key) {
+                kept.push((k, v))
+            }
+        }
+        this.items = kept
+    }
+
+    /// The pairs joined by `&`, each key and value percent-encoded for `Component.Pair`, a space as `%20`.
+    fn show(): string {
+        let out = StringBuilder.new()
+        var first = true
+        for ((k, v) in this.items) {
+            if (!first) {
+                out.appendStr("&")
+            }
+            first = false
+            out.appendStr(Percent.encode(k, Component.Pair))
+            out.appendStr("=")
+            out.appendStr(Percent.encode(v, Component.Pair))
+        }
+        return out.toString()
+    }
+
+    fn equals(o: Query): bool = this.items == o.items
+}
+
+private fn formDecode(s: string, at: int): string throws ParseError {
+    try {
+        return Percent.decode(s.replace("+", " "))
+    } catch (e: ParseError) {
+        throw invalid(e.detail, at + (e.offset ?? 0))
+    }
+}

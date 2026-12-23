@@ -1,0 +1,360 @@
+//! Compression with DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) (12 rule 46; Lyric 5's
+//! `std.compress`): `Gzip`, `Zlib` and `Deflate` for bytes held in memory, and a writer and a reader of each over
+//! any `Writer` and `Reader`. A module of no right. Levels are 0 (stored) to 9, and -1 is 6. Input that is not the
+//! format, or whose checksum or length does not hold, is an `IoError` of kind `InvalidData` with a
+//! `CompressError` inside.
+//!
+//! Decompressing works in steps of at most 64 KiB of output, each charged before it starts, so that a small input
+//! that expands a thousandfold halts a run at its budget rather than filling memory. Without a budget, bound what
+//! you accept: read a reader and stop, instead of `decompress` on input you do not trust.
+//!
+//! The compressed bytes are not those Lyric 5 gives for the same input: a sync flush stands after every 16383
+//! bytes taken (a block of Lyric 5's that fills by itself comes out wrong). Every decompressor reads them.
+import std.io { Reader, Writer }
+
+/// The error for bytes that are not the format, a checksum or a length that does not hold, and a compression
+/// level outside -1 to 9. The `compress` functions and the writers' `new` throw it; decompressing throws an
+/// `IoError` that carries it.
+struct CompressError :: Error {
+    detail: string
+
+    fn message(): string = this.detail
+}
+
+private fn packNew(kind: int, level: int): Any = __compress_packNew(kind, level)
+private fn packWrite(at: int, to: int, h: Any, data: Any, out: Any): int = __compress_packWrite(at, to, h, data, out)
+private fn packFlush(h: Any, out: Any): void = __compress_packFlush(h, out)
+private fn packFinish(h: Any, out: Any): void = __compress_packFinish(h, out)
+private fn packCount(which: int, h: Any): int = __compress_packCount(which, h)
+private fn unpackNew(kind: int, data: Any): Any = __compress_unpackNew(kind, data)
+private fn unpackStep(h: Any, out: Any, holder: (?string)[]): int = __compress_unpackStep(h, out, holder)
+private fn unpackCount(which: int, h: Any): int = __compress_unpackCount(which, h)
+
+private fn checkLevel(level: int): void throws CompressError {
+    if (level < -1 || level > 9) {
+        throw CompressError { detail = f"the level {level} is none: 0 to 9" }
+    }
+}
+
+private fn corrupt(detail: string): IoError = IoError {
+    kind = IoErrorKind.InvalidData,
+    detail = detail,
+    inner = CompressError { detail = detail },
+}
+
+/// The most bytes handed to a compressor at once, so that no call takes long.
+private let piece: int = 4096
+
+private fn packWhole(kind: int, data: Bytes, level: int): Bytes throws CompressError {
+    checkLevel(level)
+    let h = packNew(kind, level)
+    let out = Bytes.new()
+    let n = data.length()
+    var at = 0
+    while (at < n) {
+        let to = if (n - at > piece) at + piece else n
+        packWrite(at, to, h, data.v, out.v)
+        at = to
+    }
+    packFinish(h, out.v)
+    return out
+}
+
+private fn unpackWhole(kind: int, data: Bytes): Bytes throws IoError {
+    let h = unpackNew(kind, data.v)
+    let out = Bytes.new()
+    let holder: (?string)[] = []
+    loop {
+        let state = unpackStep(h, out.v, holder)
+        if (state < 0) {
+            throw corrupt(holder[0] ?? "")
+        }
+        if (state == 1) {
+            return out
+        }
+    }
+}
+
+/// The gzip format over bytes in memory.
+struct Gzip {
+    /// `data` as a gzip file at `level`, 0 to 9, or -1 for 6; a `CompressError` for another level.
+    static fn compress(data: Bytes, level: int = 6): Bytes throws CompressError {
+        return packWhole(0, data, level)
+    }
+
+    /// What the gzip data `data` holds, members in a row as one. An `IoError` of kind `InvalidData` with a
+    /// `CompressError` inside for data that is not gzip, ends early, or whose CRC-32 or size does not match, and
+    /// for bytes after a member that are no other member.
+    static fn decompress(data: Bytes): Bytes throws IoError {
+        return unpackWhole(0, data)
+    }
+}
+
+/// The zlib format over bytes in memory.
+struct Zlib {
+    /// `data` as a zlib stream at `level`, 0 to 9, or -1 for 6; a `CompressError` for another level.
+    static fn compress(data: Bytes, level: int = 6): Bytes throws CompressError {
+        return packWhole(1, data, level)
+    }
+
+    /// What the zlib stream `data` holds; bytes after its end are not looked at. An `IoError` of kind
+    /// `InvalidData` with a `CompressError` inside for data that is not zlib, ends early, needs a preset
+    /// dictionary or whose Adler-32 does not match.
+    static fn decompress(data: Bytes): Bytes throws IoError {
+        return unpackWhole(1, data)
+    }
+}
+
+/// Raw DEFLATE over bytes in memory: no header and no checksum, so damaged data can pass unnoticed.
+struct Deflate {
+    /// `data` as raw DEFLATE at `level`, 0 to 9, or -1 for 6; a `CompressError` for another level.
+    static fn compress(data: Bytes, level: int = 6): Bytes throws CompressError {
+        return packWhole(2, data, level)
+    }
+
+    /// What the DEFLATE data `data` holds; bytes after its final block are not looked at. An `IoError` of kind
+    /// `InvalidData` with a `CompressError` inside for data that is not DEFLATE or ends early.
+    static fn decompress(data: Bytes): Bytes throws IoError {
+        return unpackWhole(2, data)
+    }
+}
+
+/// A writer's compression and what of its output the inner writer has not taken.
+private class Packing {
+    h: Any
+    out: Bytes = Bytes.new()
+    var sent: int = 0
+    var closed: bool = false
+
+    static fn new(kind: int, level: int): Packing throws CompressError {
+        checkLevel(level)
+        return Packing { h = packNew(kind, level) }
+    }
+
+    fn handOn(inner: Writer): void throws [IoError, Cancelled] {
+        while (this.sent < this.out.length()) {
+            let n = inner.write(if (this.sent == 0) this.out else this.out[this.sent..this.out.length()])
+            if (n == 0) {
+                throw IoError {
+                    kind = IoErrorKind.Other { code = 0 },
+                    detail = f"the writer took none of {this.out.length() - this.sent} bytes",
+                }
+            }
+            this.sent += n
+        }
+        this.out.truncate(0)
+        this.sent = 0
+    }
+
+    fn write(inner: Writer, from: Bytes): int throws [IoError, Cancelled] {
+        this.handOn(inner)
+        let n = from.length()
+        var at = 0
+        loop {
+            let to = if (n - at > piece) at + piece else n
+            // the empty piece tells whether the stream is closed
+            if (packWrite(at, to, this.h, from.v, this.out.v) < 0) {
+                throw IoError { kind = IoErrorKind.Closed, detail = "the deflate writer is closed" }
+            }
+            this.handOn(inner)
+            at = to
+            if (at >= n) {
+                return n
+            }
+        }
+    }
+
+    fn flush(inner: Writer): void throws [IoError, Cancelled] {
+        if (this.closed) {
+            return
+        }
+        packFlush(this.h, this.out.v)
+        this.handOn(inner)
+        inner.flush()
+    }
+
+    fn close(inner: Writer): void throws [IoError, Cancelled] {
+        if (this.closed) {
+            return
+        }
+        packFinish(this.h, this.out.v)
+        this.handOn(inner)
+        inner.flush()
+        this.closed = true
+    }
+}
+
+/// A writer that compresses what it is given into a gzip file written to `inner`. Output goes to `inner` as
+/// blocks are done, and `close()` writes the end, the CRC-32 and the size; until then the file is not whole.
+/// `close()` leaves `inner` open, a second one does nothing, a `write` after it throws an `IoError` of kind
+/// `Closed` and a `flush` after it does nothing. Where `inner` throws, what it has not taken is handed on by the
+/// next call.
+class GzipWriter<W :: [Writer]> :: Writer & Closeable {
+    inner: W
+    packing: Packing
+
+    /// A writer at `level`, 0 to 9, or -1 for 6; a `CompressError` for another level.
+    static fn new(inner: W, level: int = 6): GzipWriter<W> throws CompressError =
+        GzipWriter { inner = inner, packing = Packing.new(0, level) }
+
+    /// Takes all of `from`.
+    fn write(from: Bytes): int throws [IoError, Cancelled] = this.packing.write(this.inner, from)
+
+    /// Ends a block, so that `inner` holds all written so far in a form that can be read, and flushes `inner`.
+    /// Each call adds some bytes to the stream.
+    fn flush(): void throws [IoError, Cancelled] = this.packing.flush(this.inner)
+
+    /// Writes the end of the file and flushes `inner`.
+    fn close(): void throws [IoError, Cancelled] = this.packing.close(this.inner)
+
+    /// How many bytes it has taken.
+    fn bytesIn(): int = packCount(0, this.packing.h)
+}
+
+/// A writer that compresses into a zlib stream, as `GzipWriter` does into gzip; `close()` writes the Adler-32.
+class ZlibWriter<W :: [Writer]> :: Writer & Closeable {
+    inner: W
+    packing: Packing
+
+    /// A writer at `level`, 0 to 9, or -1 for 6; a `CompressError` for another level.
+    static fn new(inner: W, level: int = 6): ZlibWriter<W> throws CompressError =
+        ZlibWriter { inner = inner, packing = Packing.new(1, level) }
+
+    /// Takes all of `from`.
+    fn write(from: Bytes): int throws [IoError, Cancelled] = this.packing.write(this.inner, from)
+
+    /// Ends a block and flushes `inner`, as `GzipWriter.flush`.
+    fn flush(): void throws [IoError, Cancelled] = this.packing.flush(this.inner)
+
+    /// Writes the end of the stream and flushes `inner`.
+    fn close(): void throws [IoError, Cancelled] = this.packing.close(this.inner)
+}
+
+/// A writer that compresses into raw DEFLATE, as `GzipWriter` does into gzip; `close()` writes the final block.
+class DeflateWriter<W :: [Writer]> :: Writer & Closeable {
+    inner: W
+    packing: Packing
+
+    /// A writer at `level`, 0 to 9, or -1 for 6; a `CompressError` for another level.
+    static fn new(inner: W, level: int = 6): DeflateWriter<W> throws CompressError =
+        DeflateWriter { inner = inner, packing = Packing.new(2, level) }
+
+    /// Takes all of `from`.
+    fn write(from: Bytes): int throws [IoError, Cancelled] = this.packing.write(this.inner, from)
+
+    /// Ends a block and flushes `inner`, as `GzipWriter.flush`.
+    fn flush(): void throws [IoError, Cancelled] = this.packing.flush(this.inner)
+
+    /// Writes the final block and flushes `inner`.
+    fn close(): void throws [IoError, Cancelled] = this.packing.close(this.inner)
+
+    /// How many bytes it has taken.
+    fn bytesIn(): int = packCount(0, this.packing.h)
+
+    /// How many bytes of compressed output it has made, the block under way not counted.
+    fn bytesOut(): int = packCount(1, this.packing.h)
+}
+
+/// A reader's decompression: the compressed bytes until they are whole, then the decoder and the piece of its
+/// output not yet given out.
+private class Unpacking {
+    kind: int
+    packed: Bytes = Bytes.new()
+    var h: ?Any = null
+    held: Bytes = Bytes.new()
+    var at: int = 0
+    var ended: bool = false
+    var failure: ?string = null
+
+    static fn new(kind: int): Unpacking = Unpacking { kind = kind }
+
+    fn read(inner: Reader, into: Bytes): int throws [IoError, Cancelled] {
+        if (into.isEmpty()) {
+            return 0
+        }
+        let h = this.h ?? this.open(inner)
+        while (this.at >= this.held.length()) {
+            if (let detail = this.failure) {
+                throw corrupt(detail)
+            }
+            if (this.ended) {
+                return 0
+            }
+            this.held.truncate(0)
+            this.at = 0
+            let holder: (?string)[] = []
+            let state = unpackStep(h, this.held.v, holder)
+            if (state < 0) {
+                this.failure = holder[0] ?? ""
+            }
+            this.ended = state == 1
+        }
+        let rest = this.held.length() - this.at
+        let n = if (into.length() < rest) into.length() else rest
+        this.held.copyInto(into, 0, this.at, this.at + n)
+        this.at += n
+        return n
+    }
+
+    /// Reads `inner` to its end. What it gave before it threw is kept for the next call.
+    fn open(inner: Reader): Any throws [IoError, Cancelled] {
+        let chunk = Bytes.zeroed(8192)
+        loop {
+            let n = inner.read(chunk)
+            if (n == 0) {
+                break
+            }
+            this.packed.pushAll(if (n == 8192) chunk else chunk[0..n])
+        }
+        let h = unpackNew(this.kind, this.packed.v)
+        this.h = h
+        this.packed.truncate(0)
+        return h
+    }
+
+    fn count(which: int): int {
+        if (let h = this.h) {
+            return unpackCount(which, h)
+        }
+        return 0
+    }
+}
+
+/// A reader of what a gzip file read from `inner` holds, members in a row as one. The first `read` reads `inner`
+/// to its end; the output then comes in pieces. Data that is wrong throws an `IoError` of kind `InvalidData` with
+/// a `CompressError` inside, after the bytes before it, and every `read` after throws it again. A checksum is
+/// known only at the end: trust the bytes once `read` has answered 0.
+class GzipReader<R :: [Reader]> :: [Reader] {
+    inner: R
+    state: Unpacking
+
+    static fn new(inner: R): GzipReader<R> = GzipReader { inner = inner, state = Unpacking.new(0) }
+
+    fn read(into: Bytes): int throws [IoError, Cancelled] = this.state.read(this.inner, into)
+}
+
+/// A reader of what a zlib stream read from `inner` holds, as `GzipReader` reads gzip.
+class ZlibReader<R :: [Reader]> :: [Reader] {
+    inner: R
+    state: Unpacking
+
+    static fn new(inner: R): ZlibReader<R> = ZlibReader { inner = inner, state = Unpacking.new(1) }
+
+    fn read(into: Bytes): int throws [IoError, Cancelled] = this.state.read(this.inner, into)
+}
+
+/// A reader of what raw DEFLATE read from `inner` holds, as `GzipReader` reads gzip.
+class DeflateReader<R :: [Reader]> :: [Reader] {
+    inner: R
+    state: Unpacking
+
+    static fn new(inner: R): DeflateReader<R> = DeflateReader { inner = inner, state = Unpacking.new(2) }
+
+    fn read(into: Bytes): int throws [IoError, Cancelled] = this.state.read(this.inner, into)
+
+    /// How many bytes have been decompressed so far; the decoder runs ahead of `read`.
+    fn bytesOut(): int = this.state.count(0)
+
+    /// Whether the final block has been decompressed and all its bytes given out.
+    fn isDone(): bool = this.state.count(1) == 1 && this.state.at >= this.state.held.length()
+}

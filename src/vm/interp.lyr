@@ -106,6 +106,14 @@ import lyric_script.vm.bigint {
 import lyric_script.vm.elementary { mathOne, mathTwo };
 import lyric_script.vm.fmt { fmtKindOf, fmtProblem };
 import lyric_script.vm.op { Instr };
+import lyric_script.vm.packing {
+    Packer,
+    Unpacker,
+    digestOf,
+    feed,
+    hashingOf,
+    packPiece,
+};
 import lyric_script.vm.module {
     Boundary,
     Callable,
@@ -143,6 +151,9 @@ import lyric_script.vm.heap {
     ScriptRandom,
     ScriptRegex,
     ScriptSipHasher,
+    ScriptPacker,
+    ScriptUnpacker,
+    ScriptDigest,
     ScriptBuilder,
     ErrorRecord,
     HeapRef,
@@ -3696,6 +3707,21 @@ fn callNative(
         .UriPercentEncode | .UriPercentDecode => {
             return uriNative(which, s, r, x, y, shared);
         }
+        .CompressPackNew | .CompressPackWrite | .CompressPackFlush | .CompressPackFinish => {
+            return packNative(which, s, r, x, y, shared);
+        }
+        .CompressPackCount => {
+            return packNative(which, s, r, x, y, shared);
+        }
+        .CompressUnpackNew | .CompressUnpackStep | .CompressUnpackCount => {
+            return unpackNative(which, s, r, x, y, shared);
+        }
+        .CryptoDigestNew | .CryptoDigestUpdate | .CryptoDigestFinish | .CryptoEqual => {
+            return cryptoNative(which, s, r, x, y, shared);
+        }
+        .CryptoRandomFill | .CryptoRandomInt => {
+            return cryptoNative(which, s, r, x, y, shared);
+        }
         .RandomSeeded => r[y] = ScriptRandom { gen = Random.seeded(s[x]) },
         .RandomFresh => r[y] = ScriptRandom { gen = Random.fresh() },
         .RandomInt | .RandomInRange | .RandomFloat | .RandomNormal => {
@@ -4425,6 +4451,9 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                         || recv is ScriptRandom
                         || recv is ScriptRegex
                         || recv is ScriptSipHasher
+                        || recv is ScriptPacker
+                        || recv is ScriptUnpacker
+                        || recv is ScriptDigest
                         || recv is ScriptBuilder
                         || recv is ScriptIndex) {
                         return panicOut(
@@ -7719,6 +7748,277 @@ fn uriNative(
     };
     holdUri(holder, u);
     s[x] = -1 as uint64;
+    return null;
+}
+
+// What the natives of `std.compress` charge (12 rule 46). The factors are from the worst input
+// found for each, so that no input buys time it did not pay for, at some 200 ns a unit: the usual
+// input pays more than it costs.
+
+/// Making a compressor, whose window and tables are allocated then; making a decompressor; a
+/// flush, which writes a block however little it holds; and a gzip member after the first, for
+/// which Lyric 5 makes a new decoder.
+let packNewCost: int = 2000;
+let unpackNewCost: int = 800;
+let flushCost: int = 200;
+let memberCost: int = 320;
+
+/// The units 32 bytes given to a compressor cost, by its level. The worst is a random text of two
+/// or four letters, whose chains are as long as the level lets them be.
+fn packWeight(level: int): int {
+    return match (level) {
+        0 => 4,
+        1 => 32,
+        2 | 3 => 40,
+        4 | 5 => 64,
+        6 => 128,
+        7 => 192,
+        8 => 640,
+        _ => 2048,
+    };
+}
+
+/// The units 32 bytes of compressed input cost, the worst a row of empty blocks, and 32 bytes of
+/// decompressed output.
+let unpackInWeight: int = 256;
+let unpackOutWeight: int = 4;
+
+/// The most a step of a decompression may give.
+let unpackMost: int = 65536;
+
+/// The places a gzip member may begin: the magic bytes and the method deflate.
+fn gzipMagics(data: List<uint8>): int {
+    var n = 0;
+    var k = 2;
+    while (k < data.length()) {
+        if (data[k] == 8 && data[k - 1] == 139 && data[k - 2] == 31) {
+            n += 1;
+        }
+        k += 1;
+    }
+    return n;
+}
+
+/// Gives back the units of a reservation the work did not need.
+fn refund(shared: RunShared, n: int) {
+    if (shared.budget >= 0) {
+        shared.budget += n;
+    }
+}
+
+/// The natives of `std.compress`'s writers (S10b).
+fn packNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.CompressPackNew) {
+        let level = s[x + 1] as int;
+        if (!charge(shared, packNewCost)) {
+            return null;
+        }
+        if (let p = Packer.open(s[x] as int, level)) {
+            r[y] = ScriptPacker { p = p };
+            return null;
+        }
+        return bytesFault("LYS-RT0007", f"a compression level of {level}: one is -1 to 9");
+    }
+    let o = r[y];
+    if (!(o is ScriptPacker)) {
+        return bytesFault("LYS-RT0007", "a writer's field holds no compressor");
+    }
+    if (which == NativeFn.CompressPackCount) {
+        s[x] = o.p.count(s[x] as int) as uint64;
+        return null;
+    }
+    if (which == NativeFn.CompressPackWrite) {
+        let data = r[y + 1];
+        let out = r[y + 2];
+        if (!(data is ScriptBytes) || !(out is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        let at = s[x] as int;
+        let to = s[x + 1] as int;
+        if (at < 0 || to < at || to > data.data.length() || to - at > packPiece) {
+            return bytesFault("LYS-RT0007", f"a piece {at}..{to} of {data.data.length()} bytes");
+        }
+        if (o.p.finished) {
+            s[x] = -1 as uint64;
+            return null;
+        }
+        if (charge(shared, 1 + (to - at) * packWeight(o.p.level) / 32)) {
+            o.p.write(data.data, at, to, out.data);
+            s[x] = 0;
+        }
+        return null;
+    }
+    let out = r[y + 1];
+    if (!(out is ScriptBytes)) {
+        return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+    }
+    if (which == NativeFn.CompressPackFlush) {
+        if (!o.p.finished && charge(shared, flushCost)) {
+            o.p.flush(out.data);
+        }
+        return null;
+    }
+    if (charge(shared, flushCost)) {
+        o.p.finish(out.data);
+    }
+    return null;
+}
+
+/// The natives of `std.compress`'s readers (S10b). A step is charged for the most it may give
+/// before it decodes, and what it did not give is given back.
+fn unpackNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.CompressUnpackNew) {
+        let data = r[y];
+        if (!(data is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        if (charge(shared, unpackNewCost + bytesCost(data.data.length()))) {
+            let kind = s[x] as int;
+            let u = Unpacker.open(kind, data.data.toArray());
+            if (kind == 0) {
+                let magics = gzipMagics(data.data);
+                u.members = if (magics > 0) magics - 1 else 0;
+            }
+            r[y] = ScriptUnpacker { u = u };
+        }
+        return null;
+    }
+    let o = r[y];
+    if (!(o is ScriptUnpacker)) {
+        return bytesFault("LYS-RT0007", "a reader's field holds no decompressor");
+    }
+    if (which == NativeFn.CompressUnpackCount) {
+        s[x] = o.u.count(s[x] as int) as uint64;
+        return null;
+    }
+    let out = r[y + 1];
+    let holder = r[y + 2];
+    if (!(out is ScriptBytes) || !(holder is ScriptArray)) {
+        return bytesFault("LYS-RT0007", "a decompressor's holder is no list or no bytes");
+    }
+    // a long input's share is larger than any step's, and is paid with the first
+    var input = 0;
+    if (!o.u.paid) {
+        input = o.u.length * unpackInWeight / 32 + o.u.members * memberCost;
+    }
+    // DEFLATE expands 1032 times at most
+    var bytes = unpackMost;
+    if (o.u.length < unpackMost / 1032) {
+        bytes = o.u.length * 1032 + 258;
+    }
+    let most = bytes * unpackOutWeight / 32;
+    if (!charge(shared, 1 + input + most)) {
+        return null;
+    }
+    o.u.paid = true;
+    let before = out.data.length();
+    let state = o.u.step(out.data);
+    refund(shared, most - (out.data.length() - before) * unpackOutWeight / 32);
+    if (state < 0) {
+        holdText(holder, o.u.failure ?? "");
+    }
+    s[x] = state as uint64;
+    return null;
+}
+
+/// The units a byte a digest reads costs.
+let digestWeight: int = 2;
+
+/// What random bytes cost, the system asked once for every eight.
+fn randomCost(n: int): int {
+    return 1 + n / 8;
+}
+
+/// The natives of `std.crypto` and `std.crypto.system` (S10b): Lyric 5's digests, the comparison
+/// that takes the same time wherever its operands differ, and the system's random bytes.
+fn cryptoNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.CryptoDigestNew) {
+        r[y] = ScriptDigest { h = hashingOf(s[x] as int) };
+        return null;
+    }
+    if (which == NativeFn.CryptoRandomInt) {
+        s[x] = randomUint64();
+        return null;
+    }
+    if (which == NativeFn.CryptoRandomFill) {
+        let out = r[y];
+        if (!(out is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        let n = out.data.length();
+        if (charge(shared, randomCost(n))) {
+            var k = 0;
+            var word: uint64 = 0;
+            while (k < n) {
+                if (k % 8 == 0) {
+                    word = randomUint64();
+                }
+                out.data[k] = ((word >> ((8 * (k % 8)) as uint64)) & 0xFF) as uint8;
+                k += 1;
+            }
+        }
+        return null;
+    }
+    if (which == NativeFn.CryptoEqual) {
+        let a = r[y];
+        let b = r[y + 1];
+        if (!(a is ScriptBytes) || !(b is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        let n = a.data.length();
+        if (n != b.data.length()) {
+            s[x] = 0;
+            return null;
+        }
+        if (charge(shared, bytesCost(n))) {
+            var diff: uint8 = 0;
+            var k = 0;
+            while (k < n) {
+                diff = diff | (a.data[k] ^ b.data[k]);
+                k += 1;
+            }
+            s[x] = truth(diff == 0);
+        }
+        return null;
+    }
+    let o = r[y];
+    let data = r[y + 1];
+    if (!(o is ScriptDigest) || !(data is ScriptBytes)) {
+        return bytesFault("LYS-RT0007", "a digest's field holds no digest");
+    }
+    if (which == NativeFn.CryptoDigestUpdate) {
+        if (charge(shared, 1 + data.data.length() * digestWeight / 32)) {
+            feed(o.h, data.data.toArray()[..]);
+        }
+        return null;
+    }
+    // the padding and at most two blocks
+    if (charge(shared, 16)) {
+        for (b in digestOf(o.h)) {
+            data.data.push(b);
+        }
+    }
     return null;
 }
 

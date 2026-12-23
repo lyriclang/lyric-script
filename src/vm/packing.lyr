@@ -1,0 +1,280 @@
+// What the natives of std.compress and std.crypto hold (S10b): Lyric 5's writers, decoders and
+// digests, driven so that each native call does a bounded share of the work.
+import std.collections { List };
+import std.compress {
+    DeflateReader,
+    DeflateWriter,
+    GzipReader,
+    GzipWriter,
+    ZlibReader,
+    ZlibWriter,
+};
+import std.crypto { Md5, Sha1, Sha256, Sha512 };
+import std.io { IoError, Reader, Writer };
+import std.task { Cancelled };
+
+/// The most bytes a writer takes between two flushes. Lyric 5's `DeflateWriter` writes a block by
+/// itself once it holds 16384 symbols, and then takes the bytes of a stored block from a place it
+/// has not moved yet: what is decompressed differs from what was compressed. A symbol stands for a
+/// byte at least, so under this bound no block fills, and each is written by a flush or the close.
+pub let packPiece: int = 16383;
+
+/// The output a step of a decoder gathers before it returns; a step never gives more than twice as
+/// much.
+let unpackPiece: int = 32768;
+
+/// What a writer's output goes into until the script takes it.
+pub class Sink :: [Writer] {
+    pub data: List<uint8>,
+
+    pub mut fn write(from: Slice<uint8>): int throws IoError {
+        for (b in from) {
+            this.data.push(b);
+        }
+        return from.length();
+    }
+
+    fn drainInto(out: List<uint8>) {
+        for (b in this.data) {
+            out.push(b);
+        }
+        this.data.clear();
+    }
+}
+
+/// The writer of one of the three formats.
+enum PackWriter {
+    Gz(GzipWriter<Sink>),
+    Zl(ZlibWriter<Sink>),
+    Raw(DeflateWriter<Sink>),
+}
+
+/// A compression under way: kind 0 is gzip, 1 zlib, 2 raw deflate.
+pub class Packer {
+    sink: Sink,
+    writer: PackWriter,
+    pub level: int,
+    /// The bytes taken since the last flush.
+    var since: int = 0,
+    pub var finished: bool = false,
+
+    /// A compression of `kind` at `level`, 0 to 9 or -1 for 6; `null` for another level.
+    pub static fn open(kind: int, level: int): ?Packer {
+        if (level < -1 || level > 9) {
+            return null;
+        }
+        let sink = Sink { data = List<uint8>.new() };
+        let writer = match (kind) {
+            0 => PackWriter.Gz(try! GzipWriter<Sink>.new(sink, level)),
+            1 => PackWriter.Zl(try! ZlibWriter<Sink>.new(sink, level)),
+            _ => PackWriter.Raw(try! DeflateWriter<Sink>.new(sink, level)),
+        };
+        return Packer { sink = sink, writer = writer, level = if (level < 0) 6 else level };
+    }
+
+    /// Takes `from[at..to]` and leaves what is done in `out`. A block is ended after every
+    /// `packPiece` bytes, wherever the pieces of the caller are cut.
+    pub mut fn write(from: List<uint8>, at: int, to: int, out: List<uint8>) {
+        var next = at;
+        while (next < to) {
+            // level 0 stores as it goes and has no symbols
+            if (this.level != 0 && this.since == packPiece) {
+                this.sync();
+            }
+            var n = to - next;
+            if (this.level != 0 && n > packPiece - this.since) {
+                n = packPiece - this.since;
+            }
+            this.put(from, next, n);
+            next += n;
+        }
+        this.sink.drainInto(out);
+    }
+
+    mut fn put(from: List<uint8>, at: int, n: int) {
+        let piece = [0u8] * n;
+        var k = 0;
+        while (k < n) {
+            piece[k] = from[at + k];
+            k += 1;
+        }
+        match (this.writer) {
+            .Gz(w) => {
+                try! w.write(piece[..]);
+            }
+            .Zl(w) => {
+                try! w.write(piece[..]);
+            }
+            .Raw(w) => {
+                try! w.write(piece[..]);
+            }
+        }
+        this.since += n;
+    }
+
+    mut fn sync() {
+        match (this.writer) {
+            .Gz(w) => try! w.flush(),
+            .Zl(w) => try! w.flush(),
+            .Raw(w) => try! w.flush(),
+        }
+        this.since = 0;
+    }
+
+    /// Makes all taken so far readable: a sync flush.
+    pub mut fn flush(out: List<uint8>) {
+        this.sync();
+        this.sink.drainInto(out);
+    }
+
+    /// Writes the end of the stream, once.
+    pub mut fn finish(out: List<uint8>) {
+        if (!this.finished) {
+            match (this.writer) {
+                .Gz(w) => try! w.close(),
+                .Zl(w) => try! w.close(),
+                .Raw(w) => try! w.close(),
+            }
+            this.finished = true;
+        }
+        this.sink.drainInto(out);
+    }
+
+    /// Lyric 5's counters: 0 the bytes taken (gzip and raw), 1 the bytes written (raw).
+    pub fn count(which: int): int {
+        return match (this.writer) {
+            .Gz(w) => w.bytesIn(),
+            .Zl(_) => 0,
+            .Raw(w) => if (which == 0) w.bytesIn() else w.bytesOut(),
+        };
+    }
+}
+
+/// The compressed bytes a decoder reads.
+pub class Source :: [Reader] {
+    data: uint8[],
+    var at: int = 0,
+
+    pub mut fn read(into: Slice<uint8>): int throws IoError {
+        let rest = this.data.length() - this.at;
+        let n = if (into.length() < rest) into.length() else rest;
+        this.data[this.at..this.at + n].copyInto(into[0..n]);
+        this.at += n;
+        return n;
+    }
+}
+
+/// The decoder of one of the three formats.
+enum UnpackReader {
+    Gz(GzipReader<Source>),
+    Zl(ZlibReader<Source>),
+    Raw(DeflateReader<Source>),
+}
+
+/// A decompression under way, over input it holds whole.
+pub class Unpacker {
+    reader: UnpackReader,
+    chunk: uint8[],
+    /// The length of the input, and whether its share of the budget is paid.
+    pub length: int,
+    pub var paid: bool = false,
+    /// The gzip members after the first that the input may hold.
+    pub var members: int = 0,
+    var ended: bool = false,
+    /// What was wrong with the input, once it was: the decoder is not asked again.
+    pub var failure: ?string = null,
+
+    pub static fn open(kind: int, data: uint8[]): Unpacker {
+        let source = Source { data = data };
+        let reader = match (kind) {
+            0 => UnpackReader.Gz(GzipReader<Source>.new(source)),
+            1 => UnpackReader.Zl(ZlibReader<Source>.new(source)),
+            _ => UnpackReader.Raw(DeflateReader<Source>.new(source)),
+        };
+        return Unpacker { reader = reader, chunk = [0u8] * 65536, length = data.length() };
+    }
+
+    /// Appends the next piece of the output to `out`, at most 65536 bytes of it: 0 where
+    /// there may be more, 1 at the end, -1 where the input is wrong (`failure`).
+    pub mut fn step(out: List<uint8>): int {
+        if (this.failure != null) {
+            return -1;
+        }
+        var got = 0;
+        while (!this.ended && got < unpackPiece) {
+            var n = 0;
+            try {
+                n = match (this.reader) {
+                    .Gz(r) => r.read(this.chunk[got..]),
+                    .Zl(r) => r.read(this.chunk[got..]),
+                    .Raw(r) => r.read(this.chunk[got..]),
+                };
+            } catch (e: IoError) {
+                this.failure = e.detail;
+                break;
+            } catch (_: Cancelled) {
+                this.failure = "cancelled";
+                break;
+            }
+            if (n == 0) {
+                this.ended = true;
+            }
+            got += n;
+        }
+        var k = 0;
+        while (k < got) {
+            out.push(this.chunk[k]);
+            k += 1;
+        }
+        if (this.failure != null) {
+            // what came before the error is given first
+            return if (got > 0) 0 else -1;
+        }
+        return if (this.ended) 1 else 0;
+    }
+
+    /// Lyric 5's counters of a `DeflateReader`: 0 the bytes decoded, 1 whether the final block and
+    /// all its bytes have been read.
+    pub fn count(which: int): int {
+        return match (this.reader) {
+            .Raw(r) => if (which == 0) r.bytesOut() else if (r.isDone()) 1 else 0,
+            _ => 0,
+        };
+    }
+}
+
+/// A digest under way: kind 0 SHA-256, 1 SHA-512, 2 SHA-1, 3 MD5.
+pub enum Hashing {
+    S256(Sha256),
+    S512(Sha512),
+    S1(Sha1),
+    M5(Md5),
+}
+
+pub fn hashingOf(kind: int): Hashing {
+    return match (kind) {
+        0 => Hashing.S256(Sha256.new()),
+        1 => Hashing.S512(Sha512.new()),
+        2 => Hashing.S1(Sha1.new()),
+        _ => Hashing.M5(Md5.new()),
+    };
+}
+
+pub fn feed(h: Hashing, data: Slice<uint8>) {
+    match (h) {
+        .S256(d) => d.update(data),
+        .S512(d) => d.update(data),
+        .S1(d) => d.update(data),
+        .M5(d) => d.update(data),
+    }
+}
+
+/// The hash of what `h` was fed; `h` is left as it was.
+pub fn digestOf(h: Hashing): uint8[] {
+    return match (h) {
+        .S256(d) => d.finish(),
+        .S512(d) => d.finish(),
+        .S1(d) => d.finish(),
+        .M5(d) => d.finish(),
+    };
+}

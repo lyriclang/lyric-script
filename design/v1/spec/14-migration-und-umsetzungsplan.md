@@ -3885,6 +3885,27 @@ S12 (C3). **Seit 2026-12-10 (15 C9) stehen C1–C8 im Meilenstein SC**, direkt n
 das REPL, das den Weg von `-e` teilt, in S10 bleibt `Codable`. Die Prüfung je Punkt sind
 Konformanzfälle und, für C1, C3 und C8, Fälle der Kommandozeile.
 
+## S10 — Slices (Plan, 2026-12-23)
+
+Entscheidungen: 12 (Module, Src, Rechte), 09 Rf (Reflexion), 05 Syn (`Codable` aus der festen Liste), 02 K4, 15 C7
+(Zielprogramm „Daten“). Es fehlen genau die Module `encoding`, `hash`, `uri`, `compress`, `crypto`, `toml`, `reflect`,
+`codec`, `net`, `http`, `term`; alle anderen der Liste in 12 stehen. Jeder Slice bringt das Modul, seine Tests, den
+Text in Kapitel 12 der Spec und Konformanzfälle; die Spec sammelt sich lokal und wird mit dem Abschluss gepinnt.
+
+| Slice | Inhalt | Prüfung |
+|---|---|---|
+| **S10a reine Adapter** | `encoding` (Base64, Hex, UTF-Formen), `hash`, `uri`: API wie Lyric 5, an Script-Typen angepasst, kein Recht, Kosten nach Eingabelänge | Unit-Tests, Fälle |
+| **S10b `compress`, `crypto`** | gzip/zlib/deflate über `Bytes` und über `Reader`/`Writer`; `crypto` mit dem, was Lyric 5 bietet; ungeseedeter Zufall gehört zu `clock` (01 S8) | Unit-Tests, Fälle, Rundlauf |
+| **S10c `toml`** | Wert-Enum nach dem Vorbild von `Json` (`parse`, `format`, Zugriffe), Fehler mit Zeile und Spalte | Unit-Tests, Fälle, Rundlauf |
+| **S10d `reflect`** | Daten-Attribute (Art 1, aus P43) und die Lese-Reflexion nach 09 Rf: `reflect.typeOf(x)`, `TypeInfo.of<T>()`, Felder mit `get`, Varianten, Konformanzen, Attribute; Enums `name()`, `variants()`, `fromName`; Funktionen eines Moduls | Unit-Tests, Fälle; `typeOf([1, 2])` sagt `int[]` |
+| **S10e `codec`** | `Codable` in der Syntheseliste des Compilers (05 Syn); `json.decode<T>`, `json.encode`; dasselbe für `toml`; Feldnamen über Attribute | Unit-Tests, Fälle, Rundlauf |
+| **S10f `net`** | TCP und UDP unter dem Recht `net` mit Scopes (01), Warten als Task mit Abbruch (07 Wait) | Unit-Tests gegen die eigene Schleife, Fälle |
+| **S10g `http`** | `std.net.http`: Client und Server über Lyric 5, Recht `net`; TLS so weit Lyric 5 es bietet | Unit-Tests Client gegen eigenen Server, Fälle |
+| **S10h `term`** | Farben, Größe, roher Modus, wie Lyric 5; ohne Terminal bestimmt | Unit-Tests, Fälle |
+| **Abschluss** | Zielprogramm „Daten“ (`examples/targets`, JSON über HTTP gegen einen eigenen Server) in der CI auf allen Tier-1-Zielen; STATUS, CHANGELOG, `spec.pin`, Tag `s10-complete` | Zielprogramm; Suite |
+
+Reihenfolge: a, b, c unabhängig; d vor e; f vor g; h frei. Austrittskriterium: „Daten“ läuft in der Form von 15 C7.
+
 ## SC — Slices (Plan, 2026-12-10)
 
 Anlass und Entscheidungen: 15 (erweitert 2026-12-10), 01 S1/S4, 07 Top, 12. Reihenfolge nach

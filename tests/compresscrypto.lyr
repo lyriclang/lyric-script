@@ -1,0 +1,913 @@
+// std.compress, std.crypto and std.crypto.system (S10b; 12 rules 46 to 48), each run as a script:
+// round trips and streams of other tools, what damaged input does, the digests against their
+// published vectors, the budget of each native, and the right of the system's random bytes.
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { LoadError, vmOf };
+import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.value { Value };
+
+/// What the function `f` of `source` gives, run as a script is, its module level first: its number,
+/// or the code and message of its panic.
+fn outcomeOf(source: string): string {
+    let inst = try! vmOf().load("t.lyrs", source, ["clock"]);
+    try! inst.init(Budget { });
+    return match (try! inst.call("f", [], Budget { })) {
+        .Ok(v) => match (v) {
+            .Int(n) => f"{n}",
+            _ => "no number",
+        },
+        .Panic(p) => f"{p.code}: {p.message}",
+        _ => "other",
+    };
+}
+
+/// Runs the body of `fn f` after `imports` and the helpers; every assertion in it holds.
+fn holds(imports: string, body: string) {
+    assertEq(
+        outcomeOf(
+            "import std.test { assertEq }\n"
+                + imports
+                + "\nfn f(): int {\n"
+                + body
+                + "\nreturn 0\n}\n"
+        ),
+        "0"
+    );
+}
+
+/// The inputs of the round trips: none, short, what does not compress (a generator's bytes, past
+/// one block of the encoder's and past its window) and what is nearly all repetition, and the
+/// sizes around the 16383 bytes a block may take.
+let compressImports: string = """
+    import std.compress { Gzip, Zlib, Deflate, CompressError }
+    import std.compress { GzipWriter, ZlibWriter, DeflateWriter }
+    import std.compress { GzipReader, ZlibReader, DeflateReader }
+    import std.encoding { Hex }
+    import std.io { ByteBuffer, ByteReader, Reader, Writer }
+    fn noise(n: int): Bytes {
+        let out = Bytes.zeroed(n)
+        var x = 12345
+        var i = 0
+        while (i < n) {
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+            out[i] = (x >> 16) & 255
+            i += 1
+        }
+        return out
+    }
+    fn said(data: Bytes, kind: int): string {
+        try {
+            let out = if (kind == 0) Gzip.decompress(data) else opened(data, kind)
+            return f"{out.length()} bytes"
+        } catch (e: IoError) {
+            assertEq(e.kind, IoErrorKind.InvalidData)
+            assertEq(e.cause()!.message(), e.detail)
+            return e.detail
+        }
+    }
+    fn opened(data: Bytes, kind: int): Bytes throws IoError {
+        return if (kind == 1) Zlib.decompress(data) else Deflate.decompress(data)
+    }
+    fn hex(s: string): Bytes = Hex.decode(s)
+    """;
+
+@Test
+fn everyFormatComesBackAtEveryLevel(): void {
+    holds(
+        compressImports,
+        """
+        let inputs = [
+            Bytes.new(), "a".bytes(), "to be or not to be".bytes(), noise(3000),
+            ("abcabc" * 3000).bytes(), Bytes.zeroed(40000),
+        ]
+        var i = 0
+        while (i < inputs.length()) {
+            let data = inputs[i]
+            for (level in [0, 1, 6, 9]) {
+                let at = f"input {i} level {level}"
+                assertEq(Gzip.decompress(Gzip.compress(data, level)), data, at)
+                assertEq(Zlib.decompress(Zlib.compress(data, level)), data, at)
+                assertEq(Deflate.decompress(Deflate.compress(data, level)), data, at)
+            }
+            i += 1
+        }
+        assertEq(Gzip.compress(noise(1000), -1), Gzip.compress(noise(1000), 6))
+        assertEq(Gzip.compress(noise(1000)), Gzip.compress(noise(1000), 6))
+        assertEq(Gzip.compress(Bytes.zeroed(100000)).length() < 600, true)
+        assertEq(Gzip.compress(Bytes.zeroed(1000), 0).length(), 1028)
+        """
+    );
+}
+
+/// What does not compress, past a block of the encoder's (16384 symbols) and past its window: the
+/// inputs Lyric 5's writer gets wrong when it is not flushed in time.
+@Test
+fn whatDoesNotCompressComesBackPastABlockAndAWindow(): void {
+    holds(
+        compressImports,
+        """
+        for (n in [16382, 16383, 16384, 32767, 40000]) {
+            let data = noise(n)
+            for (level in [1, 6, 9]) {
+                // raw deflate has no checksum, which would say what is wrong
+                assertEq(Deflate.decompress(Deflate.compress(data, level)), data, f"{n} level {level}")
+            }
+        }
+        let long = noise(70000)
+        assertEq(Gzip.decompress(Gzip.compress(long)), long)
+        """
+    );
+}
+
+@Test
+fn theStreamsOfOtherToolsAreRead(): void {
+    // made with Python's gzip and zlib; `full` has an extra field, a name, a comment and a header
+    // checksum, `two` is two members in a row
+    holds(
+        compressImports,
+        """
+        let text = "She sells sea shells by the sea shore. The shells she sells are sea shells, I am sure."
+        let body = "0bce4855284ecdc9290692890ac519606652a54209581c24925f94aaa71002e242248be13a128b529174e928782a24e62a149716a5ea0100"
+        let gzip = hex("1f8b08000000000002ff" + body + "a4e8e65e56000000")
+        let zlib = hex("78da0bce4855284ecdc9290692890ac519606652a54209581c24925f94aaa71002e242248be13a128b529174e928782a24e62a149716a5ea01002bc91e07")
+        let full = hex("1f8b081e0000000000030400414200006e616d652e747874006120636f6d6d656e7400a2c7" + body + "a4e8e65e56000000")
+        let stored = hex("015600a9ff") + text.bytes()
+        assertEq(Gzip.decompress(gzip), text.bytes())
+        assertEq(Zlib.decompress(zlib), text.bytes())
+        assertEq(Deflate.decompress(hex(body)), text.bytes())
+        assertEq(Deflate.decompress(stored), text.bytes())
+        assertEq(Gzip.decompress(full), text.bytes())
+        let two = hex("1f8b08000000000002ff4bcb2c2a2e510000fc7af11c060000001f8b08000000000002ff2b4e4dcecf4b010069111fb606000000")
+        assertEq(Gzip.decompress(two), "first second".bytes())
+        assertEq(Gzip.decompress(hex("1f8b08000000000002ff03000000000000000000")), Bytes.new())
+        assertEq(Gzip.decompress(gzip + gzip).length(), 172)
+        // what follows the end of a zlib or a raw stream is not looked at
+        assertEq(Zlib.decompress(zlib + "tail".bytes()), text.bytes())
+        assertEq(Deflate.decompress(hex(body) + "tail".bytes()), text.bytes())
+        """
+    );
+}
+
+@Test
+fn aDamagedStreamSaysWhatIsWrong(): void {
+    holds(
+        compressImports,
+        """
+        let gzip = Gzip.compress("hello hello hello".bytes())
+        let zlib = Zlib.compress("hello hello hello".bytes())
+        let n = gzip.length()
+        fn changed(data: Bytes, at: int, to: int): Bytes {
+            let out = data[0..data.length()]
+            out[at] = to
+            return out
+        }
+        assertEq(said(Bytes.new(), 0), "the stream ends inside the gzip header")
+        assertEq(said(gzip[0..5], 0), "the stream ends inside the gzip header")
+        assertEq(said(gzip[0..1], 0), "the stream ends inside the gzip header")
+        assertEq(said("x".bytes(), 0), "not a gzip stream: the magic bytes are missing")
+        assertEq(said("plain text here".bytes(), 0), "not a gzip stream: the magic bytes are missing")
+        assertEq(said(changed(gzip, 2, 7), 0), "the gzip header names a method that is not deflate")
+        assertEq(said(gzip[0..12], 0), "the deflate stream ends inside a block")
+        assertEq(said(gzip[0..n - 3], 0), "the stream ends inside the gzip trailer")
+        assertEq(said(changed(gzip, n - 8, gzip[n - 8] ^ 1), 0), "the gzip CRC-32 does not match")
+        assertEq(said(changed(gzip, n - 4, gzip[n - 4] ^ 1), 0), "the gzip size does not match")
+        assertEq(said(gzip + "junk junk junk".bytes(), 0), "not a gzip stream: the magic bytes are missing")
+        assertEq(said(gzip + gzip[0..5], 0), "the stream ends inside the gzip header")
+        assertEq(said(Bytes.new(), 1), "the stream ends inside the zlib header")
+        assertEq(said(changed(zlib, 0, 0x77), 1), "the zlib header names a method that is not deflate")
+        assertEq(said(changed(zlib, 0, 0x88), 1), "the zlib header names a window beyond 32 KiB")
+        assertEq(said(changed(zlib, 1, zlib[1] ^ 1), 1), "the zlib header's check fails")
+        assertEq(said(hex("78bb14da03e50bce48"), 1), "a zlib stream with a preset dictionary")
+        let z = zlib.length()
+        assertEq(said(changed(zlib, z - 1, zlib[z - 1] ^ 1), 1), "the zlib Adler-32 does not match")
+        assertEq(said(zlib[0..z - 1], 1), "the stream ends inside the zlib trailer")
+        assertEq(said(Bytes.new(), 2), "the deflate stream ends inside a block")
+        assertEq(said(hex("07"), 2), "a block of type 3")
+        assertEq(said(hex("0105000000"), 2), "a stored block's length does not match its complement")
+        assertEq(said(hex("0302"), 2), "a distance reaches before the start")
+        """
+    );
+}
+
+@Test
+fn noDamagePanics(): void {
+    // every prefix and every single byte changed, of each format and of each kind of block: an
+    // error or bytes, never a panic
+    holds(
+        compressImports,
+        """
+        let text = ("the cat sat on the mat, the hat sat on the cat. " * 6).bytes()
+        let streams = [
+            (0, Gzip.compress(text)), (1, Zlib.compress(text)), (2, Deflate.compress(text, 1)),
+            (2, Deflate.compress(noise(60), 0)),
+        ]
+        var tried = 0
+        var refused = 0
+        for ((kind, packed) in streams) {
+            var i = 0
+            while (i < packed.length()) {
+                said(packed[0..i], kind)
+                for (flip in [1, 0x80, 0xFF]) {
+                    let bad = packed[0..packed.length()]
+                    bad[i] = bad[i] ^ flip
+                    tried += 1
+                    if (!said(bad, kind).endsWith(" bytes")) {
+                        refused += 1
+                    }
+                }
+                i += 1
+            }
+        }
+        for (i in 0..300) {
+            for (kind in [0, 1, 2]) {
+                said(noise(i)[i / 2..i], kind)
+            }
+        }
+        assertEq(tried > 500 && refused > tried / 2, true)
+        """
+    );
+}
+
+@Test
+fn aLevelOutsideItsRangeIsACompressError(): void {
+    holds(
+        compressImports,
+        """
+        fn refused(make: fn() -> void): string {
+            try {
+                make()
+            } catch (e: CompressError) {
+                return e.message()
+            }
+            return "accepted"
+        }
+        for (level in [-2, 10, 1000]) {
+            let expected = f"the level {level} is none: 0 to 9"
+            assertEq(refused(() => { Gzip.compress("a".bytes(), level) }), expected)
+            assertEq(refused(() => { Zlib.compress("a".bytes(), level) }), expected)
+            assertEq(refused(() => { Deflate.compress("a".bytes(), level) }), expected)
+            assertEq(refused(() => { GzipWriter.new(ByteBuffer.new(), level) }), expected)
+            assertEq(refused(() => { ZlibWriter.new(ByteBuffer.new(), level) }), expected)
+            assertEq(refused(() => { DeflateWriter.new(ByteBuffer.new(), level) }), expected)
+        }
+        """
+    );
+}
+
+@Test
+fn writersFedInPiecesMakeWhatCompressMakes(): void {
+    holds(
+        compressImports,
+        """
+        let data = noise(20000) + ("repeat me " * 3000).bytes()
+        for (level in [0, 1, 6]) {
+            let sinks = [ByteBuffer.new(), ByteBuffer.new(), ByteBuffer.new()]
+            let g = GzipWriter.new(sinks[0], level)
+            let z = ZlibWriter.new(sinks[1], level)
+            let d = DeflateWriter.new(sinks[2], level)
+            var at = 0
+            var step = 1
+            while (at < data.length()) {
+                let to = if (at + step < data.length()) at + step else data.length()
+                let piece = data[at..to]
+                assertEq(g.write(piece), piece.length())
+                z.writeAll(piece)
+                d.writeAll(piece)
+                at = to
+                step = (step * 3) % 1000 + 1
+            }
+            g.close()
+            z.close()
+            d.close()
+            assertEq(sinks[0].toBytes(), Gzip.compress(data, level))
+            assertEq(sinks[1].toBytes(), Zlib.compress(data, level))
+            assertEq(sinks[2].toBytes(), Deflate.compress(data, level))
+            assertEq(g.bytesIn(), data.length())
+            assertEq(d.bytesIn(), data.length())
+            assertEq(d.bytesOut(), sinks[2].length())
+        }
+        // one write longer than a piece the VM takes at once
+        let whole = ByteBuffer.new()
+        let w = GzipWriter.new(whole)
+        w.write(data)
+        w.close()
+        assertEq(whole.toBytes(), Gzip.compress(data))
+        """
+    );
+}
+
+@Test
+fn aWriterFlushesClosesOnceAndRefusesAfter(): void {
+    holds(
+        compressImports,
+        """
+        for (level in [0, 6]) {
+            let sink = ByteBuffer.new()
+            let w = GzipWriter.new(sink, level)
+            w.writeString("first ")
+            w.flush()
+            // what was written is readable before the end: all of it, then a stream cut short
+            let early = GzipReader.new(ByteReader.new(sink.toBytes()))
+            let got = Bytes.zeroed(100)
+            assertEq(early.read(got), 6)
+            assertEq(got[0..6], "first ".bytes())
+            var said = "accepted"
+            try {
+                early.read(got)
+            } catch (e: IoError) {
+                said = e.detail
+            }
+            assertEq(said, "the deflate stream ends inside a block")
+            // flush after flush, and a long write after one
+            w.flush()
+            w.writeString("second")
+            w.write(noise(40000))
+            w.close()
+            let made = sink.length()
+            w.close()
+            w.flush()
+            assertEq(sink.length(), made)
+            assertEq(Gzip.decompress(sink.toBytes()), "first second".bytes() + noise(40000))
+            said = "accepted"
+            try {
+                w.writeString("more")
+            } catch (e: IoError) {
+                assertEq(e.kind, IoErrorKind.Closed)
+                said = e.detail
+            }
+            assertEq(said, "the deflate writer is closed")
+            try {
+                w.write(Bytes.new())
+                said = "accepted"
+            } catch (e: IoError) {
+                said = "refused"
+            }
+            assertEq(said, "refused")
+            assertEq(sink.length(), made)
+        }
+        // nothing written is a whole empty stream
+        let empty = ByteBuffer.new()
+        ZlibWriter.new(empty).close()
+        assertEq(Zlib.decompress(empty.toBytes()), Bytes.new())
+        """
+    );
+}
+
+let aWriterKeepsWhatItsInnerWriterDidNotTakeClasses: string = """
+    class Short :: Writer {
+        got: Bytes = Bytes.new()
+        var fail: int = 0
+        var flushed: int = 0
+        fn write(from: Bytes): int throws IoError {
+            if (this.fail > 0) {
+                this.fail -= 1
+                throw IoError { kind = IoErrorKind.BrokenPipe }
+            }
+            let n = if (from.length() < 7) from.length() else 7
+            this.got.pushAll(from[0..n])
+            return n
+        }
+        fn flush(): void {
+            this.flushed += 1
+        }
+    }
+    class Full :: Writer {
+        fn write(from: Bytes): int throws IoError = 0
+    }
+    """;
+
+@Test
+fn aWriterKeepsWhatItsInnerWriterDidNotTake(): void {
+    holds(
+        compressImports + "\n" + aWriterKeepsWhatItsInnerWriterDidNotTakeClasses,
+        """
+        let data = noise(30000)
+        let inner = Short { }
+        let w = DeflateWriter.new(inner)
+        w.write(data)
+        assertEq(inner.flushed, 0)
+        inner.fail = 1
+        var said = "accepted"
+        try {
+            w.close()
+        } catch (e: IoError) {
+            said = "refused"
+        }
+        assertEq(said, "refused")
+        w.close()
+        assertEq(inner.flushed, 1)
+        assertEq(inner.got, Deflate.compress(data))
+        let stuck = GzipWriter.new(Full { })
+        try {
+            stuck.close()
+        } catch (e: IoError) {
+            said = e.detail
+        }
+        assertEq(said.startsWith("the writer took none of "), true)
+        """
+    );
+}
+
+let readersGiveTheirOutputInPiecesClasses: string = """
+    class Trickle :: Reader {
+        data: Bytes
+        var at: int = 0
+        var fail: int = 0
+        var reads: int = 0
+        fn read(into: Bytes): int throws IoError {
+            this.reads += 1
+            if (this.fail == this.reads) {
+                throw IoError { kind = IoErrorKind.TimedOut }
+            }
+            let rest = this.data.length() - this.at
+            var n = if (into.length() < 5) into.length() else 5
+            if (rest < n) {
+                n = rest
+            }
+            this.data.copyInto(into, 0, this.at, this.at + n)
+            this.at += n
+            return n
+        }
+    }
+    """;
+
+@Test
+fn readersGiveTheirOutputInPieces(): void {
+    holds(
+        compressImports + "\n" + readersGiveTheirOutputInPiecesClasses,
+        """
+        let data = noise(3000) + Bytes.zeroed(90000) + ("xy" * 500).bytes()
+        for (size in [1, 7, 4096, 200000]) {
+            let inner = Trickle { data = Gzip.compress(data) }
+            let r = GzipReader.new(inner)
+            assertEq(r.read(Bytes.new()), 0)
+            assertEq(inner.reads, 0)
+            let all = Bytes.new()
+            let buf = Bytes.zeroed(size)
+            var reads = 0
+            loop {
+                let n = r.read(buf)
+                if (n == 0) {
+                    break
+                }
+                all.pushAll(buf[0..n])
+                reads += 1
+                if (size == 1 && reads == 500) {
+                    break
+                }
+            }
+            // the first read took the source to its end
+            assertEq(inner.at, inner.data.length())
+            if (size == 1) {
+                assertEq(all, data[0..500])
+            } else {
+                assertEq(all, data)
+                assertEq(r.read(buf), 0)
+            }
+        }
+        assertEq(ZlibReader.new(ByteReader.new(Zlib.compress(data))).readToEnd(), data)
+        // an inner reader that throws once: nothing it gave is lost
+        let flaky = Trickle { data = Zlib.compress(data), fail = 4 }
+        let r = ZlibReader.new(flaky)
+        var said = "accepted"
+        try {
+            r.readToEnd()
+        } catch (e: IoError) {
+            said = "timed out"
+        }
+        assertEq(said, "timed out")
+        assertEq(r.readToEnd(), data)
+        // the counters of a raw reader
+        let d = DeflateReader.new(ByteReader.new(Deflate.compress(data)))
+        assertEq(d.bytesOut(), 0)
+        assertEq(d.isDone(), false)
+        let buf = Bytes.zeroed(10)
+        assertEq(d.read(buf), 10)
+        assertEq(d.bytesOut() >= 10 && d.bytesOut() < data.length(), true)
+        assertEq(d.isDone(), false)
+        assertEq(d.readToEnd().length(), data.length() - 10)
+        assertEq(d.bytesOut(), data.length())
+        assertEq(d.isDone(), true)
+        """
+    );
+}
+
+@Test
+fn aReaderGivesWhatCameBeforeTheDamageAndThenThrowsForGood(): void {
+    holds(
+        compressImports,
+        """
+        let data = noise(100) + Bytes.zeroed(50000)
+        let packed = Gzip.compress(data)
+        let bad = packed[0..packed.length()]
+        bad[bad.length() - 6] = bad[bad.length() - 6] ^ 1
+        let r = GzipReader.new(ByteReader.new(bad))
+        let got = Bytes.new()
+        let buf = Bytes.zeroed(3000)
+        var said = "accepted"
+        for (turn in 0..2) {
+            try {
+                loop {
+                    let n = r.read(buf)
+                    if (n == 0) {
+                        break
+                    }
+                    got.pushAll(buf[0..n])
+                }
+            } catch (e: IoError) {
+                said = e.detail
+            }
+            assertEq(said, "the gzip CRC-32 does not match")
+            assertEq(got, data)
+        }
+        """
+    );
+}
+
+/// An instance of `source`, its statements run without a limit.
+fn ready(source: string): Instance {
+    let inst = try! vmOf().load("t.lyrs", source, ["clock"]);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn halted(r: CallResult): bool {
+    return match (r) {
+        .Suspended => true,
+        _ => false,
+    };
+}
+
+/// Calls `name` with `first` units and resumes it with `more` until it ends: how often it halted;
+/// its value is 1.
+fn halts(inst: Instance, name: string, first: int, more: int): int {
+    var r = try! inst.call(name, [], Budget { fuel = first });
+    var times = 0;
+    while (halted(r) && times < 100000) {
+        times += 1;
+        r = try! inst.resume(Budget { fuel = more });
+    }
+    match (r) {
+        .Ok(v) => assertEq(v, Value.Int(1), name),
+        _ => assertTrue(false, name),
+    }
+    return times;
+}
+
+@Test
+fn aBombHaltsAtItsBudgetAndGoesOnWithoutALossOrARepeat(): void {
+    // 4 MB that compress to some 12 KB; a unit buys 8 bytes of output
+    let inst = ready(
+        """
+        import std.compress { Gzip, GzipReader }
+        import std.io { ByteReader }
+        let plain = ("0123456789 bomb " * 250000).bytes()
+        let packed = Gzip.compress(plain)
+        let got = Bytes.new()
+        fn size(): int = packed.length()
+        fn whole(): int = if (Gzip.decompress(packed) == plain) 1 else 0
+        fn pieces(): int {
+            let r = GzipReader.new(ByteReader.new(packed))
+            let buf = Bytes.zeroed(100000)
+            loop {
+                let n = r.read(buf)
+                if (n == 0) {
+                    break
+                }
+                got.pushAll(buf[0..n])
+            }
+            return if (got == plain) 1 else 0
+        }
+        """
+    );
+    match (try! inst.call("size", [], Budget { })) {
+        .Ok(v) => match (v) {
+            .Int(n) => assertTrue(n < 20000, f"{n}"),
+            _ => assertTrue(false, "a number"),
+        },
+        _ => assertTrue(false, "size"),
+    }
+    // without the step-wise charge one call would give all 4 MB for the input's units
+    let whole = halts(inst, "whole", 30000, 10000);
+    assertTrue(whole >= 40 && whole <= 80, f"{whole}");
+    let pieces = halts(inst, "pieces", 30000, 10000);
+    assertTrue(pieces >= 40 && pieces <= 150, f"{pieces}");
+}
+
+@Test
+fn theNativesOfCompressionPayAndResume(): void {
+    let inst = ready(
+        """
+        import std.compress { Gzip, GzipWriter }
+        import std.io { ByteBuffer }
+        fn noise(n: int): Bytes {
+            let out = Bytes.zeroed(n)
+            var x = 7
+            var i = 0
+            while (i < n) {
+                x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+                out[i] = (x >> 16) & 255
+                i += 1
+            }
+            return out
+        }
+        let data = noise(60000)
+        let fast = Gzip.compress(data, 1)
+        let best = Gzip.compress(data, 9)
+        let empty = Gzip.compress(Bytes.new())
+        let many = Bytes.new()
+        for (i in 0..200) {
+            many.pushAll(empty)
+        }
+        fn one(): int = if (Gzip.compress(data, 1) == fast) 1 else 0
+        fn nine(): int = if (Gzip.compress(data, 9) == best) 1 else 0
+        fn flushes(): int {
+            let w = GzipWriter.new(ByteBuffer.new())
+            for (i in 0..100) {
+                w.flush()
+            }
+            w.close()
+            return 1
+        }
+        fn members(): int = if (Gzip.decompress(many).isEmpty()) 1 else 0
+        """
+    );
+    // 60000 bytes cost a unit each at level 1 and 64 at level 9
+    let one = halts(inst, "one", 200000, 100000);
+    assertEq(one, 0);
+    let nine = halts(inst, "nine", 200000, 300000);
+    assertTrue(nine >= 11 && nine <= 16, f"{nine}");
+    // and each flush costs 200
+    assertTrue(halts(inst, "flushes", 5000, 1000000) == 1, "flushes");
+    // each member after the first costs 320: 200 of them are past 60000 units
+    assertTrue(halts(inst, "members", 40000, 100000) == 1, "members");
+}
+
+/// Each function of `names` halts with `short` units before the native that does its work, and
+/// with more goes on to its end.
+fn isPaidFor(source: string, short: int, names: string[]) {
+    let inst = ready(source);
+    for (name in names) {
+        assertTrue(halts(inst, name, short, 1000000) == 1, name);
+    }
+}
+
+@Test
+fn theNativesOfCryptoPayForTheirInput(): void {
+    isPaidFor(
+        """
+        import std.crypto { Sha256, Sha512, sha256, constantTimeEq, Hmac }
+        import std.crypto.system { randomBytes }
+        let data = Bytes.zeroed(96000)
+        let other = Bytes.zeroed(96000)
+        fn hash(): int = if (sha256(data).length() == 32) 1 else 0
+        fn hmac(): int = if (Hmac<Sha256>.new(data).finish().length() == 32) 1 else 0
+        fn equal(): int = if (constantTimeEq(data, other)) 1 else 0
+        """,
+        2000,
+        ["hash", "hmac", "equal"]
+    );
+    let source = """
+        import std.crypto.system { randomBytes }
+        fn random(): int = if (randomBytes(96000).length() == 96000) 1 else 0
+        fn huge(): int = if (randomBytes(1000000000000).length() > 0) 1 else 0
+        """;
+    let inst = try! vmOf().load("t.lyrs", source, ["clock"]);
+    try! inst.init(Budget { });
+    assertTrue(halts(inst, "random", 2000, 1000000) == 1, "random");
+    // refused by its charge, before a byte is allocated
+    assertTrue(halted(try! inst.call("huge", [], Budget { fuel = 1000000 })), "huge");
+}
+
+let cryptoImports: string = """
+    import std.crypto { Digest, Sha256, Sha512, Sha1, Md5, Hmac, sha256, constantTimeEq }
+    import std.encoding { Hex }
+    import std.hash { HashInput }
+    fn hashed<D :: [Digest]>(data: HashInput): string {
+        let d = D.new()
+        d.update(data)
+        return Hex.encode(d.finish())
+    }
+    fn mac<D :: [Digest]>(key: Bytes, data: Bytes): string {
+        let h = Hmac<D>.new(key)
+        h.update(data)
+        return Hex.encode(h.finish())
+    }
+    fn of(b: int, n: int): Bytes {
+        let out = Bytes.zeroed(n)
+        for (i in 0..n) {
+            out[i] = b
+        }
+        return out
+    }
+    """;
+
+@Test
+fn theDigestsAnswerTheirPublishedVectors(): void {
+    holds(
+        cryptoImports,
+        """
+        let two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        assertEq(hashed<Sha256>("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assertEq(hashed<Sha256>(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        assertEq(hashed<Sha256>(two), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+        assertEq(hashed<Sha1>("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d")
+        assertEq(hashed<Sha1>(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        assertEq(hashed<Sha1>(two), "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+        assertEq(hashed<Sha512>("abc"), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+        assertEq(hashed<Sha512>(""), "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+        for ((text, md5) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+            ("1234567890" * 8, "57edf4a22be3c955ac49da2e2107b67a"),
+        ]) {
+            assertEq(hashed<Md5>(text), md5, text)
+        }
+        let million = of(97, 1000000)
+        assertEq(hashed<Sha256>(million), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+        assertEq(hashed<Sha1>(million), "34aa973cd4c4daa4f61eeb2bdbad27316534016f")
+        assertEq(Hex.encode(sha256("abc".bytes())), hashed<Sha256>("abc"))
+        assertEq([Sha256.size, Sha512.size, Sha1.size, Md5.size], [32, 64, 20, 16])
+        assertEq([Sha256.blockSize, Sha512.blockSize, Sha1.blockSize, Md5.blockSize], [64, 128, 64, 64])
+        """
+    );
+}
+
+@Test
+fn aDigestIsFedInPiecesAndFinishLeavesIt(): void {
+    holds(
+        cryptoImports,
+        """
+        for (cut in [0, 1, 63, 64, 65, 127, 128, 200]) {
+            let data = of(7, 200)
+            let d = Sha256.new()
+            d.update(data[0..cut])
+            let early = d.finish()
+            assertEq(early, d.finish())
+            assertEq(early, sha256(data[0..cut]))
+            d.update(data[cut..200])
+            assertEq(d.finish(), sha256(data))
+        }
+        let s = Sha512.new()
+        s.update("a")
+        s.finish()
+        s.update("bc")
+        assertEq(Hex.encode(s.finish()), hashed<Sha512>("abc"))
+        assertEq(hashed<Sha256>("é"), hashed<Sha256>(Bytes.of([195, 169])))
+        """
+    );
+}
+
+@Test
+fn hmacAnswersTheVectorsOfRfc4231(): void {
+    holds(
+        cryptoImports,
+        """
+        let counting = Bytes.zeroed(25)
+        for (i in 0..25) {
+            counting[i] = i + 1
+        }
+        let long = "Test Using Larger Than Block-Size Key - Hash Key First".bytes()
+        let longer = "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.".bytes()
+        let rows = [
+            (of(0x0b, 20), "Hi There".bytes(), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"),
+            ("Jefe".bytes(), "what do ya want for nothing?".bytes(), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"),
+            (of(0xaa, 20), of(0xdd, 50), "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe", "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb"),
+            (counting, of(0xcd, 50), "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b", "b0ba465637458c6990e5a8c5f61d4af7e576d97ff94b872de76f8050361ee3dba91ca5c11aa25eb4d679275cc5788063a5f19741120c4f2de2adebeb10a298dd"),
+            (of(0xaa, 131), long, "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"),
+            (of(0xaa, 131), longer, "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2", "e37b6a775dc87dbaa4dfa9f96e5e3ffddebd71f8867289865df5a32d20cdc944b6022cac3c4982b10d5eeb55c3e4de15134676fb6de0446065c97440fa8c6a58"),
+        ]
+        for ((key, data, short, wide) in rows) {
+            assertEq(mac<Sha256>(key, data), short)
+            assertEq(mac<Sha512>(key, data), wide)
+        }
+        let nothing = "what do ya want for nothing?".bytes()
+        assertEq(mac<Md5>("Jefe".bytes(), nothing), "750c783e6ab0b503eaa86e310a5db738")
+        assertEq(mac<Sha1>("Jefe".bytes(), nothing), "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")
+        // a key and a message given as text, in pieces, and finished twice
+        let h = Hmac<Sha256>.new("Jefe")
+        h.update("what do ya want ")
+        h.update("for nothing?")
+        assertEq(h.finish(), h.finish())
+        assertEq(Hex.encode(h.finish()), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        // the key is not changed by its use
+        let key = "Jefe".bytes()
+        mac<Sha256>(key, nothing)
+        assertEq(key, "Jefe".bytes())
+        """
+    );
+}
+
+let hmacIsGenericOverAScriptsOwnDigestClasses: string = """
+    class Count :: Digest {
+        var n: int = 0
+        static let size: int = 1
+        static let blockSize: int = 4
+        static fn new(): Count = Count { }
+        fn update(data: HashInput) {
+            this.n += Bytes { v = data.hashHandle() }.length()
+        }
+        fn finish(): Bytes = Bytes.of([this.n])
+    }
+    """;
+
+@Test
+fn hmacIsGenericOverAScriptsOwnDigest(): void {
+    holds(
+        cryptoImports + "\n" + hmacIsGenericOverAScriptsOwnDigestClasses,
+        """
+        // the outer digest reads its pad and the inner hash
+        assertEq(mac<Count>("k".bytes(), "abc".bytes()), "05")
+        """
+    );
+}
+
+@Test
+fn constantTimeEqSaysWhetherTwoAreTheSame(): void {
+    holds(
+        cryptoImports,
+        """
+        assertEq(constantTimeEq(Bytes.new(), Bytes.new()), true)
+        assertEq(constantTimeEq("secret".bytes(), "secret".bytes()), true)
+        assertEq(constantTimeEq("secret".bytes(), "secreT".bytes()), false)
+        assertEq(constantTimeEq("Secret".bytes(), "secret".bytes()), false)
+        assertEq(constantTimeEq("secret".bytes(), "secre".bytes()), false)
+        assertEq(constantTimeEq(Bytes.new(), "a".bytes()), false)
+        assertEq(constantTimeEq(Bytes.of([1, 2]), Bytes.of([2, 1])), false)
+        """
+    );
+}
+
+fn refusal(source: string, allow: string[]): string {
+    try {
+        let _ = try vmOf().load("t.lyrs", source, allow);
+    } catch (e: LoadError) {
+        return e.message();
+    }
+    return "loaded";
+}
+
+@Test
+fn theSystemsRandomBytesNeedTheRightClock(): void {
+    let system = """
+        import std.crypto.system { randomBytes, randomInt }
+        """;
+    let asked = "the script asks for rights it was not given: clock";
+    assertEq(refusal(system, []), asked);
+    assertEq(refusal(system, ["file", "os"]), asked);
+    assertEq(refusal("import std.random.system { fresh }", []), asked);
+    assertEq(refusal(system, ["clock"]), "loaded");
+    // the rest of std.crypto asks for nothing
+    assertEq(refusal("import std.crypto { sha256, Hmac, Sha256 }", []), "loaded");
+    assertEq(refusal("import std.compress { Gzip }", []), "loaded");
+}
+
+@Test
+fn theSystemsRandomBytesAreAsManyAsAskedAndDifferent(): void {
+    holds(
+        "import std.crypto.system { randomBytes, randomInt }",
+        """
+        assertEq(randomBytes(0).length(), 0)
+        assertEq(randomBytes(7).length(), 7)
+        assertEq(randomBytes(32) != randomBytes(32), true)
+        assertEq(randomInt() != randomInt(), true)
+        // every bit of an int comes up and goes down, and every part of the bytes is filled
+        var ones = 0
+        var zeros = 0
+        for (i in 0..100) {
+            let v = randomInt()
+            ones = ones | v
+            zeros = zeros | ~v
+        }
+        assertEq(ones, -1)
+        assertEq(zeros, -1)
+        let b = randomBytes(4000)
+        var seen = 0
+        for (i in 3900..4000) {
+            if (b[i] != 0) {
+                seen += 1
+            }
+        }
+        assertEq(seen > 50, true)
+        """
+    );
+    assertEq(
+        outcomeOf(
+            "import std.crypto.system { randomBytes }\nfn f(): int = randomBytes(-1).length()\n"
+        ),
+        "LYS-RT0003: a length of -1: a length is never negative"
+    );
+}
+
+@Test
+fn theVmAsksWhatAHandleFieldHolds(): void {
+    assertEq(
+        outcomeOf(
+            "import std.crypto { Sha256 }\nfn f(): int = Sha256 { h = \"x\" }.finish().length()\n"
+        ),
+        "LYS-RT0007: a digest's field holds no digest"
+    );
+}

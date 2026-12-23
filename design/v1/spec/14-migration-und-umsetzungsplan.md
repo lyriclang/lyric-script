@@ -3906,6 +3906,19 @@ Text in Kapitel 12 der Spec und Konformanzfälle; die Spec sammelt sich lokal un
 
 Reihenfolge: a, b, c unabhängig; d vor e; f vor g; h frei. Austrittskriterium: „Daten“ läuft in der Form von 15 C7.
 
+**S10a ✔ (2026-12-23).** `std.encoding`, `std.hash`, `std.uri` mit 16 Natives, Regeln 43–45 in Kapitel 12, 15 Fälle.
+`DefaultHasher` fehlt mit Absicht (je Prozess gesät, 01 S8), ebenso die Ganzzahlen fester Breite aus Bytes. Hashes sind
+die 64 Bits als `int`, `hex64` schreibt sie ohne Vorzeichen.
+
+**Zuschnitt S10b (2026-12-23).**
+- Entpacken arbeitet in Schritten begrenzter Ausgabe, jeder vor seiner Arbeit bezahlt: eine kleine Eingabe mit riesiger
+  Ausgabe hält am Budget, nicht am Speicher des Prozesses.
+- Die `*Writer` komprimieren fortlaufend; die `*Reader` lesen den komprimierten Rest ihrer Quelle beim ersten `read`
+  ganz ein, weil der Dekoder von Lyric 5 seine Quelle selbst zieht und ein Native keinen Script-Reader rufen kann.
+  Das steht als Abweichung in der Spec.
+- Zufall vom System (`randomBytes`) steht in `std.crypto.system` unter dem Recht `clock`, wie `std.random.system`; der
+  Rest von `std.crypto` braucht kein Recht.
+
 ## SC — Slices (Plan, 2026-12-10)
 
 Anlass und Entscheidungen: 15 (erweitert 2026-12-10), 01 S1/S4, 07 Top, 12. Reihenfolge nach

@@ -1,0 +1,841 @@
+//! The terminal (12 rule 52; Lyric 5's `std.term`): whether a standard stream is one and how large it is, styles
+//! and the sequences of the cursor and the screen, and a session in raw mode that reads keys, the mouse, pastes
+//! and changes of size as events. No right; a host gives its terminal or keeps it.
+
+import std.time { Monotonic }
+
+private fn termIsTerminal(stream: int): int = __term_isTerminal(stream)
+private fn termSize(): int = __term_size()
+private fn termColors(): int = __term_colors()
+private fn termEnter(): int = __term_enter()
+private fn termLeave(session: int): void = __term_leave(session)
+private fn termMouse(on: int, session: int): void = __term_mouse(on, session)
+private fn termRead(session: int, into: Bytes): int = __term_read(session, into.v)
+private fn termResize(session: int): int = __term_resize(session)
+
+/// One of the three standard streams of the process.
+enum StdStream :: Equatable & Debug {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+private fn streamNumber(s: StdStream): int = match (s) {
+    .Stdin => 0,
+    .Stdout => 1,
+    .Stderr => 2,
+}
+
+/// Whether the stream is a terminal: one redirected to a pipe or a file, or not open, is none.
+fn isTerminal(stream: StdStream): bool = termIsTerminal(streamNumber(stream)) != 0
+
+/// The columns and rows of the terminal on the standard output, `null` where it is none.
+fn size(): ?(int, int) {
+    let v = termSize()
+    if (v < 0) {
+        return null
+    }
+    return (v >> 16, v & 0xFFFF)
+}
+
+/// Whether styles are written: `NO_COLOR` set and not empty says no, else `FORCE_COLOR` set and not empty says
+/// yes, else `TERM=dumb` says no, else the standard output being a terminal decides.
+fn colorsEnabled(): bool = termColors() != 0
+
+/// A colour: one of the 16, one of the 256, or red, green and blue. A part outside 0 to 255 is held at its bound.
+enum Color :: Equatable & Debug {
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Index(int),
+    Rgb(int, int, int),
+}
+
+private fn part(v: int): int = if (v < 0) 0 else if (v > 255) 255 else v
+
+private fn colorParameter(c: Color, background: bool): string {
+    let base = if (background) 40 else 30
+    let bright = if (background) 100 else 90
+    return match (c) {
+        .Black => f"{base}",
+        .Red => f"{base + 1}",
+        .Green => f"{base + 2}",
+        .Yellow => f"{base + 3}",
+        .Blue => f"{base + 4}",
+        .Magenta => f"{base + 5}",
+        .Cyan => f"{base + 6}",
+        .White => f"{base + 7}",
+        .BrightBlack => f"{bright}",
+        .BrightRed => f"{bright + 1}",
+        .BrightGreen => f"{bright + 2}",
+        .BrightYellow => f"{bright + 3}",
+        .BrightBlue => f"{bright + 4}",
+        .BrightMagenta => f"{bright + 5}",
+        .BrightCyan => f"{bright + 6}",
+        .BrightWhite => f"{bright + 7}",
+        .Index(i) => f"{base + 8};5;{part(i)}",
+        .Rgb(r, g, b) => f"{base + 8};2;{part(r)};{part(g)};{part(b)}",
+    }
+}
+
+/// The sequence that turns every style off.
+fn reset(): string = "\u{1b}[0m"
+
+/// Colours and attributes to put on a text, all off unless set.
+struct Style :: Equatable & Debug {
+    fg: ?Color = null,
+    bg: ?Color = null,
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    inverse: bool = false,
+    strike: bool = false,
+
+    /// Whether the style sets nothing.
+    fn isPlain(): bool {
+        return this.fg == null
+            && this.bg == null
+            && !this.bold
+            && !this.dim
+            && !this.italic
+            && !this.underline
+            && !this.inverse
+            && !this.strike
+    }
+
+    /// The SGR sequence that turns the style on, empty for a plain one.
+    fn sgr(): string {
+        if (this.isPlain()) {
+            return ""
+        }
+        let parts: string[] = []
+        if (this.bold) {
+            parts.push("1")
+        }
+        if (this.dim) {
+            parts.push("2")
+        }
+        if (this.italic) {
+            parts.push("3")
+        }
+        if (this.underline) {
+            parts.push("4")
+        }
+        if (this.inverse) {
+            parts.push("7")
+        }
+        if (this.strike) {
+            parts.push("9")
+        }
+        if (let c = this.fg) {
+            parts.push(colorParameter(c, false))
+        }
+        if (let c = this.bg) {
+            parts.push(colorParameter(c, true))
+        }
+        return "\u{1b}[" + parts.join(";") + "m"
+    }
+
+    /// The text between the style's sequence and the reset; the text alone for a plain style or where
+    /// `colorsEnabled` says no.
+    fn apply(text: string): string = if (this.isPlain() || !colorsEnabled()) text else this.sgr() + text + reset()
+
+    /// As `apply`, whatever the terminal is.
+    fn force(text: string): string = if (this.isPlain()) text else this.sgr() + text + reset()
+}
+
+// The cursor and the screen: the sequences, to print. A move by less than 1 is no text: a terminal takes
+// `ESC[0A` as one row.
+
+private fn moved(n: int, final: string): string = if (n < 1) "" else f"\u{1b}[{n}{final}"
+
+fn cursorUp(n: int = 1): string = moved(n, "A")
+
+fn cursorDown(n: int = 1): string = moved(n, "B")
+
+fn cursorForward(n: int = 1): string = moved(n, "C")
+
+fn cursorBack(n: int = 1): string = moved(n, "D")
+
+/// To the start of the line `n` lines down.
+fn cursorNextLine(n: int = 1): string = moved(n, "E")
+
+/// To the row and column, both counted from 1 and held at 1 or more.
+fn cursorTo(row: int, column: int): string {
+    let r = if (row < 1) 1 else row
+    let c = if (column < 1) 1 else column
+    return f"\u{1b}[{r};{c}H"
+}
+
+fn cursorHide(): string = "\u{1b}[?25l"
+
+fn cursorShow(): string = "\u{1b}[?25h"
+
+fn cursorSave(): string = "\u{1b}[s"
+
+/// Back to where `cursorSave` was written.
+fn cursorRestore(): string = "\u{1b}[u"
+
+/// Erases the screen and moves to the top left.
+fn clearScreen(): string = "\u{1b}[2J\u{1b}[H"
+
+/// Erases from the cursor to the end of the screen.
+fn clearToEnd(): string = "\u{1b}[0J"
+
+/// Erases the line and moves to its start.
+fn eraseLine(): string = "\u{1b}[2K\r"
+
+fn eraseToEndOfLine(): string = "\u{1b}[0K"
+
+/// A key of the keyboard.
+enum KeyCode :: Equatable & Debug {
+    Char(char),
+    Enter,
+    Tab,
+    BackTab,
+    Backspace,
+    Delete,
+    Insert,
+    Esc,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    F(int),
+}
+
+/// The modifier keys held with a key or with the mouse.
+struct KeyMods :: Equatable & Debug {
+    shift: bool = false,
+    alt: bool = false,
+    ctrl: bool = false,
+    super: bool = false,
+}
+
+struct KeyEvent :: Equatable & Debug {
+    code: KeyCode,
+    mods: KeyMods = KeyMods { },
+}
+
+/// What the mouse did; the number is the button's, 0 the left one.
+enum MouseKind :: Equatable & Debug {
+    Down(int),
+    Up(int),
+    Drag(int),
+    Move,
+    ScrollUp,
+    ScrollDown,
+}
+
+/// The mouse at a column and a row, both counted from 1.
+struct MouseEvent :: Equatable & Debug {
+    kind: MouseKind,
+    col: int,
+    row: int,
+    mods: KeyMods = KeyMods { },
+}
+
+enum TermEvent :: Equatable & Debug {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Resize(int, int),
+    Paste(string),
+    Eof,
+}
+
+// a number in a sequence is held here, one past the last code point: none of them overflows
+private fn numberBound(): int = 1114112
+
+// a control sequence without its final byte after this many is none
+private fn sequenceBound(): int = 66
+
+private fn keyOf(code: KeyCode, mods: KeyMods = KeyMods { }): TermEvent =
+    TermEvent.Key(KeyEvent { code = code, mods = mods })
+
+/// Makes events of the bytes a terminal sends: `feed` them as they come, take events with `nextEvent` until it
+/// gives `null`, and call `flushTimeout` when no more came for a while, so that ESC alone is the key. No bytes
+/// make it panic.
+class TermDecoder {
+    var buffer: Bytes = Bytes.new(),
+    var at: int = 0,
+    var pasting: bool = false,
+    var pasted: Bytes = Bytes.new(),
+
+    static fn new(): TermDecoder = TermDecoder { }
+
+    fn feed(bytes: Bytes) {
+        this.compact()
+        this.buffer.pushAll(bytes)
+    }
+
+    /// Whether bytes wait for more.
+    fn hasPending(): bool = this.at < this.buffer.length()
+
+    // drops what was read once it is the larger part, so each byte is moved a bounded number of times
+    private fn compact() {
+        let n = this.buffer.length()
+        if (this.at == 0 || (this.at < n && (this.at < 4096 || this.at * 2 < n))) {
+            return
+        }
+        let rest = Bytes.new()
+        if (this.at < n) {
+            rest.pushAll(this.buffer[this.at..n])
+        }
+        this.buffer = rest
+        this.at = 0
+    }
+
+    /// The next event, `null` where more bytes are needed.
+    fn nextEvent(): ?TermEvent {
+        loop {
+            if (this.pasting) {
+                return this.paste()
+            }
+            let left = this.buffer.length() - this.at
+            if (left == 0) {
+                return null
+            }
+            if (this.buffer[this.at] != 27) {
+                let (used, key) = this.plain(this.at, false)
+                if (used == 0) {
+                    return null
+                }
+                this.at += used
+                if (let k = key) {
+                    return TermEvent.Key(k)
+                }
+                continue
+            }
+            if (left == 1) {
+                return null
+            }
+            let second = this.buffer[this.at + 1]
+            if (second == 27) {
+                this.at += 1
+                return keyOf(KeyCode.Esc)
+            }
+            if (second == 91) {
+                let end = this.finalByte()
+                if (end == -1) {
+                    return null
+                }
+                if (end == -2) {
+                    this.at += 1
+                    return keyOf(KeyCode.Esc)
+                }
+                let start = this.at + 2
+                this.at = end + 1
+                if (let event = this.control(start, end)) {
+                    return event
+                }
+                continue
+            }
+            if (second == 79) {
+                if (left < 3) {
+                    return null
+                }
+                let code = ss3(this.buffer[this.at + 2])
+                this.at += 3
+                if (let c = code) {
+                    return keyOf(c)
+                }
+                continue
+            }
+            let (used, key) = this.plain(this.at + 1, true)
+            if (used == 0) {
+                return null
+            }
+            this.at += 1 + used
+            if (let k = key) {
+                return TermEvent.Key(k)
+            }
+        }
+    }
+
+    /// As `nextEvent`, and where that has none, a waiting ESC is the key.
+    fn flushTimeout(): ?TermEvent {
+        if (let event = this.nextEvent()) {
+            return event
+        }
+        if (!this.pasting && this.at < this.buffer.length() && this.buffer[this.at] == 27) {
+            this.at += 1
+            return keyOf(KeyCode.Esc)
+        }
+        return null
+    }
+
+    // whether a lone ESC or a sequence it began waits, which time can end
+    fn __waitsOnEscape(): bool = !this.pasting && this.at < this.buffer.length() && this.buffer[this.at] == 27
+
+    // where the control sequence at `at` ends; -1 where more bytes are needed, -2 where it is none
+    private fn finalByte(): int {
+        let n = this.buffer.length()
+        let limit = this.at + sequenceBound()
+        var i = this.at + 2
+        while (i < n && i < limit) {
+            let c = this.buffer[i]
+            if (c >= 64 && c <= 126) {
+                return i
+            }
+            if (c < 32 || c > 126) {
+                return -2
+            }
+            i += 1
+        }
+        return if (i >= limit) -2 else -1
+    }
+
+    // the numbers between `from` and `to`, at most three kept and `count` how many there were; an empty one is
+    // `missing`, and `null` where something else stands among them
+    private fn numbers(from: int, to: int, missing: int): ?(int[], int) {
+        let kept = [0, 0, 0]
+        var count = 0
+        var current = 0
+        var digits = false
+        var i = from
+        while (i <= to) {
+            let c = if (i == to) 59 else this.buffer[i]
+            if (c >= 48 && c <= 57) {
+                current = current * 10 + (c - 48)
+                if (current > numberBound()) {
+                    current = numberBound()
+                }
+                digits = true
+            } else if (c == 59) {
+                if (count < 3) {
+                    kept[count] = if (digits) current else missing
+                }
+                count += 1
+                current = 0
+                digits = false
+            } else {
+                return null
+            }
+            i += 1
+        }
+        return (kept, count)
+    }
+
+    // the event of the control sequence with the parameters `from..to` and the final byte at `to`, `null` for one
+    // that stands for none
+    private fn control(from: int, to: int): ?TermEvent {
+        let final = this.buffer[to]
+        if (from < to) {
+            let first = this.buffer[from]
+            if (first == 60 && (final == 77 || final == 109)) {
+                return this.mouse(from + 1, to, final == 109)
+            }
+            if (first >= 60 && first <= 63) {
+                return null
+            }
+        }
+        var n = [0, 0, 0]
+        var count = 0
+        if (from < to) {
+            if (let (kept, many) = this.numbers(from, to, 1)) {
+                n = kept
+                count = many
+            } else {
+                return null
+            }
+        }
+        if (final == 126 && count == 1 && n[0] == 200) {
+            this.pasting = true
+            this.pasted = Bytes.new()
+            return this.paste()
+        }
+        let mods = if (count >= 2) modsOf(n[1]) else KeyMods { }
+        let code: ?KeyCode = if (final == 126 && count == 3 && n[0] == 27) {
+            codeOfScalar(n[2])
+        } else if (final == 117 && count >= 1) {
+            codeOfScalar(n[0])
+        } else {
+            match (final) {
+                65 => KeyCode.Up,
+                66 => KeyCode.Down,
+                67 => KeyCode.Right,
+                68 => KeyCode.Left,
+                70 => KeyCode.End,
+                72 => KeyCode.Home,
+                80 => KeyCode.F(1),
+                81 => KeyCode.F(2),
+                // `ESC[row;columnR` is the terminal's answer about the cursor
+                82 => if (count == 2 && n[0] > 1) null else KeyCode.F(3),
+                83 => KeyCode.F(4),
+                90 => KeyCode.BackTab,
+                126 => if (count >= 1) codeOfTilde(n[0]) else null,
+                _ => null,
+            }
+        }
+        if (let c = code) {
+            return keyOf(c, mods)
+        }
+        return null
+    }
+
+    private fn mouse(from: int, to: int, released: bool): ?TermEvent {
+        // an empty number is none here: -1 marks it
+        var cb = -1
+        var column = -1
+        var row = -1
+        if (let (kept, count) = this.numbers(from, to, -1)) {
+            if (count != 3) {
+                return null
+            }
+            cb = kept[0]
+            column = kept[1]
+            row = kept[2]
+        }
+        if (cb < 0 || column < 0 || row < 0) {
+            return null
+        }
+        let mods = KeyMods { shift = (cb & 4) != 0, alt = (cb & 8) != 0, ctrl = (cb & 16) != 0 }
+        let low = cb & 3
+        let extra = (cb & 128) != 0
+        let button = if (extra) 4 + low else low
+        let kind = if ((cb & 64) != 0) {
+            match (low) {
+                0 => MouseKind.ScrollUp,
+                1 => MouseKind.ScrollDown,
+                _ => MouseKind.Down(4 + low),
+            }
+        } else if (released) {
+            MouseKind.Up(button)
+        } else if (low == 3 && !extra) {
+            MouseKind.Move
+        } else if ((cb & 32) != 0) {
+            MouseKind.Drag(button)
+        } else {
+            MouseKind.Down(button)
+        }
+        return TermEvent.Mouse(MouseEvent { kind = kind, col = column, row = row, mods = mods })
+    }
+
+    // inside a paste every byte is text up to `ESC [ 201 ~`
+    private fn paste(): ?TermEvent {
+        let n = this.buffer.length()
+        let end = [27, 91, 50, 48, 49, 126]
+        while (this.at < n) {
+            var k = 0
+            while (k < 6 && this.at + k < n && this.buffer[this.at + k] == end[k]) {
+                k += 1
+            }
+            if (k == 6) {
+                this.at += 6
+                this.pasting = false
+                let text = string.fromUtf8Lossy(this.pasted)
+                this.pasted = Bytes.new()
+                return TermEvent.Paste(text)
+            }
+            if (k > 0 && this.at + k == n) {
+                return null
+            }
+            this.pasted.push(this.buffer[this.at])
+            this.at += 1
+        }
+        return null
+    }
+
+    // the key of the byte at `i` that begins no sequence, and how many bytes it took: 0 where more are needed,
+    // some without a key where they are no UTF-8
+    private fn plain(i: int, alt: bool): (int, ?KeyEvent) {
+        let b = this.buffer[i]
+        let held = KeyMods { alt = alt }
+        let withCtrl = KeyMods { alt = alt, ctrl = true }
+        if (b == 13 || b == 10) {
+            return (1, KeyEvent { code = KeyCode.Enter, mods = held })
+        }
+        if (b == 9) {
+            return (1, KeyEvent { code = KeyCode.Tab, mods = held })
+        }
+        if (b == 127 || b == 8) {
+            return (1, KeyEvent { code = KeyCode.Backspace, mods = held })
+        }
+        if (b == 0) {
+            return (1, KeyEvent { code = KeyCode.Char(' '), mods = withCtrl })
+        }
+        if (b <= 26) {
+            return (1, KeyEvent { code = KeyCode.Char((96 + b) as char), mods = withCtrl })
+        }
+        if (b >= 28 && b <= 31) {
+            return (1, KeyEvent { code = KeyCode.Char((64 + b) as char), mods = withCtrl })
+        }
+        if (b >= 32 && b < 127) {
+            return (1, KeyEvent { code = KeyCode.Char(b as char), mods = held })
+        }
+        let (used, scalar) = this.utf8(i)
+        if (scalar < 0) {
+            return (used, null)
+        }
+        return (used, KeyEvent { code = KeyCode.Char(scalar as char), mods = held })
+    }
+
+    // how many bytes the character at `i` takes and its scalar value; -1 for bytes that are none
+    private fn utf8(i: int): (int, int) {
+        let first = this.buffer[i]
+        let need = if (first >= 194 && first <= 223) 2
+            else if (first >= 224 && first <= 239) 3 else if (first >= 240 && first <= 244) 4 else 0
+        if (need == 0) {
+            return (1, -1)
+        }
+        let have = this.buffer.length() - i
+        var value = first & (127 >> need)
+        var k = 1
+        while (k < need) {
+            if (k >= have) {
+                return (0, -1)
+            }
+            let b = this.buffer[i + k]
+            if ((b & 192) != 128) {
+                return (k, -1)
+            }
+            value = (value << 6) | (b & 63)
+            k += 1
+        }
+        let short = (need == 3 && value < 2048) || (need == 4 && value < 65536)
+        if (short || !isScalar(value)) {
+            return (need, -1)
+        }
+        return (need, value)
+    }
+}
+
+private fn isScalar(v: int): bool = v >= 0 && v <= 1114111 && (v < 55296 || v > 57343)
+
+private fn modsOf(m: int): KeyMods {
+    if (m <= 1) {
+        return KeyMods { }
+    }
+    let bits = m - 1
+    return KeyMods {
+        shift = (bits & 1) != 0,
+        alt = (bits & 2) != 0,
+        ctrl = (bits & 4) != 0,
+        super = (bits & 8) != 0,
+    }
+}
+
+private fn ss3(final: int): ?KeyCode = match (final) {
+    65 => KeyCode.Up,
+    66 => KeyCode.Down,
+    67 => KeyCode.Right,
+    68 => KeyCode.Left,
+    70 => KeyCode.End,
+    72 => KeyCode.Home,
+    80 => KeyCode.F(1),
+    81 => KeyCode.F(2),
+    82 => KeyCode.F(3),
+    83 => KeyCode.F(4),
+    _ => null,
+}
+
+private fn codeOfTilde(n: int): ?KeyCode = match (n) {
+    1 => KeyCode.Home,
+    2 => KeyCode.Insert,
+    3 => KeyCode.Delete,
+    4 => KeyCode.End,
+    5 => KeyCode.PageUp,
+    6 => KeyCode.PageDown,
+    7 => KeyCode.Home,
+    8 => KeyCode.End,
+    11 => KeyCode.F(1),
+    12 => KeyCode.F(2),
+    13 => KeyCode.F(3),
+    14 => KeyCode.F(4),
+    15 => KeyCode.F(5),
+    17 => KeyCode.F(6),
+    18 => KeyCode.F(7),
+    19 => KeyCode.F(8),
+    20 => KeyCode.F(9),
+    21 => KeyCode.F(10),
+    23 => KeyCode.F(11),
+    24 => KeyCode.F(12),
+    _ => null,
+}
+
+private fn codeOfScalar(v: int): ?KeyCode {
+    if (v == 8 || v == 127) {
+        return KeyCode.Backspace
+    }
+    if (v == 9) {
+        return KeyCode.Tab
+    }
+    if (v == 13) {
+        return KeyCode.Enter
+    }
+    if (v == 27) {
+        return KeyCode.Esc
+    }
+    return if (isScalar(v)) KeyCode.Char(v as char) else null
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session in raw mode.
+// ---------------------------------------------------------------------------------------------
+
+/// The terminal in raw mode, from `enter` to `close`: keys, the mouse, pastes and changes of size, read as
+/// events. Every end of the run restores the terminal, and a host that gives it closes its instance.
+class TermSession :: Closeable {
+    // which session of the run this is: a number the run no longer holds is a closed session
+    number: int,
+    var closed: bool = false,
+    var ended: bool = false,
+    decoder: TermDecoder = TermDecoder.new(),
+    chunk: Bytes = Bytes.zeroed(256),
+    var escapeSince: ?Monotonic = null,
+
+    /// Switches the standard input into raw mode, with bracketed paste on. `IoError` `Unsupported` where it is
+    /// no terminal or the host has not given it, `AlreadyExists` while another session is open.
+    static fn enter(): TermSession throws IoError {
+        let n = termEnter()
+        if (n < 0) {
+            throw failed(n, "entering raw mode")
+        }
+        return TermSession { number = n }
+    }
+
+    /// Reports the mouse as events, until `disableMouse` or the end.
+    fn enableMouse() {
+        if (!this.closed) {
+            termMouse(1, this.number)
+        }
+    }
+
+    fn disableMouse() {
+        if (!this.closed) {
+            termMouse(0, this.number)
+        }
+    }
+
+    /// The next event, waiting at most `timeout`: `null` only once that time is over, `.Eof` at the end of the
+    /// input. A duration of zero asks without waiting. Other tasks run meanwhile; a cancel throws `Cancelled`.
+    /// What a read did not give, the next one does.
+    fn readEvent(timeout: ?Duration = null): ?TermEvent throws [IoError, Cancelled] {
+        if (this.closed) {
+            throw closedError()
+        }
+        let start = Monotonic.now()
+        // the others run, and a cancelled task ends here, before a byte is taken
+        sleep(Duration.ofMillis(0))
+        loop {
+            if (let event = this.decoder.nextEvent()) {
+                return event
+            }
+            let resized = termResize(this.number)
+            if (resized >= 0) {
+                return TermEvent.Resize(resized >> 16, resized & 0xFFFF)
+            }
+            let n = if (this.ended) -1 else termRead(this.number, this.chunk)
+            if (n > 0) {
+                this.decoder.feed(this.chunk[0..n])
+                this.escapeSince = null
+                if (let event = this.decoder.nextEvent()) {
+                    return event
+                }
+            } else if (n == -1) {
+                this.ended = true
+                if (let event = this.decoder.flushTimeout()) {
+                    return event
+                }
+                return TermEvent.Eof
+            } else if (n < 0) {
+                throw failed(n, "reading the terminal")
+            }
+            // ESC alone is the key once nothing has followed it for 25 ms
+            var wait = 10000000
+            if (this.decoder.__waitsOnEscape()) {
+                if (let since = this.escapeSince) {
+                    let left = 25000000 - since.elapsed().nanos()
+                    if (left <= 0) {
+                        this.escapeSince = null
+                        if (let event = this.decoder.flushTimeout()) {
+                            return event
+                        }
+                    } else if (left < wait) {
+                        wait = left
+                    }
+                } else {
+                    this.escapeSince = Monotonic.now()
+                }
+            } else {
+                this.escapeSince = null
+            }
+            if (let limit = timeout) {
+                let left = limit.nanos() - start.elapsed().nanos()
+                if (left <= 0) {
+                    return null
+                }
+                if (left < wait) {
+                    wait = left
+                }
+            }
+            // more may stand ready
+            if (n <= 0) {
+                sleep(Duration.ofNanos(wait))
+            }
+        }
+    }
+
+    /// The events until the end of the input: `for (event in term.events())`.
+    fn events(): TermEvents = TermEvents { session = this }
+
+    /// Restores the terminal; a second `close` does nothing.
+    fn close() {
+        if (!this.closed) {
+            this.closed = true
+            termLeave(this.number)
+        }
+    }
+}
+
+/// The events of a session, from `events`.
+class TermEvents :: Iterator {
+    type Item = TermEvent
+    session: TermSession
+
+    fn next(): ?TermEvent throws [IoError, Cancelled] {
+        if (let event = this.session.readEvent()) {
+            return if (event == TermEvent.Eof) null else event
+        }
+        return null
+    }
+}
+
+private fn closedError(): IoError =
+    IoError { kind = IoErrorKind.Closed, detail = "the terminal session is closed" }
+
+// the codes the VM marks: what the host kept, what is no terminal, a second session
+private fn failed(n: int, doing: string): IoError {
+    let error = __ioFailure(n, null, doing)
+    let mark = (-n) & 0xFFFFFFFF
+    let said = if (mark == 4245) {
+        "the host has not given the terminal"
+    } else if (mark == 4246) {
+        "the standard input is no terminal"
+    } else if (mark == 4247) {
+        "another terminal session is open"
+    } else if (mark == 4248) {
+        "the terminal session is closed"
+    } else {
+        doing
+    }
+    return IoError { kind = error.kind, detail = said }
+}

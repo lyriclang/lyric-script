@@ -1,0 +1,175 @@
+// The terminal behind `std.term` (S10h; 12 rule 52): which run holds raw mode, and the natives.
+//
+// The questions go to Lyric 5's `std.term`. Raw mode, the bytes and the size's changes go through
+// the runtime's symbols, since Lyric 5's `TermSession` gives out no bytes: the port to Lyric 5.2
+// has to look at them.
+import std.collections { List };
+import std.ffi { Ptr };
+import std.io { flush };
+import std.term { StdStream, colorsEnabled, isTerminal, size };
+
+extern "C" fn rawEnter(): int = "lyr_term_raw_enter";
+extern "C" fn rawLeave(): void = "lyr_term_raw_leave";
+extern "C" fn setVtMode(bit: int, on: int): void = "lyr_term_set_vt_mode";
+extern "C" fn readBytes(buf: Ptr<uint64>, timeoutMs: int): int = "lyr_term_read_bytes";
+extern "C" fn pollResize(): int = "lyr_term_poll_resize";
+
+/// The terminal as one run holds it. Raw mode is the process's, so a run switches off only what it
+/// switched on: `number` is the session it gave last, `open` while that one holds the terminal.
+pub class TermHold {
+    // whether the run may switch raw mode on: the command line's may, a host's where it says so
+    pub given: bool = false,
+    // a command line's run: the end of its top level is the script's, and its halts are its own
+    // slices, which keep the terminal
+    pub script: bool = false,
+    var number: int = 0,
+    var open: bool = false,
+    var halted: bool = false,
+    var mouse: bool = false,
+    // the size the session was told last
+    var seen: int = -1,
+}
+
+// what `std.term` reads out of the codes of its own
+let notGiven: int = -((15 << 32) | 4245);
+let noTerminal: int = -((15 << 32) | 4246);
+let sessionOpen: int = -((3 << 32) | 4247);
+let closed: int = -((14 << 32) | 4248);
+
+/// Whether the standard stream `stream` (0, 1, 2) is a terminal.
+pub fn termIsTerminal(stream: int): bool {
+    return isTerminal(
+        if (stream == 0) StdStream.Stdin
+            else if (stream == 1) StdStream.Stdout else StdStream.Stderr
+    );
+}
+
+/// The columns and rows as `columns << 16 | rows`; -1 where the output is no terminal.
+pub fn termSize(): int {
+    if (let (columns, rows) = size()) {
+        return (columns << 16) | (rows & 0xFFFF);
+    }
+    return -1;
+}
+
+pub fn termColors(): bool {
+    return colorsEnabled();
+}
+
+/// Raw mode with bracketed paste, for the run of `hold`: the session's number, or why not.
+pub fn termEnter(hold: TermHold): int {
+    if (!hold.given) {
+        return notGiven;
+    }
+    if (hold.open) {
+        return sessionOpen;
+    }
+    let n = switchOn();
+    if (n < 0) {
+        return n;
+    }
+    hold.number += 1;
+    hold.open = true;
+    hold.halted = false;
+    hold.mouse = false;
+    hold.seen = termSize();
+    return hold.number;
+}
+
+fn switchOn(): int {
+    flush();
+    let n = rawEnter();
+    if (n < 0) {
+        let kind = (-n) >> 32;
+        return if (kind == 3) sessionOpen else if (kind == 15) noTerminal else n;
+    }
+    setVtMode(1, 1);
+    return 0;
+}
+
+fn holds(hold: TermHold, session: int): bool {
+    return hold.open && hold.number == session;
+}
+
+/// Mouse events on or off.
+pub fn termMouse(hold: TermHold, on: bool, session: int): void {
+    if (!holds(hold, session)) {
+        return;
+    }
+    hold.mouse = on;
+    if (!hold.halted) {
+        setVtMode(2, if (on) 1 else 0);
+    }
+}
+
+/// Into `into` what stands ready, without a wait: how many bytes, 0 for none, -1 at the end of the
+/// input, below it a failure.
+pub fn termRead(hold: TermHold, session: int, into: List<uint8>): int {
+    if (!holds(hold, session)) {
+        return closed;
+    }
+    // the runtime takes a Lyric array: a header it does not read, the length, the bytes from the
+    // third word on (`LyrArr`), here in an array of words, whose first byte is each word's lowest
+    let block = [0u64] * (2 + 32);
+    block[1] = 256u64;
+    let n = readBytes(block.asPtr(), 0);
+    var k = 0;
+    while (k < n && k < into.length()) {
+        into[k] = ((block[2 + k / 8] >> (8 * (k % 8))) & 255u64) as uint8;
+        k += 1;
+    }
+    return n;
+}
+
+/// The new size as `termSize` gives it, where it changed since the last call; else -1.
+pub fn termResize(hold: TermHold, session: int): int {
+    if (!holds(hold, session)) {
+        return -1;
+    }
+    // the runtime tells a change twice where the console said it and the size shows it
+    let now = pollResize();
+    if (now < 0 || now == hold.seen) {
+        return -1;
+    }
+    hold.seen = now;
+    return now;
+}
+
+/// Closes the session `session`, where it is the one that holds the terminal.
+pub fn termLeave(hold: TermHold, session: int): void {
+    if (holds(hold, session)) {
+        termEnd(hold);
+    }
+}
+
+/// The run ends, or its session: the terminal is as before.
+pub fn termEnd(hold: TermHold): void {
+    if (hold.open && !hold.halted) {
+        flush();
+        rawLeave();
+    }
+    hold.open = false;
+    hold.halted = false;
+}
+
+/// The budget halted the run: the terminal is as before until `termGoOn`.
+pub fn termHalt(hold: TermHold): void {
+    if (hold.open && !hold.halted) {
+        flush();
+        rawLeave();
+        hold.halted = true;
+    }
+}
+
+/// The run goes on: what was on is on again; where that fails the session is closed.
+pub fn termGoOn(hold: TermHold): void {
+    if (!hold.open || !hold.halted) {
+        return;
+    }
+    hold.halted = false;
+    if (switchOn() < 0) {
+        hold.open = false;
+    } else if (hold.mouse) {
+        setVtMode(2, 1);
+    }
+}

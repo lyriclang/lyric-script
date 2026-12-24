@@ -211,6 +211,20 @@ import lyric_script.vm.net {
     scopeRefusal,
 };
 import lyric_script.vm.native { NativeFn, nativeCancels, nativeOf };
+import lyric_script.vm.term {
+    TermHold,
+    termColors,
+    termEnd,
+    termEnter,
+    termGoOn,
+    termHalt,
+    termIsTerminal,
+    termLeave,
+    termMouse,
+    termRead,
+    termResize,
+    termSize,
+};
 
 /// How a run ended.
 pub enum Outcome {
@@ -615,6 +629,8 @@ class RunShared {
     var scopes: ?string[] = null,
     // the run's sockets and the scopes of `net` (S10f)
     var net: NetState = NetState { },
+    // raw mode, where this run switched it on (S10h)
+    var term: TermHold = TermHold { },
     // the functions of the host's modules with their implementations, as `call.n host` numbers them
     // (S8f2)
     var hosts: HostCall[] = [],
@@ -1082,6 +1098,7 @@ pub class Instance {
         shared.pendingNatives = 0;
         closeResources(shared);
         netCloseAll(shared.net);
+        termEnd(shared.term);
         for (f in this.feeds) {
             f.close();
         }
@@ -1093,6 +1110,7 @@ pub class Instance {
     /// no call after.
     pub mut fn close(): void {
         netCloseAll(this.shared.net);
+        termEnd(this.shared.term);
         for (f in this.feeds) {
             f.close();
         }
@@ -1548,6 +1566,7 @@ pub class Instance {
         };
         if (this.at == InstancePhase.Ended) {
             netCloseAll(this.shared.net);
+            termEnd(this.shared.term);
             for (f in this.feeds) {
                 f.close();
             }
@@ -2184,12 +2203,15 @@ pub fn instanceOf(
     scopes: ?string[] = null,
     hosts: HostCall[] = [],
     seed: ?int = null,
-    net: ?string[] = null
+    net: ?string[] = null,
+    terminal: bool = false,
+    script: bool = false
 ): Instance {
     let feeds = List<Channel<Signal>>.new();
     let shared = newShared(module, -1, argv, feeds);
     shared.scopes = scopes;
     shared.net = netStateOf(net);
+    shared.term = TermHold { given = terminal, script = script };
     shared.hosts = hosts;
     shared.seed = seed;
     shared.serial = serials.addAndFetch(1);
@@ -2610,8 +2632,30 @@ fn closeResources(shared: RunShared): void {
 }
 
 /// The scheduler (07 N8, 11 Co): one task at a time, each until it ends or waits, until the first
-/// task of the call ends, the budget ends, or the script calls `exit`.
+/// task of the call ends, the budget ends, or the script calls `exit`. Every run and call comes
+/// through here, so here its end restores the terminal (12 rule 52).
 fn schedule(shared: RunShared): Outcome {
+    termGoOn(shared.term);
+    let out = turns(shared);
+    match (out) {
+        .Switch => { }
+        .Suspended => {
+            if (!shared.term.script) {
+                termHalt(shared.term);
+            }
+        }
+        .Panic(_) | .Error(_) | .Exit(_) => termEnd(shared.term),
+        // a host's call that ends well keeps the session for the next
+        _ => {
+            if (shared.term.script) {
+                termEnd(shared.term);
+            }
+        }
+    }
+    return out;
+}
+
+fn turns(shared: RunShared): Outcome {
     let module = shared.module;
     while (true) {
         // S6d3: the timers whose time came wake behind the ready tasks; with none ready, the run
@@ -3439,6 +3483,12 @@ fn callNative(
             return reflected(which, s, r, x, y, shared);
         }
         .NetSocket => r[y] = ScriptSocket { },
+        .TermIsTerminal | .TermSize | .TermColors | .TermEnter => {
+            return termNative(which, s, r, x, y, shared);
+        }
+        .TermLeave | .TermMouse | .TermRead | .TermResize => {
+            return termNative(which, s, r, x, y, shared);
+        }
         .NetClose | .NetShutdown | .NetNoDelay | .NetAddress | .NetParse => {
             return netNative(which, s, r, x, y, shared);
         }
@@ -8019,6 +8069,42 @@ fn netNative(
             return bytesFault("LYS-RT0007", "an address's parts are no list");
         }
         s[x] = netAddress(socket, s[x] != 0 as uint64, holder) as uint64;
+    }
+    return null;
+}
+
+/// The natives of `std.term` (S10h): none waits.
+fn termNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (!charge(shared, 1)) {
+        return null;
+    }
+    if (which == NativeFn.TermIsTerminal) {
+        s[x] = (if (termIsTerminal(s[x] as int)) 1 else 0) as uint64;
+    } else if (which == NativeFn.TermSize) {
+        s[x] = termSize() as uint64;
+    } else if (which == NativeFn.TermColors) {
+        s[x] = (if (termColors()) 1 else 0) as uint64;
+    } else if (which == NativeFn.TermEnter) {
+        s[x] = termEnter(shared.term) as uint64;
+    } else if (which == NativeFn.TermLeave) {
+        termLeave(shared.term, s[x] as int);
+    } else if (which == NativeFn.TermMouse) {
+        termMouse(shared.term, s[x] != 0 as uint64, s[x + 1] as int);
+    } else if (which == NativeFn.TermResize) {
+        s[x] = termResize(shared.term, s[x] as int) as uint64;
+    } else {
+        let into = r[y];
+        if (!(into is ScriptBytes)) {
+            return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+        }
+        s[x] = termRead(shared.term, s[x] as int, into.data) as uint64;
     }
     return null;
 }

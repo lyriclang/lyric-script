@@ -497,6 +497,12 @@ let maxCopyRounds: int = 8;
 
 let maxCopyNesting: int = 4;
 
+/// How many parts — literals, lists, names — an attribute's constants may have, and how many `let`s
+/// one may go through (S10d; `LYS-SEM0066`).
+let maxConstantParts: int = 10000;
+
+let maxConstantChain: int = 100;
+
 /// The interfaces the compiler synthesizes beside `Equatable` — `Clone`, `Default` — and the
 /// functions it made for them, by "clone:" or "default:" and the type (S7c6c1): one field of the
 /// checker, whose Debug form Lyric 5 nests a level deeper for each field it has.
@@ -731,6 +737,9 @@ class Checker {
     // an attribute's argument may name, by key
     var attributes: Map<string, DataAttribute[]> = Map<string, DataAttribute[]>.new(),
     var constants: Map<string, ConstDecl> = Map<string, ConstDecl>.new(),
+    // the functions by where they stand, and the parts of the attribute under way
+    var fnAt: Map<string, int> = Map<string, int>.new(),
+    var constantParts: int = 0,
     // while a generic block's conformances are checked: its parameters (05 §13 rule 3)
     var blockCond: TypeParamInfo[] = [],
     // the entries of the built-in types that have methods or conformances, by name
@@ -6753,6 +6762,13 @@ class Checker {
     /// structs with a target marker of std.reflect.
     mut fn checkDataAttributes(module: Module): void {
         this.noteConstants(module);
+        var k = 0;
+        for (decl in this.fnDecls) {
+            if (decl != null) {
+                this.fnAt.insert(f"{decl.span.file}:{decl.span.start}", k);
+            }
+            k += 1;
+        }
         let saved = this.ctx;
         let savedMod = this.mod;
         this.ctx = FnCtx.new(-1, Ty.Void, false, false);
@@ -6786,17 +6802,7 @@ class Checker {
         if (f.attributes.length() == 0) {
             return;
         }
-        var index = -1;
-        var k = 0;
-        while (k < this.functions.length()) {
-            if (let decl = this.fnDecls[k]) {
-                if (decl.span.file == f.span.file && decl.span.start == f.span.start) {
-                    index = k;
-                    break;
-                }
-            }
-            k += 1;
-        }
+        let index = this.fnAt.get(f"{f.span.file}:{f.span.start}") ?? -1;
         let at = Decorated {
             site = AttrSite.Function,
             key = f"fn:{index}",
@@ -6830,11 +6836,7 @@ class Checker {
             seen.insert(f.name);
             this.attributesOf(
                 f.attributes,
-                Decorated {
-                    site = AttrSite.Field,
-                    key = f"field:{index}:{k}",
-                    generic = generic,
-                }
+                Decorated { site = AttrSite.Field, key = f"field:{index}:{k}", generic = generic }
             );
             k += 1;
         }
@@ -7220,9 +7222,11 @@ class Checker {
                 }
             }
             if (required.length() != 1 || a.args.length() != 1) {
+                let but = if (required.length() != 1) f"'{info.name}' has {required.length()}"
+                    else f"{a.args.length()} stand here";
                 this.error(
                     "LYS-SEM0094",
-                    f"'@{a.name}(…)' gives one value to the one field without a default, and '{info.name}' has {required.length()}: write '@{a.name} {{ field = value }}'",
+                    f"'@{a.name}(…)' gives one value to the one field without a default, and {but}: write '@{a.name} {{ field = value }}'",
                     a.span
                 );
                 return null;
@@ -7231,6 +7235,7 @@ class Checker {
         }
         this.mayBuild(i, a.span);
         let before = this.errors.length();
+        this.constantParts = 0;
         let values = this.fieldValues(info.name, info.fields, fields, a.span, true);
         if (this.errors.length() > before) {
             return null;
@@ -7282,6 +7287,15 @@ class Checker {
     /// A constant (09 At; S10d): nothing runs to give it, so no call and no literal protocol. A
     /// `let`'s value is put in its place.
     mut fn constant(x: Expr, expected: ?Ty, chain: List<string>, via: ?(string, Span)): TExpr {
+        // a `let` stands for its value, so a few lines of them could say a value of any size
+        this.constantParts += 1;
+        if (this.constantParts > maxConstantParts || chain.length() > maxConstantChain) {
+            return this.noConstant(
+                f"it is too large: at most {maxConstantParts} parts, through at most {maxConstantChain} `let`s",
+                spanOf(x),
+                via
+            );
+        }
         var target = expected;
         if (expected != null) {
             match (expected) {
@@ -7366,6 +7380,11 @@ class Checker {
                         if (this.globalIndex.containsKey(key)) {
                             this.maySee(key, name, module, at);
                             return this.namedConstant(key, name, at, chain, via);
+                        }
+                        // nothing of the name in the module is the name's own error
+                        let v = this.expr(x, expected);
+                        if (isUnknown(v)) {
+                            return v;
                         }
                     }
                 }
@@ -7476,8 +7495,7 @@ class Checker {
             parts.push(v);
             k += 1;
         }
-        let shape = wanted
-            ?? TupleTy { elements = types.toArray(), labels = labels.toArray() };
+        let shape = wanted ?? TupleTy { elements = types.toArray(), labels = labels.toArray() };
         return TExpr.Tuple(parts.toArray(), Ty.Tuple(shape));
     }
 
@@ -11391,6 +11409,10 @@ class Checker {
         let out = List<TStmt>.new();
         var k = 0;
         while (k < stmts.length()) {
+            // the script's code: each statement of it its module's
+            if (this.atTop()) {
+                this.mod = fileModule(stmtSpan(stmts[k]).file);
+            }
             // a `defer` or a `using`: the rest of the scope is its region (06 §5 rule 2, §7)
             match (stmts[k]) {
                 .Defer(body, at) => {
@@ -11526,10 +11548,6 @@ class Checker {
     // --- statements ------------------------------------------------------------------------------
 
     mut fn stmt(s: Stmt): TStmt {
-        // the script's code: each statement of it its module's
-        if (this.atTop()) {
-            this.mod = fileModule(stmtSpan(s).file);
-        }
         let out = this.numbered(s);
         // nothing follows a statement that never comes out: it adds nothing to what is assigned
         if (leaves(out)) {

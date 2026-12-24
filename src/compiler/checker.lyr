@@ -74,6 +74,7 @@ import lyric_script.compiler.typed {
     GlobalInfo,
     InitFn,
     MigrateFn,
+    DataAttribute,
     ListOp,
     Native,
     ParamInfo,
@@ -208,7 +209,7 @@ fn checkModule(
         text = parsed.text,
     };
     c.source = parsed.text;
-    c.checkAttributes(module);
+    c.checkHostItems(module);
     c.declare(module);
     if (entry.shown) {
         c.showAt = lastExprStart(parsed);
@@ -217,6 +218,7 @@ fn checkModule(
         c.bindStdNames(imported);
     }
     c.checkMain(module);
+    c.checkDataAttributes(module);
     c.checkImports();
     c.checkBodies();
     c.checkMigrates();
@@ -231,6 +233,40 @@ fn checkModule(
         warnings = c.warnings.toArray(),
     };
 }
+
+/// A top-level `let` as an attribute's argument reads it (S10d): its value and its module.
+struct ConstDecl {
+    value: Expr,
+    mod: int,
+}
+
+/// The declaration an attribute stands before (09 At; S10d).
+enum AttrSite {
+    Function,
+    Type,
+    Interface,
+    Method,
+    Field,
+    Variant,
+}
+
+/// A declaration and its attributes: the key its data attributes are kept by, and whether it is
+/// generic or part of a generic one.
+struct Decorated {
+    site: AttrSite,
+    key: string,
+    generic: bool,
+}
+
+/// The target markers of std.reflect (S10d).
+let targetMarkers: string[] = [
+    "OnFunction",
+    "OnType",
+    "OnInterface",
+    "OnField",
+    "OnVariant",
+    "OnAny",
+];
 
 /// A clause's head: the test it makes of the error, the types it takes (none for every error),
 /// the statement that binds the error.
@@ -691,6 +727,10 @@ class Checker {
     // S9e: the functions that are `@Migrate` hooks, by index, and what `checkMigrates` made of them
     hooks: List<int>,
     migrates: List<MigrateFn>,
+    // S10d: the data attributes by declaration (`Program.attributes`), and the top-level `let`s
+    // an attribute's argument may name, by key
+    var attributes: Map<string, DataAttribute[]> = Map<string, DataAttribute[]>.new(),
+    var constants: Map<string, ConstDecl> = Map<string, ConstDecl>.new(),
     // while a generic block's conformances are checked: its parameters (05 §13 rule 3)
     var blockCond: TypeParamInfo[] = [],
     // the entries of the built-in types that have methods or conformances, by name
@@ -756,6 +796,7 @@ class Checker {
             ownMods = this.ownMods(),
             fieldInits = this.fieldInits.toArray(),
             migrates = this.migrates.toArray(),
+            attributes = this.attributes,
         };
     }
 
@@ -779,7 +820,8 @@ class Checker {
     mut fn isHook(f: FnDecl): bool {
         for (a in f.attributes) {
             if (a.name == "Migrate") {
-                return this.ownMods().contains(fileModule(f.span.file));
+                return this.ownMods().contains(fileModule(f.span.file))
+                    && this.attributeStruct("Migrate", f.span) == null;
             }
         }
         return false;
@@ -1795,14 +1837,26 @@ class Checker {
                                 this.keepPrivate(a.name, a.isPub, a.isInternal);
                             }
                         }
-                        .Fn(f) => {
-                            if (!this.isHook(f)) {
-                                this.keepPrivate(f.name, f.isPub, f.isInternal);
-                            }
-                        }
+                        .Fn(_) => { }
                         .Import(im) => this.bindImport(im),
                     }
                 }
+                .Stmt(_) => { }
+            }
+        }
+        // the functions kept to their module or package, once every type's name stands: whether
+        // `@Migrate` makes a hook of one asks what `Migrate` names (S10d)
+        for (item in module.items) {
+            this.mod = itemFile(item);
+            match (item) {
+                .Decl(d) => match (d) {
+                    .Fn(f) => {
+                        if (!this.isHook(f)) {
+                            this.keepPrivate(f.name, f.isPub, f.isInternal);
+                        }
+                    }
+                    _ => { }
+                },
                 .Stmt(_) => { }
             }
         }
@@ -6687,36 +6741,138 @@ class Checker {
         }
     }
 
-    /// The attributes of the program's declarations (09 At; S8f1): a closed list the compiler knows
-    /// (kind 2), each at most once on a declaration; its arguments compile-time values.
-    /// `@Requires` belongs to a module of the host (S8f2) — none is loaded yet.
-    mut fn checkAttributes(module: Module): void {
+    /// What a module of the host may hold, item by item.
+    mut fn checkHostItems(module: Module): void {
         for (item in module.items) {
-            match (item) {
-                .Decl(.Fn(f)) => this.attributesOf(f.attributes, this.inHost(f.span), f),
-                .Decl(.Type(t)) => {
-                    this.attributesOf(t.attributes, false);
-                    // a method of a handle of the host may ask for a right (S8f3a)
-                    for (m in t.methods) {
-                        this.attributesOf(m.attributes, this.inHost(m.span));
-                    }
-                }
-                .Decl(.Enum(e)) => this.attributesOf(e.attributes, false),
-                .Decl(.Interface(i)) => {
-                    this.attributesOf(i.attributes, false);
-                    for (m in i.members) {
-                        this.attributesOf(m.attributes, false);
-                    }
-                }
-                .Decl(.Extend(x)) => {
-                    for (m in x.methods) {
-                        this.attributesOf(m.attributes, false);
-                    }
-                }
-                _ => { }
-            }
             this.hostItem(item);
         }
+    }
+
+    /// The attributes of the program's declarations (09 At; S8f1, S10d), once every type, its
+    /// conformances and the globals are known: the compiler's closed list, and data attributes,
+    /// structs with a target marker of std.reflect.
+    mut fn checkDataAttributes(module: Module): void {
+        this.noteConstants(module);
+        let saved = this.ctx;
+        let savedMod = this.mod;
+        this.ctx = FnCtx.new(-1, Ty.Void, false, false);
+        for (item in module.items) {
+            this.mod = itemFile(item);
+            match (item) {
+                .Decl(.Fn(f)) => this.functionAttributes(f),
+                .Decl(.Type(t)) => this.typeAttributes(t),
+                .Decl(.Enum(e)) => this.enumAttributes(e),
+                .Decl(.Interface(i)) => {
+                    let index = this.typeIndex.get(this.q(i.name)) ?? -1;
+                    this.attributesOf(
+                        i.attributes,
+                        Decorated {
+                            site = AttrSite.Interface,
+                            key = f"type:{index}",
+                            generic = i.typeParams.length() > 0,
+                        }
+                    );
+                    this.methodAttributes(i.members, false);
+                }
+                .Decl(.Extend(x)) => this.methodAttributes(x.methods, false),
+                _ => { }
+            }
+        }
+        this.ctx = saved;
+        this.mod = savedMod;
+    }
+
+    mut fn functionAttributes(f: FnDecl): void {
+        if (f.attributes.length() == 0) {
+            return;
+        }
+        var index = -1;
+        var k = 0;
+        while (k < this.functions.length()) {
+            if (let decl = this.fnDecls[k]) {
+                if (decl.span.file == f.span.file && decl.span.start == f.span.start) {
+                    index = k;
+                    break;
+                }
+            }
+            k += 1;
+        }
+        let at = Decorated {
+            site = AttrSite.Function,
+            key = f"fn:{index}",
+            generic = f.typeParams.length() > 0,
+        };
+        this.attributesOf(f.attributes, at, this.inHost(f.span), f);
+    }
+
+    /// A method's attributes; a method of a handle of the host may ask for a right (S8f3a).
+    mut fn methodAttributes(methods: FnDecl[], ofType: bool): void {
+        let at = Decorated { site = AttrSite.Method, key = "", generic = false };
+        for (m in methods) {
+            this.attributesOf(m.attributes, at, ofType && this.inHost(m.span));
+        }
+    }
+
+    mut fn typeAttributes(t: TypeDecl): void {
+        let index = this.typeIndex.get(this.q(t.name)) ?? -1;
+        let generic = t.typeParams.length() > 0;
+        this.attributesOf(
+            t.attributes,
+            Decorated { site = AttrSite.Type, key = f"type:{index}", generic = generic }
+        );
+        var k = 0;
+        let seen = Set<string>.new();
+        for (f in t.fields) {
+            // a second field of a name is none of the type's (`LYS-SEM0121`)
+            if (seen.contains(f.name)) {
+                continue;
+            }
+            seen.insert(f.name);
+            this.attributesOf(
+                f.attributes,
+                Decorated {
+                    site = AttrSite.Field,
+                    key = f"field:{index}:{k}",
+                    generic = generic,
+                }
+            );
+            k += 1;
+        }
+        this.methodAttributes(t.methods, true);
+    }
+
+    mut fn enumAttributes(e: EnumDecl): void {
+        let index = this.typeIndex.get(this.q(e.name)) ?? -1;
+        let generic = e.typeParams.length() > 0;
+        this.attributesOf(
+            e.attributes,
+            Decorated { site = AttrSite.Type, key = f"type:{index}", generic = generic }
+        );
+        var v = 0;
+        for (variant in e.variants) {
+            this.attributesOf(
+                variant.attributes,
+                Decorated {
+                    site = AttrSite.Variant,
+                    key = f"variant:{index}:{v}",
+                    generic = generic,
+                }
+            );
+            var k = 0;
+            for (f in variant.fields) {
+                this.attributesOf(
+                    f.attributes,
+                    Decorated {
+                        site = AttrSite.Field,
+                        key = f"payload:{index}:{v}:{k}",
+                        generic = generic,
+                    }
+                );
+                k += 1;
+            }
+            v += 1;
+        }
+        this.methodAttributes(e.methods, false);
     }
 
     /// Whether `at` lies in a module of the host (S8f2).
@@ -6884,42 +7040,41 @@ class Checker {
         return keyed && t.args[1] != Ty.Void && this.crossesBoundary(t.args[1]);
     }
 
-    /// `top` is the declaration where the attribute stands on a top-level function, `null` on any
-    /// other declaration.
-    mut fn attributesOf(attrs: Attribute[], host: bool, top: ?FnDecl = null): void {
+    /// The attributes of one declaration: a name that a struct in scope has is data, any other
+    /// one of the compiler's closed list; each stands once. `top` is the declaration where they
+    /// stand on a top-level function.
+    mut fn attributesOf(
+        attrs: Attribute[],
+        decorated: Decorated,
+        host: bool = false,
+        top: ?FnDecl = null
+    ): void {
         let seen = Set<string>.new();
+        let data = List<DataAttribute>.new();
         for (a in attrs) {
-            if (seen.contains(a.name)) {
+            // the list's names in a module of the host are the compiler's: the loader reads the
+            // rights there before any type is known
+            let listed = a.name == "Requires" || a.name == "Migrate";
+            var found: ?int = null;
+            if (!listed) {
+                found = this.typeInScope(a.name, a.span);
+            } else if (!this.inHost(a.span)) {
+                found = this.attributeStruct(a.name, a.span);
+            }
+            let one = if (found != null) f"type {found}" else a.name;
+            if (seen.contains(one)) {
                 this.error("LYS-SEM0068", f"'@{a.name}' stands twice on one declaration", a.span);
                 continue;
             }
-            seen.insert(a.name);
-            match (a.name) {
-                "Requires" => {
-                    // the arguments of an attribute the list names; one it does not is refused once, below
-                    for (x in a.args) {
-                        if (!isConstantArg(x)) {
-                            this.error(
-                                "LYS-SEM0066",
-                                f"an argument of '@{a.name}' is no compile-time value: a literal or a variant without a payload",
-                                a.span
-                            );
-                        }
-                    }
-                    if (!host) {
-                        this.error(
-                            "LYS-SEM0065",
-                            "'@Requires' stands only in a module of the host, which names the rights its functions ask for",
-                            a.span
-                        );
-                    } else if (a.args.length() != 1 || rightNamed(a.args[0]) == null) {
-                        this.error(
-                            "LYS-SEM0931",
-                            "'@Requires' names one right, a string of lowercase letters, digits and '-': @Requires(\"saves\")",
-                            a.span
-                        );
-                    }
+            seen.insert(one);
+            if (found != null) {
+                if (let d = this.dataAttribute(a, found, decorated)) {
+                    data.push(d);
                 }
+                continue;
+            }
+            match (a.name) {
+                "Requires" => this.requiresAttribute(a, host),
                 "Migrate" => this.migrateAttribute(a, top),
                 _ => this.errorHelp(
                     "LYS-SEM0011",
@@ -6928,6 +7083,507 @@ class Checker {
                     a.span
                 ),
             }
+        }
+        if (data.length() > 0) {
+            this.attributes.insert(decorated.key, data.toArray());
+        }
+    }
+
+    /// The type `name` names where it stands, through aliases and modules; `null` where it names
+    /// none.
+    mut fn typeInScope(name: string, at: Span): ?int {
+        var key = this.q(name);
+        var shown = name;
+        var target = -1;
+        if (let dot = name.find('.')) {
+            let head = name[0..dot].toString();
+            let module = this.moduleNamed(head);
+            if (module == null) {
+                return null;
+            }
+            target = module;
+            shown = name[dot + 1..name.length()].toString();
+            key = this.exportKey(module, shown);
+        }
+        var index = this.typeIndex.get(key);
+        if (index == null) {
+            if (let alias = this.aliases.get(key)) {
+                match (this.aliasUse(key, alias, [], at)) {
+                    .Named(i) => {
+                        index = i;
+                    }
+                    _ => { }
+                }
+            }
+        }
+        if (index != null && target >= 0) {
+            this.maySee(key, shown, target, at);
+        }
+        return index;
+    }
+
+    /// The struct in scope that takes a name of the compiler's list, `null` where none does: it
+    /// is then the compiler's.
+    mut fn attributeStruct(name: string, at: Span): ?int {
+        let saved = this.mod;
+        this.mod = fileModule(at.file);
+        defer {
+            this.mod = saved;
+        }
+        if (let i = this.typeInScope(name, at)) {
+            if (this.types[i].kind == .Struct) {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// The markers of std.reflect that type `i` conforms to.
+    mut fn markersOf(i: int): string[] {
+        let out = List<string>.new();
+        for (marker in targetMarkers) {
+            if (let ii = this.typeIndex.get(f"std.reflect::{marker}")) {
+                if (this.conformsTo(Ty.Named(i), ii)) {
+                    out.push(marker);
+                }
+            }
+        }
+        return out.toArray();
+    }
+
+    /// A data attribute (09 At; S10d): a struct whose marker admits the declaration, its fields
+    /// written as a struct's are, each a constant.
+    mut fn dataAttribute(a: Attribute, i: int, decorated: Decorated): ?DataAttribute {
+        let info = this.types[i];
+        if (info.kind != .Struct) {
+            let what = match (info.kind) {
+                .Class => "a class",
+                .Enum => "an enum",
+                _ => "an interface",
+            };
+            this.error(
+                "LYS-SEM0065",
+                f"'@{a.name}' names {what}: an attribute is a struct with a target marker of std.reflect",
+                a.span
+            );
+            return null;
+        }
+        if (info.typeParams.length() > 0) {
+            this.error(
+                "LYS-SEM0065",
+                f"a generic type is no attribute: '@{a.name}' leaves its type arguments to no one",
+                a.span
+            );
+            return null;
+        }
+        let (where, need) = match (decorated.site) {
+            .Function => ("a function", "OnFunction"),
+            .Type => ("a struct, a class or an enum", "OnType"),
+            .Interface => ("an interface", "OnInterface"),
+            .Method => ("a method", ""),
+            .Field => ("a field", "OnField"),
+            .Variant => ("a variant", "OnVariant"),
+        };
+        let markers = this.markersOf(i);
+        var admitted = false;
+        for (m in markers) {
+            if (need != "" && (m == need || m == "OnAny")) {
+                admitted = true;
+            }
+        }
+        if (!admitted) {
+            let has = if (markers.length() == 0) f"'{info.name}' has no target marker"
+                else f"'{info.name}' has {markers.join(", ")}";
+            let wants = if (need == "") "no marker admits a method"
+                else f"there it needs '{need}' or 'OnAny' of std.reflect";
+            this.error(
+                "LYS-SEM0065",
+                f"'@{a.name}' cannot stand before {where}: {has}, and {wants}",
+                a.span
+            );
+            return null;
+        }
+        if (decorated.generic) {
+            this.error(
+                "LYS-SEM0067",
+                f"'@{a.name}' stands on a generic declaration: one value would stand for every instance",
+                a.span
+            );
+            return null;
+        }
+        var fields = a.fields;
+        if (a.parens) {
+            let required = List<string>.new();
+            for (f in info.fields) {
+                if (f.default == null) {
+                    required.push(f.name);
+                }
+            }
+            if (required.length() != 1 || a.args.length() != 1) {
+                this.error(
+                    "LYS-SEM0094",
+                    f"'@{a.name}(…)' gives one value to the one field without a default, and '{info.name}' has {required.length()}: write '@{a.name} {{ field = value }}'",
+                    a.span
+                );
+                return null;
+            }
+            fields = [FieldInit { name = required[0], value = a.args[0], span = a.span }];
+        }
+        this.mayBuild(i, a.span);
+        let before = this.errors.length();
+        let values = this.fieldValues(info.name, info.fields, fields, a.span, true);
+        if (this.errors.length() > before) {
+            return null;
+        }
+        return DataAttribute { type = i, value = TExpr.New(i, values) };
+    }
+
+    /// The top-level `let`s, which an attribute's argument may name.
+    mut fn noteConstants(module: Module): void {
+        for (item in module.items) {
+            let m = itemFile(item);
+            match (item) {
+                .Stmt(.Let(isVar, name, _, value, _)) => {
+                    if (!isVar && value != null) {
+                        let key = keyIn(this.modNames.get(m) ?? "", m, name);
+                        this.constants.insert(key, ConstDecl { value = value, mod = m });
+                    }
+                }
+                _ => { }
+            }
+        }
+    }
+
+    /// `x` as a value of `target` in an attribute's argument.
+    mut fn constantOf(x: Expr, target: Ty): TExpr {
+        let v = this.constant(x, target, List<string>.new(), null);
+        return this.coerce(v, target, spanOf(x));
+    }
+
+    /// Says that `what` is no constant: at its place, or — inside the value of a `let` that an
+    /// attribute names — at the attribute's argument, by that name.
+    mut fn noConstant(what: string, at: Span, via: ?(string, Span)): TExpr {
+        var said = what;
+        var place = at;
+        if (via != null) {
+            let (name, use) = via;
+            said = f"'{name}' is no constant: {what}";
+            place = use;
+        }
+        this.errorHelp(
+            "LYS-SEM0066",
+            said,
+            "an attribute's argument is a literal, a negated number, a list or a tuple of constants, a variant without a payload, or a top-level `let` of one of these",
+            place
+        );
+        return TExpr.Unknown;
+    }
+
+    /// A constant (09 At; S10d): nothing runs to give it, so no call and no literal protocol. A
+    /// `let`'s value is put in its place.
+    mut fn constant(x: Expr, expected: ?Ty, chain: List<string>, via: ?(string, Span)): TExpr {
+        var target = expected;
+        if (expected != null) {
+            match (expected) {
+                .Optional(inner) => {
+                    target = inner.value;
+                }
+                _ => { }
+            }
+        }
+        return match (x) {
+            .Int(_, at) => this.plainLiteral(x, expected, at, via),
+            .Float(_, at) => this.plainLiteral(x, expected, at, via),
+            .Bool(_, at) => this.plainLiteral(x, expected, at, via),
+            .Str(_, at) => this.plainLiteral(x, expected, at, via),
+            .Null(at) => this.plainLiteral(x, expected, at, via),
+            .Char(_, _) => this.expr(x, expected),
+            .Bytes(_, _) => this.expr(x, expected),
+            .Pattern(_, _) => this.expr(x, expected),
+            .Unary(.Neg, v, at) => match (v.value) {
+                .Int(_, _) => this.expr(x, expected),
+                .Float(_, _) => this.expr(x, expected),
+                _ => this.noConstant("only a number is negated in a constant", at, via),
+            },
+            .List(items, at) => this.constantList(items, target, at, chain, via),
+            .Tuple(items, _) => this.constantTuple(items, target, chain, via),
+            .Implicit(_, at) => this.constantVariant(x, expected, at, via),
+            .Name(name, at) => this.constantName(x, name, expected, at, chain, via),
+            .Member(receiver, name, false, at) => this.constantMember(
+                x,
+                receiver.value,
+                name,
+                expected,
+                at,
+                chain,
+                via
+            ),
+            _ => this.noConstant("this is computed when the program runs", spanOf(x), via),
+        };
+    }
+
+    /// A name in a constant: a `let`'s.
+    mut fn constantName(
+        x: Expr,
+        name: string,
+        expected: ?Ty,
+        at: Span,
+        chain: List<string>,
+        via: ?(string, Span)
+    ): TExpr {
+        let key = this.q(name);
+        if (this.globalIndex.containsKey(key)) {
+            return this.namedConstant(key, name, at, chain, via);
+        }
+        if (!this.fnByName.containsKey(key)
+            && !this.typeIndex.containsKey(key)
+            && !this.aliases.containsKey(key)
+            && !isBuiltinType(name)) {
+            // nothing of the name is the name's own error
+            let v = this.expr(x, expected);
+            if (isUnknown(v)) {
+                return v;
+            }
+        }
+        return this.noConstant(f"'{name}' is no value bound by a `let`", at, via);
+    }
+
+    /// `m.name`, a `let` of a module by the module's name, or `E.V`, a variant.
+    mut fn constantMember(
+        x: Expr,
+        receiver: Expr,
+        name: string,
+        expected: ?Ty,
+        at: Span,
+        chain: List<string>,
+        via: ?(string, Span)
+    ): TExpr {
+        match (receiver) {
+            .Name(head, _) => {
+                if (!this.globalIndex.containsKey(this.q(head))) {
+                    if (let module = this.moduleNamed(head)) {
+                        let key = this.exportKey(module, name);
+                        if (this.globalIndex.containsKey(key)) {
+                            this.maySee(key, name, module, at);
+                            return this.namedConstant(key, name, at, chain, via);
+                        }
+                    }
+                }
+            }
+            _ => { }
+        }
+        if (this.namesVariant(receiver, name, at)) {
+            return this.constantVariant(x, expected, at, via);
+        }
+        return this.noConstant("a member is no constant unless it is a variant", at, via);
+    }
+
+    /// A literal the VM holds as it is: one that a literal protocol of the place's type would
+    /// build calls a function, which no attribute does.
+    mut fn plainLiteral(x: Expr, expected: ?Ty, at: Span, via: ?(string, Span)): TExpr {
+        let v = this.expr(x, expected);
+        return match (v) {
+            .Call(_, _, t) => this.protocolBuilt(t, at, via),
+            .CallGeneric(_, _, _, t) => this.protocolBuilt(t, at, via),
+            _ => v,
+        };
+    }
+
+    mut fn protocolBuilt(t: Ty, at: Span, via: ?(string, Span)): TExpr {
+        return this.noConstant(
+            f"'{this.tyName(t)}' is built from a literal by its literal protocol, a call",
+            at,
+            via
+        );
+    }
+
+    mut fn constantList(
+        items: Expr[],
+        target: ?Ty,
+        at: Span,
+        chain: List<string>,
+        via: ?(string, Span)
+    ): TExpr {
+        var elem: ?Ty = null;
+        if (target != null) {
+            match (target) {
+                .List(e) => {
+                    elem = e.value;
+                }
+                _ => {
+                    if (this.instanceFor(target, "FromArrayLiteral") >= 0) {
+                        return this.protocolBuilt(target, at, via);
+                    }
+                }
+            }
+        }
+        let parts = List<TExpr>.new();
+        for (item in items) {
+            let v = this.constant(item, elem, chain, via);
+            if (isUnknown(v)) {
+                return v;
+            }
+            let t = elem ?? typeOf(v);
+            elem = t;
+            parts.push(this.coerce(v, t, spanOf(item)));
+        }
+        if (let t = elem) {
+            return TExpr.ListOp(ListOp.Lit, parts.toArray(), Ty.List(boxTy(t)));
+        }
+        this.error(
+            "LYS-SEM0060",
+            "nothing here says what the empty list holds: write its type, `let xs: int[] = []`",
+            at
+        );
+        return TExpr.Unknown;
+    }
+
+    mut fn constantTuple(
+        items: Expr[],
+        target: ?Ty,
+        chain: List<string>,
+        via: ?(string, Span)
+    ): TExpr {
+        var wanted: ?TupleTy = null;
+        if (target != null) {
+            match (target) {
+                .Tuple(tt) => {
+                    if (tt.elements.length() == items.length()) {
+                        wanted = tt;
+                    }
+                }
+                _ => { }
+            }
+        }
+        let parts = List<TExpr>.new();
+        let types = List<Ty>.new();
+        let labels = List<string>.new();
+        var k = 0;
+        for (item in items) {
+            var want: ?Ty = null;
+            if (wanted != null) {
+                want = wanted.elements[k];
+            }
+            var v = this.constant(item, want, chain, via);
+            if (isUnknown(v)) {
+                return v;
+            }
+            if (want != null) {
+                v = this.coerce(v, want, spanOf(item));
+            }
+            types.push(typeOf(v));
+            labels.push("");
+            parts.push(v);
+            k += 1;
+        }
+        let shape = wanted
+            ?? TupleTy { elements = types.toArray(), labels = labels.toArray() };
+        return TExpr.Tuple(parts.toArray(), Ty.Tuple(shape));
+    }
+
+    /// Whether `receiver.name` names a variant of an enum: `E.V` or `m.E.V`.
+    mut fn namesVariant(receiver: Expr, name: string, at: Span): bool {
+        let written = match (receiver) {
+            .Name(n, _) => n,
+            .Member(head, n, false, _) => match (head.value) {
+                .Name(m, _) => f"{m}.{n}",
+                _ => "",
+            },
+            _ => "",
+        };
+        if (written == "") {
+            return false;
+        }
+        if (let i = this.typeInScope(written, at)) {
+            return this.types[i].kind == .Enum && this.variantIndex(i, name) >= 0;
+        }
+        return false;
+    }
+
+    /// A variant without a payload.
+    mut fn constantVariant(x: Expr, expected: ?Ty, at: Span, via: ?(string, Span)): TExpr {
+        let v = this.expr(x, expected);
+        return match (v) {
+            .Variant(_, _) | .Unknown => v,
+            .MakeVariant(_, _, parts) => if (parts.length() == 0) v
+                else this.noConstant("a variant with a payload is built", at, via),
+            _ => this.noConstant("only a variant without a payload is a constant", at, via),
+        };
+    }
+
+    /// The value of the global `key`, named `name`: that of its `let`, put here.
+    mut fn namedConstant(
+        key: string,
+        name: string,
+        at: Span,
+        chain: List<string>,
+        via: ?(string, Span)
+    ): TExpr {
+        let g = this.globalIndex.get(key) ?? -1;
+        if (g < 0) {
+            return TExpr.Unknown;
+        }
+        let global = this.globals[g];
+        // by the name the attribute wrote, at the attribute
+        var from = (name, at);
+        if (via != null) {
+            from = via;
+        }
+        if (global.isVar) {
+            return this.noConstant(f"'{name}' is a `var`", at, via);
+        }
+        for (k in chain) {
+            if (k == key) {
+                return this.noConstant(f"'{name}' is built from itself", at, via);
+            }
+        }
+        let decl = this.constants.get(key);
+        if (decl == null) {
+            return this.noConstant(
+                f"'{name}' is bound by a pattern, not a `let` of its own",
+                at,
+                via
+            );
+        }
+        if (global.ty == .Unknown) {
+            return TExpr.Unknown;
+        }
+        let saved = this.mod;
+        this.mod = decl.mod;
+        chain.push(key);
+        var v = this.constant(decl.value, global.ty, chain, from);
+        if (!isUnknown(v)) {
+            v = this.coerce(v, global.ty, from.1);
+        }
+        chain.pop();
+        this.mod = saved;
+        return v;
+    }
+
+    /// `@Requires("right")`, which stands in a module of the host alone (S8f2).
+    mut fn requiresAttribute(a: Attribute, host: bool): void {
+        // the arguments of an attribute the list names; one it does not is refused once
+        for (x in a.args) {
+            if (!isConstantArg(x)) {
+                this.error(
+                    "LYS-SEM0066",
+                    f"an argument of '@{a.name}' is no compile-time value: a literal or a variant without a payload",
+                    a.span
+                );
+            }
+        }
+        if (!host) {
+            this.error(
+                "LYS-SEM0065",
+                "'@Requires' stands only in a module of the host, which names the rights its functions ask for",
+                a.span
+            );
+        } else if (a.args.length() != 1 || rightNamed(a.args[0]) == null) {
+            this.error(
+                "LYS-SEM0931",
+                "'@Requires' names one right, a string of lowercase letters, digits and '-': @Requires(\"saves\")",
+                a.span
+            );
         }
     }
 
@@ -6946,7 +7602,7 @@ class Checker {
             );
             return;
         }
-        if (a.args.length() > 0) {
+        if (a.args.length() > 0 || a.braced) {
             this.error("LYS-SEM0934", "'@Migrate' takes no arguments", a.span);
         }
         if (f.params.length() != 1) {
@@ -17802,7 +18458,13 @@ class Checker {
 
     /// The values of an initializer of `decls`: each given one checked against its field, a
     /// default where none is given; every field without either named in one report.
-    mut fn fieldValues(name: string, decls: FieldInfo[], fields: FieldInit[], at: Span): TExpr[] {
+    mut fn fieldValues(
+        name: string,
+        decls: FieldInfo[],
+        fields: FieldInit[],
+        at: Span,
+        constants: bool = false
+    ): TExpr[] {
         let values = List<?TExpr>.new();
         for (_ in decls) {
             values.push(null);
@@ -17825,7 +18487,9 @@ class Checker {
                 continue;
             }
             let t = decls[found].ty;
-            values[found] = this.coerce(this.expr(f.value, t), t, spanOf(f.value));
+            // an attribute's field is a constant (S10d)
+            values[found] = if (constants) this.constantOf(f.value, t)
+                else this.coerce(this.expr(f.value, t), t, spanOf(f.value));
         }
         let out = List<TExpr>.new();
         let missing = List<string>.new();
@@ -23903,6 +24567,14 @@ fn preludesOfStdIo(name: string): bool {
 fn isPreludeFn(name: string): bool {
     return match (name) {
         "print" | "println" | "eprintln" | "panic" | "unreachable" | "todo" | "assert" | "spawn" | "yieldNow" | "sequence" | "spawnDetached" => true,
+        _ => false,
+    };
+}
+
+/// Whether an expression was refused.
+fn isUnknown(e: TExpr): bool {
+    return match (e) {
+        .Unknown => true,
         _ => false,
     };
 }

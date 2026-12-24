@@ -544,6 +544,13 @@ class Parser {
             docs = this.docAbove(at);
         }
         let attrs = try this.parseAttributes();
+        if (attrs.length() > 0 && this.at(.Eof)) {
+            throw this.failure(
+                "LYS-PAR0042",
+                "an attribute with no declaration to carry it: the file ends here",
+                at
+            );
+        }
         let item = try this.parseBareItem();
         if (attrs.length() == 0) {
             return item;
@@ -567,7 +574,7 @@ class Parser {
         }
         this.report(
             "LYS-PAR0042",
-            "an attribute with no declaration to carry it: it stands before a function, a type, an enum or an interface",
+            "an attribute with no declaration to carry it: it stands before a function, a type, an enum, an interface, a field, a variant or a method",
             at
         );
         return item;
@@ -588,16 +595,46 @@ class Parser {
         return this.isWord(this.peek(k), "fn");
     }
 
-    /// `@Name` and `@Name(args)` before a declaration (09 At; S8f1), on its own line or before the
-    /// declaration on the same; the arguments are expressions, which the checker holds to
-    /// compile-time values.
+    /// Whether an answer to an associated type or a constant of the type begins here: a member
+    /// that takes no attribute.
+    mut fn atAnswerOrConstant(): bool {
+        if (this.atWord("type") && this.peek(1).kind == .Ident) {
+            return true;
+        }
+        var k = 0;
+        for (word in ["pub", "internal", "private"]) {
+            if (this.isWord(this.peek(k), word)) {
+                k += 1;
+                break;
+            }
+        }
+        return this.isWord(this.peek(k), "static") && this.isWord(this.peek(k + 1), "let");
+    }
+
+    /// `@Name`, `@Name(args)` and `@Name { … }` before a declaration (09 At; S8f1, S10d), on its
+    /// own line or before the declaration on the same; the name may be a module's, `@web.Route`.
+    /// The arguments are expressions, which the checker holds to constants.
     mut fn parseAttributes(): Attribute[] throws SyntaxError {
         let out = List<Attribute>.new();
         while (this.at(.At)) {
             let at = this.advance();
-            let name = try this.expect(.Ident, "LYS-PAR0026", "an attribute's name");
+            var name = this.text(
+                try this.expect(.Ident, "LYS-PAR0026", "an attribute's name")
+            );
+            while (this.at(.Dot)) {
+                this.advance();
+                let part = try this.expect(.Ident, "LYS-PAR0026", "an attribute's name");
+                name = f"{name}.{this.text(part)}";
+            }
             let args = List<Expr>.new();
-            if (this.at(.LParen)) {
+            var fields: FieldInit[] = [];
+            var braced = false;
+            var parens = false;
+            if (this.at(.LBrace)) {
+                fields = try this.parseFieldInits();
+                braced = true;
+            } else if (this.at(.LParen)) {
+                parens = true;
                 this.advance();
                 this.skipNewlines();
                 while (!this.at(.RParen)) {
@@ -612,7 +649,14 @@ class Parser {
                 try this.expect(.RParen, "LYS-PAR0008", "')' after an attribute's arguments");
             }
             out.push(
-                Attribute { name = this.text(name), args = args.toArray(), span = this.spanOf(at) }
+                Attribute {
+                    name = name,
+                    args = args.toArray(),
+                    span = this.spanOf(at),
+                    fields = fields,
+                    braced = braced,
+                    parens = parens,
+                }
             );
             this.skipTerminators();
         }
@@ -1027,18 +1071,21 @@ class Parser {
         fields: List<FieldDecl>,
         methods: List<FnDecl>,
         answers: List<TypeAnswer>,
-        statics: List<StaticLet>
+        statics: List<StaticLet>,
+        before: Attribute[] = [],
+        start: ?Token = null
     ): void throws SyntaxError {
-        let first = this.current();
-        // an attribute describes the method after it (09 At: at every declaration; S8f3a)
-        let attrs = try this.parseAttributes();
+        let first = start ?? this.current();
+        // an attribute describes the method or the field after it (09 At; S8f3a, S10d); an
+        // enum's body has read it already, to see whether a variant follows
+        let attrs = if (before.length() > 0) before else try this.parseAttributes();
         if (let form = this.lyric5Form(this.current(), 2)) {
             throw form;
         }
-        if (attrs.length() > 0 && !this.atMethod()) {
+        if (attrs.length() > 0 && this.atAnswerOrConstant()) {
             this.report(
                 "LYS-PAR0042",
-                "an attribute with no declaration to carry it: in a type's body it stands before a method",
+                "an attribute with no declaration to carry it: in a type's body it stands before a field or a method",
                 first
             );
         }
@@ -1107,6 +1154,7 @@ class Parser {
                 isPub = isPub,
                 isInternal = inPackage,
                 span = this.since(first),
+                attributes = attrs,
             }
         );
         if (!(this.at(.Comma) || this.at(.Newline) || this.at(.Semi) || this.at(.RBrace))) {
@@ -1145,6 +1193,8 @@ class Parser {
             }
             let from = this.pos;
             try {
+                let start = this.current();
+                let attrs = this.parseAttributes();
                 if (this.at(.Ident) && !this.atWord("static")) {
                     let v = this.advance();
                     var positional: TypeExpr[] = [];
@@ -1163,6 +1213,7 @@ class Parser {
                             fields = payloadFields,
                             named = named,
                             span = this.since(v),
+                            attributes = attrs,
                         }
                     );
                     if (!(this.at(.Comma)
@@ -1177,7 +1228,7 @@ class Parser {
                         );
                     }
                 } else {
-                    this.parseMember(fields, methods, answers, statics);
+                    this.parseMember(fields, methods, answers, statics, attrs, start);
                 }
             } catch (_: SyntaxError) {
                 this.synchronize(from);
@@ -1577,6 +1628,7 @@ class Parser {
                 break;
             }
             let first = this.current();
+            let attrs = try this.parseAttributes();
             let name = try this.expect(.Ident, "LYS-PAR0026", "a field's name");
             try this.expect(.Colon, "LYS-PAR0031", "':' before the field's type");
             let ty = try this.parseType();
@@ -1593,6 +1645,7 @@ class Parser {
                     isVar = false,
                     isPub = false,
                     span = this.since(first),
+                    attributes = attrs,
                 }
             );
             if (!(this.at(.Comma) || this.at(.Newline) || this.at(.RBrace))) {
@@ -2582,7 +2635,7 @@ class Parser {
             let shown = if (name == "") "an attribute" else f"the attribute '@{name}'";
             return this.failureHelp(
                 lyric5FormCode,
-                f"{shown} is no value: an attribute stands before a function, a type, an enum or an interface",
+                f"{shown} is no value: an attribute stands before a declaration",
                 if (site == 2) "take it out; the declaration stands without it"
                     else "take it out; where it stood for a value, write the value",
                 t

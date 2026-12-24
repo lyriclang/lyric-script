@@ -3980,12 +3980,34 @@ Anderthalbfache von `json`.
   `reflect.module("pfad").functions()` und `reflect.module()` für das eigene Modul: Name, Attribute, Funktionswert als
   `Any`; der Pfad ist ein Literal und nennt ein geladenes Modul.
 
+**S10d1 ✔ (2026-12-24).** Die sechs Marker in `std/reflect.lyrs`, Attribute an Feldern und Varianten, die drei
+Schreibweisen, `let`-Konstanten (P69); Kapitel 11 Regeln 2–7, 15 Fälle, 22 Tests. Der Compiler hält die geprüften Werte je
+Deklaration in `Program.attributes`; in den Bytecode kommt noch nichts. Entschieden beim Bau:
+- Ein Literal, das ein Literal-Protokoll bauen würde (`Json`, `Set`, ein eigener Typ aus Text), ist keine Konstante: Das
+  Protokoll ist ein Aufruf. Zulassen lässt es sich später, ohne etwas zu brechen.
+- Eine `let`-Konstante steht für ihren Wert. Wenige verschachtelte Listen beschäftigten den Compiler so ohne Ende; ein
+  Attribut hat jetzt höchstens 10000 Teile, durch höchstens 100 `let`s (`LYS-SEM0066`).
+- Ein eigenes Struct `Requires` oder `Migrate` verdrängt die Anweisung des Compilers, auch ohne Marker; in einem
+  Host-Modul nicht, weil der Lader die Rechte dort am Namen liest.
+- Mitbehoben, älter als S10: Ein `using let` oder `defer` als erste Anweisung eines Skripts sah dessen Importe nicht.
+
 **Zuschnitt S10f (2026-12-24).** Neben S10d, weil er den Checker nicht berührt. API wie Lyric 5 `std.net`: `IpAddr`,
 `SocketAddr`, `TcpListener`, `TcpStream` (ein `Reader` und `Writer`), `Shutdown`, `UdpSocket`, `resolve`; wartende Natives wie
 die von `process`, ein Abbruch beendet das Warten. Bereiche: `net=host`, `net=host:port`, IPv6 in Klammern; geprüft wird
 beim Aufruf, `connect`, `sendTo` und `bind` an der Adresse, `resolve` am Namen. Eine Adresse liegt im Bereich eines Namens,
 wenn dessen Auflösung sie in diesem Lauf ergeben hat. Was außerhalb liegt, ist `IoError` der Art `PermissionDenied` wie bei
 Dateien.
+
+**S10f ✔ (2026-12-24).** `std/net.lyrs` über 14 Natives (`src/vm/net.lyr`), Regel 50 in Kapitel 12, 17 Regel 6, 14 Fälle, 30
+Tests, alle an der eigenen Schleife. Adressteile und Ports sind `int`, geprüft beim Benutzen. Ein Abbruch nimmt nichts:
+5000 abgebrochene `read` und `accept`, gegen ein gleichzeitiges Senden oder Verbinden, verloren kein Byte und keine
+Verbindung. Lyric 5 hält je Richtung einen Wartenden: Ein zweiter Leser ist ein Fehler, Schreibende warten aufeinander.
+`exit`, Abbruch und `close` der Instanz schließen die Sockets. Offen: Nach einem Reload bleibt ein Socket, den das Skript
+nicht mehr hält, bis zum Ende der Instanz gebunden; Linux und macOS prüft erst die CI; ob ein Kindprozess Sockets erbt,
+ist ungeprüft.
+
+**Noch in S10 zu entscheiden:** was P63 (Systemangaben wie `uname`, Last, CPU-Zeit eines Kindes), P64 (Kurzformen von
+`Command`) und P67 (`Result<T, E>`) auf S10 gelegt haben und kein Slice nennt.
 
 ## SC — Slices (Plan, 2026-12-10)
 

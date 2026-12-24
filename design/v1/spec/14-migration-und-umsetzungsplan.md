@@ -3957,7 +3957,7 @@ selbst, wie `std/json.lyrs`; Maßstab ist TOML 1.0.0, geprüft gegen Pythons `to
 `Toml.Null` wie bei `Json`; `format` wirft, wo TOML etwas nicht sagen kann. Datum und Zeit sind ein eigener Typ des
 Moduls, weil die Typen von `std.time` nur mit dem Recht `clock` zu nennen sind.
 
-**S10c ✔ (2026-12-24).** `std/toml.lyrs`, Regel 49, 9 Fälle, 22 Tests. Gegen `tomllib`: 18 000 erzeugte Dokumente, die
+**S10c ✔ (2026-12-24).** `std/toml.lyrs`, Regel 49, 9 Fälle, 23 Tests. Gegen `tomllib`: 18 000 erzeugte Dokumente, die
 einzigen Abweichungen sind ganze Zahlen jenseits von 64 Bit, die TOML 1.0.0 als Fehler verlangt, und das Jahr 0, das
 Python nicht kennt. Die Tests der Linearität zählen Arbeit im Budget statt Zeit. Lesen braucht je Byte rund das
 Anderthalbfache von `json`.

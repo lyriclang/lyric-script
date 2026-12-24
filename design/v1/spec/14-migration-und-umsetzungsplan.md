@@ -3957,6 +3957,36 @@ selbst, wie `std/json.lyrs`; Maßstab ist TOML 1.0.0, geprüft gegen Pythons `to
 `Toml.Null` wie bei `Json`; `format` wirft, wo TOML etwas nicht sagen kann. Datum und Zeit sind ein eigener Typ des
 Moduls, weil die Typen von `std.time` nur mit dem Recht `clock` zu nennen sind.
 
+**S10c ✔ (2026-12-24).** `std/toml.lyrs`, Regel 49, 9 Fälle, 22 Tests. Gegen `tomllib`: 18 000 erzeugte Dokumente, die
+einzigen Abweichungen sind ganze Zahlen jenseits von 64 Bit, die TOML 1.0.0 als Fehler verlangt, und das Jahr 0, das
+Python nicht kennt. Die Tests der Linearität zählen Arbeit im Budget statt Zeit. Lesen braucht je Byte rund das
+Anderthalbfache von `json`.
+
+**Zuschnitt S10d (2026-12-24).** Drei Teile, in dieser Reihenfolge.
+
+- **d1 Daten-Attribute.** Ein Attribut ist ein Struct, das einen Zielmarker aus `std.reflect` trägt: `OnFunction`,
+  `OnType` (Struct, Klasse, Enum), `OnInterface`, `OnField` (auch benannte Felder einer Variante), `OnVariant`, `OnAny`.
+  Es gibt die Marker, deren Attribute die Reflexion liest; Methoden und Parameter folgen, wenn sie jemand lesen kann.
+  Schreibweise wie Lyric 5: `@Route { path = "/x" }`, und `@Route("/x")`, wo genau ein Feld keinen Default hat. Argumente
+  sind Literale, Listen davon, `let`-Konstanten des Moduls oder eines importierten (P69), Varianten ohne Nutzlast. Namen
+  der Compiler-Liste gewinnen nicht über ein eigenes Struct gleichen Namens: Identität am vollen Pfad.
+- **d2 `std.reflect`.** `reflect.typeOf(x)`, `TypeInfo.of<T>()`, `reflect.fields(x)`. Umsetzung ohne Tabelle in der VM: Der
+  Compiler schreibt je Typ eine versteckte Funktion, die sein `TypeInfo` baut, und legt sie in einen Platz der
+  Methodentabelle, so wie die `Debug`-Form ihren hat (`debugSlot`) — nur in Programmen, die `typeOf` oder `of` rufen. Damit
+  zahlt niemand, der nicht fragt, das Budget zählt sie wie jeden Code, und ein Reload braucht nichts Neues. `name` und
+  `kind` sind Felder; was auf andere Typen führt, sind Methoden, weil Typen sich selbst enthalten. Sichtbar ist, was an
+  der Aufrufstelle sichtbar ist (09).
+- **d3 Enums und Module.** `e.name()`, `E.variants()`, `E.fromName(s)` ohne Import; ein eigenes Mitglied des Namens gewinnt.
+  `reflect.module("pfad").functions()` und `reflect.module()` für das eigene Modul: Name, Attribute, Funktionswert als
+  `Any`; der Pfad ist ein Literal und nennt ein geladenes Modul.
+
+**Zuschnitt S10f (2026-12-24).** Neben S10d, weil er den Checker nicht berührt. API wie Lyric 5 `std.net`: `IpAddr`,
+`SocketAddr`, `TcpListener`, `TcpStream` (ein `Reader` und `Writer`), `Shutdown`, `UdpSocket`, `resolve`; wartende Natives wie
+die von `process`, ein Abbruch beendet das Warten. Bereiche: `net=host`, `net=host:port`, IPv6 in Klammern; geprüft wird
+beim Aufruf, `connect`, `sendTo` und `bind` an der Adresse, `resolve` am Namen. Eine Adresse liegt im Bereich eines Namens,
+wenn dessen Auflösung sie in diesem Lauf ergeben hat. Was außerhalb liegt, ist `IoError` der Art `PermissionDenied` wie bei
+Dateien.
+
 ## SC — Slices (Plan, 2026-12-10)
 
 Anlass und Entscheidungen: 15 (erweitert 2026-12-10), 01 S1/S4, 07 Top, 12. Reihenfolge nach

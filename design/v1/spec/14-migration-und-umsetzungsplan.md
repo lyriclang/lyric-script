@@ -4055,6 +4055,15 @@ gescheiterte Tasks, auf die niemand wartete. Offen: einige sehr lange Programme 
 panisch endet; Bytes, roher Modus und Größe kommen über die Symbole der Laufzeit. Wartezeiten sind `Duration`, ein
 Abbruch wirft `Cancelled`, und eine abgelaufene Wartezeit verliert kein Byte.
 
+**S10d3 ✔ (2026-12-24).** Namen der Varianten, `variants()`, `fromName`, `reflect.module` mit Funktionen samt Wert, Attribute nach
+einem Neuladen aus der laufenden Fassung; Regeln 15–21 in Kapitel 11. Fragt die neue Fassung nirgends mehr nach dem Typ, endet
+`attributes()` mit `LYS-RT0007`: Einen Eintrag hat nur, wonach ein Programm fragt.
+
+**Zuschnitt S10e (2026-12-24).** `Codable` ist ohne Import bekannt und lädt `std.codec` bei Bedarf, wie `std.iter`. `Encoder` und `Decoder` sind
+Interface-Werte statt Typparameter: eine Kopie je Typ, nicht je Typ und Format. Ein fehlendes Feld bekommt seine Vorgabe
+(`stars: int = 0`), wo Lyric 5 `Missing` wirft. `json.decode<T>` nimmt Text oder `Json`. Reihenfolge: codec und JSON, dann TOML,
+dann das Zielprogramm „Daten" in der CI.
+
 **Noch in S10 zu entscheiden:** was P63 (Systemangaben wie `uname`, Last, CPU-Zeit eines Kindes), P64 (Kurzformen von
 `Command`) und P67 (`Result<T, E>`) auf S10 gelegt haben und kein Slice nennt.
 

@@ -4006,6 +4006,17 @@ Verbindung. Lyric 5 hält je Richtung einen Wartenden: Ein zweiter Leser ist ein
 nicht mehr hält, bis zum Ende der Instanz gebunden; Linux und macOS prüft erst die CI; ob ein Kindprozess Sockets erbt,
 ist ungeprüft.
 
+**Zuschnitt S10g (2026-12-24): `std.net.http` in Script statt über Lyric 5.** Ein Handler ist eine Script-Funktion, die ein
+Native nicht rufen kann; über `std.net` geschrieben braucht das Modul kein Native, bezahlt wie jedes Skript, und die Bereiche
+von `net` gelten auch für das Ziel einer Umleitung. Lyric 5s `std.http` gibt Namen und Verhalten vor, RFC 9110 und 9112
+entscheiden. Strenger als dort: Der Text eines Fehlers im Handler geht nicht an den Client, `Content-Length` neben
+`Transfer-Encoding` ist ein Fehler, ganz gelesene Rümpfe sind begrenzt, das Lesen eines Kopfs hat eine Frist. **Kein TLS**: Lyric 5
+hat keines, `https` ist ein Fehler, der auf die Option `transport` verweist; wie Script zu `https` kommt, ist offen (P73).
+
+**Zuschnitt S10h (2026-12-24).** Nach g, weil beide sonst Natives an derselben Stelle anhängen: `isTerminal`, `size`, Farben und
+`Style`, die Steuerfolgen, `TermDecoder` und `TermSession` wie Lyric 5; die Folgen und der Dekoder in Script, Natives nur für
+Terminal-Frage, Größe, rohen Modus und Eingabe. Jedes Ende des Laufs stellt das Terminal wieder her.
+
 **Noch in S10 zu entscheiden:** was P63 (Systemangaben wie `uname`, Last, CPU-Zeit eines Kindes), P64 (Kurzformen von
 `Command`) und P67 (`Result<T, E>`) auf S10 gelegt haben und kein Slice nennt.
 

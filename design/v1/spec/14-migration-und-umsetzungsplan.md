@@ -3919,6 +3919,26 @@ die 64 Bits als `int`, `hex64` schreibt sie ohne Vorzeichen.
 - Zufall vom System (`randomBytes`) steht in `std.crypto.system` unter dem Recht `clock`, wie `std.random.system`; der
   Rest von `std.crypto` braucht kein Recht.
 
+**S10b ✔ (2026-12-24).** `std.compress`, `std.crypto`, `std.crypto.system`, Regeln 46–48, 14 Fälle; gegen Pythons `gzip`,
+`hashlib` und `hmac` in beide Richtungen geprüft. Zwei Befunde außerhalb des Slices:
+- **Lyric 5s `DeflateWriter` schreibt falsche Daten**, wo ein Block sich von selbst füllt (16384 Symbole) und roh
+  abgelegt wird: 40000 kaum komprimierbare Bytes auf den Stufen 1, 6 und 9 kommen ab Byte 16448 falsch zurück, ohne
+  Fehler, wenn das Format keine Prüfsumme hat (nachgestellt in reinem Lyric 5.1.1). `src/vm/packing.lyr` umgeht es mit
+  einem Flush nach je 16383 Bytes; fällt weg, sobald Lyric 5 berichtigt ist.
+- **Ein generisches Interface-Mitglied tut über eine Schranke nichts**: `fn f<D :: [I]>(d: D) = d.make(5)` mit
+  `fn make<T>(x: T)` läuft nie in den Rumpf und gibt, was im Register steht; ebenso aus einem Default-Rumpf
+  (`this.make(x)`). Der Aufruf am konkreten Typ und das statische Mitglied stimmen. Älter als S10 (P72).
+- Ein Schritt des Entpackens bezahlt die Eingabe ganz im Voraus; eine Eingabe aus leeren Blöcken arbeitet dann bis zu
+  3,8 µs je Byte ohne Halt. Budget ist gedeckt, eine Zeitgrenze (S8b2) greift erst danach.
+
+**Zuschnitt S10b2, P72 (2026-12-24).** Vor S10d und S10e, denn `Codable` ist ein generisches Mitglied. Wo der Aufruf
+übersetzt wird, wird er berichtigt; was der Compiler nicht übersetzen kann, ist ein Fehler zur Übersetzungszeit, nie ein
+stiller Aufruf ins Leere. Der Code-Erzeuger und die Strukturprüfung weisen einen Aufruf über einen leeren Platz der
+Tabelle ab.
+
+**Zuschnitt S10c (2026-12-24).** `enum Toml` nach dem Vorbild von `Json` mit einer Variante für Datum und Zeit; `parse`
+über Lyric 5, `format` in der Form, die Lyric 5 schreibt; ohne `decode`/`encode`, die mit S10e kommen.
+
 ## SC — Slices (Plan, 2026-12-10)
 
 Anlass und Entscheidungen: 15 (erweitert 2026-12-10), 01 S1/S4, 07 Top, 12. Reihenfolge nach

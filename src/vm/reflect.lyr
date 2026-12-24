@@ -21,6 +21,7 @@ import lyric_script.vm.module {
     kindEnum,
     kindFunction,
     kindList,
+    kindModule,
     kindOptional,
     kindTuple,
 };
@@ -38,6 +39,10 @@ fn fault(message: string): ?ReflectFault {
 /// What `which` costs before it starts (01 S5c): a unit for the call and one for each thing it
 /// gives, a name a unit for every 32 bytes.
 fn reflectCost(which: NativeFn, s: uint64[], r: HeapRef[], x: int, y: int): int {
+    // a module is looked for among the descriptors
+    if (which == NativeFn.ReflectModuleOf) {
+        return 4;
+    }
     let o = r[y];
     if (!(o is ScriptType)) {
         return 1;
@@ -55,6 +60,7 @@ fn reflectCost(which: NativeFn, s: uint64[], r: HeapRef[], x: int, y: int): int 
                     else if (v < e.variants.length()) e.variants[v].fields.length() else 0)
         }
         .ReflectVariantOf => 1 + e.variants.length(),
+        .ReflectFunctionParams => 1 + e.fields.length(),
         .ReflectGet => 2,
         _ => 1,
     };
@@ -211,6 +217,17 @@ fn reflectNative(
         r[y] = ScriptType { d = v.d };
         return null;
     }
+    if (which == NativeFn.ReflectModuleOf) {
+        let path = r[y];
+        if (!(path is ScriptString)) {
+            return fault("a module's path is no text");
+        }
+        if (let d = moduleIn(types, path.text)) {
+            r[y] = ScriptType { d = d };
+            return null;
+        }
+        return fault("a module the program has no entry of");
+    }
     let o = r[y];
     if (!(o is ScriptType)) {
         return fault("a type's field holds no type");
@@ -310,34 +327,41 @@ fn reflectNative(
             let k = s[x + 1] as int;
             r[y] = nilRef();
             if (e != null) {
-                var fi = -1;
-                var desc = -1;
-                if (k >= 0) {
-                    let fields = membersOf(e, v);
-                    if (fields == null || k >= fields.length()) {
-                        return fault("a field out of range");
-                    }
-                    fi = fields[k].attrs;
-                    desc = fields[k].attrsDesc;
-                } else if (v < 0) {
-                    fi = e.attrs;
-                    desc = e.attrsDesc;
-                } else if (v < e.variants.length()) {
-                    fi = e.variants[v].attrs;
-                    desc = e.variants[v].attrsDesc;
+                if (!attributes(d, v, k, interning, types, r, y)) {
+                    return fault(
+                        "the attributes of a type taken before a reload are gone with what they stood on"
+                    );
                 }
-                if (fi >= 0 && desc >= 0 && desc < e.pool.length()) {
-                    // the code that builds them went with the version the type was taken from
-                    if (!sameModule(e.pool, types)) {
-                        return fault(
-                            "the attributes of a type taken before a reload are gone with its code"
-                        );
+            }
+        }
+        .ReflectFunctionParams => {
+            let k = s[x] as int;
+            if (e == null || k < 0 || k >= e.fields.length()) {
+                return fault("a function out of range");
+            }
+            for (p in e.fields[k].params) {
+                if (!give(r[y + 1], ScriptString { text = p })) {
+                    return fault("a list of names is none");
+                }
+            }
+        }
+        .ReflectFunctionTyped | .ReflectFunction => {
+            let k = s[x] as int;
+            if (e == null || k < 0 || k >= e.fields.length()) {
+                return fault("a function out of range");
+            }
+            let typed = e.fields[k].fnDesc >= 0;
+            if (which == NativeFn.ReflectFunctionTyped) {
+                s[x] = if (typed) 1 else 0;
+            } else {
+                r[y] = nilRef();
+                if (typed) {
+                    // the running version's: a function of before a reload runs no code of its own
+                    if (let now = running(d, interning, types)) {
+                        if (let f = sameFunction(now, e.fields[k], e, interning)) {
+                            r[y] = closure(now, f.fnDesc, f.code);
+                        }
                     }
-                    r[y] = ScriptObject {
-                        typeDesc = e.pool[desc],
-                        scalars = [fi as uint64],
-                        refs = [],
-                    };
                 }
             }
         }
@@ -346,6 +370,159 @@ fn reflectNative(
         }
     }
     return null;
+}
+
+/// A function value of the module of `d`'s entry: function `fi`, its descriptor at `desc`.
+fn closure(d: TypeDesc, desc: int, fi: int): HeapRef {
+    if (let e = d.reflect) {
+        if (desc >= 0 && desc < e.pool.length()) {
+            return ScriptObject { typeDesc = e.pool[desc], scalars = [fi as uint64], refs = [] };
+        }
+    }
+    return nilRef();
+}
+
+/// The entry of the module of path `path`.
+fn moduleIn(types: TypeDesc[], path: string): ?TypeDesc {
+    for (d in types) {
+        if (let e = d.reflect) {
+            if (e.kind == kindModule && e.name == path) {
+                return d;
+            }
+        }
+    }
+    return null;
+}
+
+/// `d` as the running version has it: itself, or, taken before a reload, the type or module of
+/// the same module and name; `null` where that is gone.
+fn running(d: TypeDesc, interning: Interning, types: TypeDesc[]): ?TypeDesc {
+    let was = d.reflect;
+    if (was == null) {
+        return null;
+    }
+    if (sameModule(was.pool, types)) {
+        return d;
+    }
+    let name = nameOf(d, interning, 0);
+    // a generic type's instance the new code does not make: another of the same declaration,
+    // whose attributes are the same
+    var near: ?TypeDesc = null;
+    for (x in types) {
+        if (let e = x.reflect) {
+            if (e.kind == was.kind && e.module == was.module) {
+                if (nameOf(x, interning, 0) == name) {
+                    return x;
+                }
+                if (e.name == was.name) {
+                    near = x;
+                }
+            }
+        }
+    }
+    return near;
+}
+
+/// The function of the module entry `now` that stands for `f` of `was`: of the same name and,
+/// overloads apart, the same parameters' names and type.
+fn sameFunction(
+    now: TypeDesc,
+    f: ReflectField,
+    was: ReflectType,
+    interning: Interning
+): ?ReflectField {
+    let e = now.reflect;
+    if (e == null) {
+        return null;
+    }
+    for (x in e.fields) {
+        if (x.name == f.name && x.params.length() == f.params.length() && x.fnDesc >= 0) {
+            let mine = resolve(f.type, was, [], interning, 0);
+            let theirs = resolve(x.type, e, [], interning, 0);
+            if (mine != null && theirs != null) {
+                if (nameOf(mine, interning, 0) == nameOf(theirs, interning, 0)) {
+                    return x;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Puts into `r[y]` the function that builds the attributes of field `k` of variant `v` of `d`
+/// (-1 for the type, the module, a field of a struct or the variant itself), as the running
+/// version has them; false where what they stood on is gone.
+fn attributes(
+    d: TypeDesc,
+    v: int,
+    k: int,
+    interning: Interning,
+    types: TypeDesc[],
+    r: HeapRef[],
+    y: int
+): bool {
+    let was = d.reflect;
+    let found = running(d, interning, types);
+    if (was == null || found == null) {
+        return false;
+    }
+    let e = found.reflect;
+    if (e == null) {
+        return false;
+    }
+    // the variant and the field of the same names
+    var at = v;
+    if (v >= 0) {
+        if (v >= was.variants.length()) {
+            return false;
+        }
+        at = -1;
+        var j = 0;
+        for (x in e.variants) {
+            if (x.name == was.variants[v].name) {
+                at = j;
+            }
+            j += 1;
+        }
+        if (at < 0) {
+            return false;
+        }
+    }
+    var fi = -1;
+    var desc = -1;
+    if (k >= 0) {
+        let old = membersOf(was, v);
+        let fields = membersOf(e, at);
+        if (old == null || fields == null || k >= old.length()) {
+            return false;
+        }
+        var there = false;
+        var j = 0;
+        for (x in fields) {
+            // overloads of a function: of the same parameters too
+            if (x.name == old[k].name
+                && x.params.length() == old[k].params.length()
+                && (!there || j == k)) {
+                there = true;
+                fi = x.attrs;
+                desc = x.attrsDesc;
+            }
+            j += 1;
+        }
+        if (!there) {
+            return false;
+        }
+    } else if (at < 0) {
+        fi = e.attrs;
+        desc = e.attrsDesc;
+    } else {
+        fi = e.variants[at].attrs;
+        desc = e.variants[at].attrsDesc;
+    }
+    if (fi >= 0) {
+        r[y] = closure(found, desc, fi);
+    }
+    return true;
 }
 
 /// Whether the descriptors an entry names are the running module's.

@@ -13,6 +13,7 @@ import std.collections { List, Map, Set };
 import std.core { StringBuilder };
 import lyric_script.vm.module {
     kindBuiltin,
+    kindModule,
     kindClass,
     kindEnum,
     kindFunction,
@@ -266,6 +267,9 @@ class Reflection {
     var attrFns: Map<string, int> = Map<string, int>.new(),
     var typesDone: int = 0,
     var functionsDone: int = 0,
+    // the modules `reflect.module` names, in the order first named, and how many have an entry
+    var modules: List<int> = List<int>.new(),
+    var modulesDone: int = 0,
 }
 
 /// A top-level `let` as an attribute's argument reads it (S10d): its value and its module.
@@ -19550,6 +19554,9 @@ class Checker {
 
     /// `typeOf(x)` and `reflect.fields(x)`, asked where they stand; null for any other call.
     mut fn reflectCallOf(candidates: int[], args: Arg[], at: Span): ?TExpr {
+        if (candidates.length() == 2 && this.reflectModuleFn(candidates[0])) {
+            return this.reflectModuleCall(args, at);
+        }
         if (candidates.length() != 1) {
             return null;
         }
@@ -19570,6 +19577,130 @@ class Checker {
             return info;
         }
         return this.reflectFields(info);
+    }
+
+    /// Whether function `target` is one of std.reflect's two `module`.
+    fn reflectModuleFn(target: int): bool {
+        let fs = this.fnByName.get("std.reflect::module");
+        if (fs == null) {
+            return false;
+        }
+        for (f in fs) {
+            if (f == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// `reflect.module()` and `reflect.module("a.b")` (S10d3): the module that asks, or one the
+    /// program loads, named as an import names it.
+    mut fn reflectModuleCall(args: Arg[], at: Span): ?TExpr {
+        if (args.length() == 0) {
+            return this.moduleInfoOf(this.mod);
+        }
+        if (args.length() != 1 || args[0].name != null) {
+            return null;
+        }
+        match (args[0].value) {
+            .Str(path, pathAt) => {
+                if (let target = this.modByName.get(path)) {
+                    this.useModule(target);
+                    return this.moduleInfoOf(target);
+                }
+                this.error(
+                    "LYS-SEM0940",
+                    f"the program loads no module '{path}': reflect.module names one as an import does",
+                    pathAt
+                );
+            }
+            _ => this.error(
+                "LYS-SEM0940",
+                "reflect.module(path) takes a text written there, without holes",
+                at
+            ),
+        }
+        return TExpr.Unknown;
+    }
+
+    /// Counts the current module's imports of module `m` as used.
+    mut fn useModule(m: int): void {
+        if (let aliases = this.modAliases.get(this.mod)) {
+            for ((name, target) in aliases.modules) {
+                if (target != m) {
+                    continue;
+                }
+                if (let use = this.importUses.get(f"{this.mod}:{name}")) {
+                    use.used = true;
+                }
+            }
+        }
+    }
+
+    /// The `ModuleInfo` of module `m`, which the current module asks for.
+    mut fn moduleInfoOf(m: int): TExpr {
+        var known = false;
+        for (x in this.reflect.modules) {
+            known = known || x == m;
+        }
+        if (!known) {
+            this.reflect.modules.push(m);
+        }
+        let path = TExpr.Str(this.modNames.get(m) ?? "");
+        let info = Ty.Named(this.reflectType("ModuleInfo"));
+        return TExpr.Call(this.reflectFnKey("__module"), [path, this.asker()], info);
+    }
+
+    /// `f.value<F>()`: the function as a value where its type is exactly the written `F`, else
+    /// `null`.
+    mut fn reflectValue(receiver: TExpr, written: Ty[], posTy: ?Ty, args: Arg[], at: Span): TExpr {
+        var wanted: ?Ty = null;
+        if (written.length() == 1) {
+            wanted = written[0];
+        } else if (written.length() == 0) {
+            if (let p = posTy) {
+                match (p) {
+                    .Optional(inner) => wanted = inner.value,
+                    _ => wanted = p,
+                }
+            }
+        }
+        if (args.length() != 0 || written.length() > 1) {
+            this.error("LYS-SEM0014", "value<F>() takes its type and no value", at);
+            return TExpr.Unknown;
+        }
+        if (let f = wanted) {
+            if (f == .Unknown) {
+                return TExpr.Unknown;
+            }
+            let function = match (f) {
+                .Fn(_) => !hasParam(f),
+                _ => false,
+            };
+            if (!function) {
+                this.error(
+                    "LYS-SEM0001",
+                    f"value<F>() takes a function type written there, not {this.tyName(f)}",
+                    at
+                );
+                return TExpr.Unknown;
+            }
+            let i = this.reflectType("Function");
+            let exact = this.vis(this.methodOf(i, "__value")) ?? -1;
+            let held = Ty.Optional(boxTy(f));
+            let call = TExpr.Call(
+                exact,
+                [receiver, this.typeInfoFor(f, at)],
+                Ty.Optional(boxTy(Ty.Named(this.anyIndex)))
+            );
+            return TExpr.Narrow(boxE(call), held);
+        }
+        this.error(
+            "LYS-SEM0060",
+            "value<F>() needs its function type, which nothing here gives",
+            at
+        );
+        return TExpr.Unknown;
     }
 
     /// `info.fields()`.
@@ -19617,7 +19748,8 @@ class Checker {
     }
 
     fn reflectPending(): bool {
-        return this.reflect.done < this.reflect.queue.length();
+        return this.reflect.done < this.reflect.queue.length()
+            || this.reflect.modulesDone < this.reflect.modules.length();
     }
 
     /// What a step of `instantiate` adds: where every type has an entry, each new one's and each
@@ -19639,12 +19771,104 @@ class Checker {
             this.reflect.done += 1;
             this.reflectBuild(t);
         }
+        while (this.reflect.modulesDone < this.reflect.modules.length()) {
+            this.reflectModuleEntry(this.reflect.modules[this.reflect.modulesDone]);
+            this.reflect.modulesDone += 1;
+        }
+        while (this.reflect.done < this.reflect.queue.length()) {
+            let t = this.reflect.queue[this.reflect.done];
+            this.reflect.done += 1;
+            this.reflectBuild(t);
+        }
         if (this.reflect.all) {
             while (this.reflect.functionsDone < this.functions.length()) {
                 this.reflectClosure(this.reflect.functionsDone);
                 this.reflect.functionsDone += 1;
             }
         }
+    }
+
+    /// The entry of module `m`: the top-level functions it declares, in their order.
+    mut fn reflectModuleEntry(m: int): void {
+        let path = this.modNames.get(m) ?? "";
+        let found = List<ReflectMember>.new();
+        var k = 0;
+        // (the thunks this loop makes are no declarations of the module)
+        let declared = this.functions.length();
+        while (k < declared) {
+            let at = k;
+            k += 1;
+            let f = this.functions[at];
+            var here = false;
+            if (let decl = this.fnDecls[at]) {
+                here = decl.span.file == m;
+            }
+            if (!here || f.owner >= 0 || f.templateOf >= 0 || this.hooks.contains(at)) {
+                continue;
+            }
+            let key = keyIn(path, m, f.name);
+            var seen = -1;
+            if (this.privateKeys.contains(key)) {
+                seen = m * 2;
+            } else if (this.internalKeys.contains(key)) {
+                seen = this.pkgOf(m) * 2 + 1;
+            }
+            var named = seen < 0;
+            for (a in this.reflect.askers) {
+                named = named || (if (seen % 2 == 0) a == m else this.pkgOf(a) == this.pkgOf(m));
+            }
+            if (!named) {
+                continue;
+            }
+            let names = List<string>.new();
+            for (p in f.params) {
+                names.push(p.name);
+            }
+            var ty = Ty.Named(this.anyIndex);
+            var target = -1;
+            // (std.reflect's own that ask have no value but the one a script takes)
+            let asks = this.reflectModuleFn(at)
+                || at == this.reflectFnKey("typeOf")
+                || at == this.reflectFnKey("fields");
+            if (f.typeParams.length() == 0 && !asks) {
+                match (this.thunk(at, nowhereSpan)) {
+                    .Closure(index, _, t) => {
+                        target = index;
+                        ty = t;
+                        this.reflectWant(t);
+                    }
+                    _ => { }
+                }
+            }
+            found.push(
+                ReflectMember {
+                    name = f.name,
+                    isVar = false,
+                    ty = ty,
+                    k = found.length(),
+                    boxed = -1,
+                    absent = 0,
+                    seen = seen,
+                    attrs = this.reflectAttrs(f"fn:{at}"),
+                    params = names.toArray(),
+                    target = target,
+                }
+            );
+        }
+        this.reflect.entries.push(
+            ReflectEntry {
+                ty = Ty.Unknown,
+                index = -1,
+                name = path,
+                module = path,
+                kind = kindModule,
+                args = [],
+                fields = found.toArray(),
+                variants = [],
+                conforms = [],
+                attrs = -1,
+            }
+        );
     }
 
     /// Entry `i` of the types, where it is one a value can have.
@@ -21906,8 +22130,20 @@ class Checker {
             tys.push(p.ty);
         }
         let fnTy = Ty.Fn(FnTy { params = tys.toArray(), result = boxTy(rt) });
-        // std.reflect's `typeOf` and `fields` as values ask as the module that takes them
-        let asks = target == this.reflectFnKey("typeOf") || target == this.reflectFnKey("fields");
+        // std.reflect's `typeOf`, `fields` and `module` as values ask as the module that takes
+        // them
+        let module = this.reflectModuleFn(target);
+        if (module && this.functions[target].params.length() > 0) {
+            this.error(
+                "LYS-SEM0940",
+                "reflect.module(path) is no value: its path is a text written where it is called",
+                at
+            );
+            return TExpr.Unknown;
+        }
+        let asks = module
+            || target == this.reflectFnKey("typeOf")
+            || target == this.reflectFnKey("fields");
         let known = this.thunks.get(target);
         if (known != null && !asks) {
             return TExpr.Closure(known, [], fnTy);
@@ -21946,7 +22182,9 @@ class Checker {
         }
         info.boxed = flags.toArray();
         var call = TExpr.Call(target, args.toArray(), rt);
-        if (asks) {
+        if (module) {
+            call = this.moduleInfoOf(this.mod);
+        } else if (asks) {
             let asked = this.typeInfoOf(args[0], at);
             call = if (target == this.reflectFnKey("typeOf")) asked else this.reflectFields(asked);
         }
@@ -22143,6 +22381,11 @@ class Checker {
                 let asSync = this.syncMethod(receiver, i, method, args, memberAt);
                 if (asSync != null) {
                     return asSync;
+                }
+                // `f.value<F>()` of std.reflect's `Function`: its `F` checked here (S10d3)
+                if (i == this.reflectType("Function") && method == "value") {
+                    this.writtenTaken = true;
+                    return this.reflectValue(receiver, writtenTys, posTy, args, at);
                 }
                 if (this.types[i].kind == .Interface) {
                     // through the interface value: the conformer's function in the slot

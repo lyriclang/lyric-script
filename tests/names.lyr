@@ -1,0 +1,577 @@
+// The names of an enum's variants and the functions of a module (S10d d3): `e.name()`,
+// `E.variants()`, `E.fromName`, `reflect.module`, a `TypeInfo` across a reload, the budget of
+// reflection's natives, a damaged section, and a host's values behind `Any`.
+import std.collections { List };
+import std.io { println };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.embed { Vm, vmOf };
+import lyric_script.stdsrc { stdPackage, stdSource };
+import lyric_script.vm.bytecode { decode, encode };
+import lyric_script.vm.interp { Budget, CallResult, Instance, instanceOf };
+import lyric_script.vm.module { Module, check };
+import lyric_script.vm.value { Handle, StructValue, Value };
+
+fn src(lines: string[]): string {
+    return lines.join("\n") + "\n";
+}
+
+fn started(vm: Vm, source: string): Instance {
+    let inst = try! vm.load("t.lyrs", source, []);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn text(inst: Instance, name: string): string {
+    return match (try! inst.call(name, [], Budget { })) {
+        .Ok(.Str(s)) => s,
+        .Ok(_) => "no string",
+        .Panic(p) => f"{p.code}: {p.message}",
+        _ => "no answer",
+    };
+}
+
+@Test
+fn everyEnumSaysItsVariantsName(): void {
+    let inst = started(
+        vmOf(),
+        src(
+            [
+                "enum Color { Red, Green }",
+                "enum Shape { Dot, Circle(float), Rect { w: int } }",
+                "enum Maybe<T> { Some(T), None }",
+                "enum Own { A",
+                "    fn name(): string = \"mine\"",
+                "}",
+                "fn of<T>(m: Maybe<T>): string = m.name()",
+                "pub fn plain(): string = Color.Green.name() + Ordering.Less.name()",
+                "pub fn payload(): string = Shape.Circle(1.0).name() + Shape.Rect { w = 1 }.name()",
+                "pub fn generic(): string = of(Maybe.Some(\"s\")) + of(Maybe.Some(1))",
+                "pub fn own(): string = Own.A.name()",
+            ]
+        )
+    );
+    assertEq(text(inst, "plain"), "GreenLess");
+    assertEq(text(inst, "payload"), "CircleRect");
+    assertEq(text(inst, "generic"), "SomeSome");
+    assertEq(text(inst, "own"), "mine");
+}
+
+@Test
+fn aPlainEnumListsItsVariantsAndFindsOneByName(): void {
+    let inst = started(
+        vmOf(),
+        src(
+            [
+                "enum Color { Red, Green }",
+                "pub fn listed(): string {",
+                "    let a = Color.variants()",
+                "    a.push(Color.Red)",
+                "    return f\"{a.length()} {Color.variants()}\"",
+                "}",
+                "pub fn found(): string =",
+                "    f\"{Color.fromName(\"Green\")} {Color.fromName(\"green\")}\"",
+            ]
+        )
+    );
+    assertEq(text(inst, "listed"), "3 [Color.Red, Color.Green]");
+    assertEq(text(inst, "found"), "Color.Green null");
+}
+
+// what the old version keeps, and a `Function` of it
+fn keeping(tags: (int, int, int, int), step: int, name: string): string {
+    let (a, b, c, d) = tags;
+    // its `var`s are taken once: a reload runs the statements again, over what they hold
+    return src(
+        [
+            "import std.reflect { Field, Function, OnAny, TypeInfo, Variant }",
+            "import std.reflect",
+            "struct Tag :: OnAny { n: int }",
+            f"@Tag({a})",
+            f"struct {name} {{",
+            f"    @Tag({b})",
+            "    a: int",
+            "}",
+            "enum E {",
+            f"    @Tag({c})",
+            "    V(int)",
+            "}",
+            f"@Tag({d})",
+            f"fn step(x: int): int = x + {step}",
+            "var kept: ?TypeInfo = null",
+            "var field: ?Field = null",
+            "var variant: ?Variant = null",
+            "var func: ?Function = null",
+            "if (kept == null) {",
+            f"    kept = TypeInfo.of<{name}>()",
+            "    field = kept!.fields()[0]",
+            "    variant = TypeInfo.of<E>().variants()[0]",
+            "    func = reflect.module().functions()[0]",
+            "}",
+            "pub fn type(): string = f\"{kept!.attributes()}\"",
+            "pub fn parts(): string = f\"{field!.attributes()}{variant!.attributes()}\"",
+            "pub fn function(): string {",
+            "    let v = func!.value<fn(int) -> int>()",
+            "    if (let f = v) {",
+            "        return f\"{func!.attributes()} {f(1)}\"",
+            "    }",
+            "    return f\"{func!.attributes()} none\"",
+            "}",
+        ]
+    );
+}
+
+@Test
+fn attributesAfterAReloadAreTheRunningVersions(): void {
+    let vm = vmOf();
+    let inst = started(vm, keeping((1, 2, 3, 4), 1, "U"));
+    assertEq(text(inst, "type"), "[Tag { n = 1 }]");
+    assertEq(text(inst, "function"), "[Tag { n = 4 }] 2");
+    // unchanged: the same answers
+    try! vm.reload(inst, "t.lyrs", keeping((1, 2, 3, 4), 1, "U"), Budget { });
+    assertEq(text(inst, "type"), "[Tag { n = 1 }]");
+    assertEq(text(inst, "parts"), "[Tag { n = 2 }][Tag { n = 3 }]");
+    assertEq(text(inst, "function"), "[Tag { n = 4 }] 2");
+    // changed: the new ones
+    try! vm.reload(inst, "t.lyrs", keeping((5, 6, 7, 8), 10, "U"), Budget { });
+    assertEq(text(inst, "type"), "[Tag { n = 5 }]");
+    assertEq(text(inst, "parts"), "[Tag { n = 6 }][Tag { n = 7 }]");
+    assertEq(text(inst, "function"), "[Tag { n = 8 }] 11");
+}
+
+@Test
+fn attributesOfWhatAReloadTookAwayArePanics(): void {
+    let vm = vmOf();
+    let inst = started(vm, keeping((1, 2, 3, 4), 1, "U"));
+    let r = try! vm.reload(inst, "t.lyrs", keeping((1, 2, 3, 4), 1, "W"), Budget { });
+    assertEq(r.report.gone, ["U"]);
+    let said = text(inst, "type");
+    assertTrue(said.startsWith("LYS-RT0007"), said);
+}
+
+@Test
+fn aTypeInfoIsAKey(): void {
+    let inst = started(
+        vmOf(),
+        src(
+            [
+                "import std.reflect { TypeInfo, typeOf }",
+                "pub fn counted(): string {",
+                "    let seen = Map<TypeInfo, int>.new()",
+                "    let values: Any[] = [1, \"a\", 2, [1], [2], [\"b\"]]",
+                "    for (v in values) {",
+                "        seen[typeOf(v)] = (seen[typeOf(v)] ?? 0) + 1",
+                "    }",
+                "    return f\"{seen.length()} {seen[TypeInfo.of<int>()]} {seen[TypeInfo.of<int[]>()]}\"",
+                "}",
+            ]
+        )
+    );
+    assertEq(text(inst, "counted"), "4 2 2");
+}
+
+// whether `work` halts in a budget of `fuel`
+fn halts(inst: Instance, work: string, fuel: int): bool {
+    return match (try! inst.call(work, [], Budget { fuel = fuel })) {
+        .Ok(_) => false,
+        .Panic(_) => false,
+        _ => true,
+    };
+}
+
+@Test
+fn eachNativeOfReflectionIsCharged(): void {
+    let fields = List<string>.new();
+    var k = 0;
+    while (k < 200) {
+        fields.push(f"    f{k}: int = 0");
+        k += 1;
+    }
+    let inst = started(
+        vmOf(),
+        src(
+            [
+                "import std.reflect { TypeInfo }",
+                "import std.reflect",
+                "struct Wide {",
+                fields.toArray().join("\n"),
+                "}",
+                "fn f() {}",
+                "let t = TypeInfo.of<Wide>()",
+                "let m = reflect.module()",
+                "pub fn asks() {",
+                "    var n = 0",
+                "    while (n < 20) {",
+                "        t.fields()",
+                "        m.functions()",
+                "        n += 1",
+                "    }",
+                "}",
+                "pub fn idles() {",
+                "    var n = 0",
+                "    while (n < 20) {",
+                "        n += 1",
+                "    }",
+                "}",
+            ]
+        )
+    );
+    // 20 lists of 200 fields take more than 4000 of fuel, the loop itself far less
+    assertTrue(!halts(inst, "idles", 2000), "the loop alone");
+    assertTrue(halts(inst, "asks", 2000), "the natives charge");
+}
+
+fn compiled(source: string): Module {
+    let parsed = parse(source);
+    let library = parse(stdSource("std.reflect") ?? "", 1);
+    let units = [
+        ProgramUnit {
+            name = "std.reflect",
+            module = library.module,
+            file = 1,
+            package = stdPackage,
+        },
+    ];
+    let checked = checkModule(parsed.module, units);
+    for (e in checked.errors) {
+        assertEq(e.message, "", "the source checks");
+    }
+    let module = generate(checked.program, "demo");
+    for (fault in check(module)) {
+        assertEq(fault.message, "", "the module is sound");
+    }
+    return module;
+}
+
+let asking: string = """
+import std.reflect { OnAny, TypeInfo }
+import std.reflect
+struct Tag :: OnAny { t: int }
+@Tag(1)
+fn f(a: int): int = a
+for (g in reflect.module().functions()) {
+    let t = g.type()
+    let v = g.value<fn(int) -> int>()
+    let s = f"{g.name} {t} {g.params()} {g.attributes()} {v != null}"
+}
+let n = TypeInfo.of<Tag>().fields().length()
+""";
+
+// whether the module of `bytes` is refused; one that is read and passes the check is run
+fn refusedOrRun(bytes: uint8[]): bool {
+    try {
+        let m = decode(bytes, 3, "1.0.0-test", "abc");
+        if (check(m).length() > 0) {
+            return true;
+        }
+        let inst = instanceOf(m, ["t"], seed: 3);
+        try {
+            inst.init(Budget { fuel = 2000 });
+        } catch (_) {
+            // a panic of the script is no crash of the VM
+        }
+        return false;
+    } catch (_) {
+        return true;
+    }
+}
+
+// the section's damage takes minutes in one test: each test takes one of these parts of it
+let damageParts: int = 8;
+
+// every byte of the section set to `value`, or every end inside it where `value` is -1
+fn damage(value: int, part: int): void {
+    let m = compiled(asking);
+    let bytes = encode(m, 3, "1.0.0-test", "abc");
+    let without = compiled(asking);
+    without.reflect = [];
+    for (d in without.types) {
+        d.reflect = null;
+    }
+    // where the two first differ, past the header's sums, the section begins
+    let first = encode(without, 3, "1.0.0-test", "abc");
+    var at = first.length() - 4;
+    while (at > 0 && at < bytes.length() && bytes[at - 1] != first[at - 1]) {
+        at -= 1;
+    }
+    var refused = 0;
+    var tried = 0;
+    // one of the parts the section is split in
+    let share = (bytes.length() - at + damageParts - 1) / damageParts;
+    at += part * share;
+    let end = if (at + share < bytes.length()) at + share else bytes.length();
+    while (at < end) {
+        let damaged = List<uint8>.new();
+        var k = 0;
+        for (b in bytes) {
+            if (value < 0 && k >= at) {
+                break;
+            }
+            damaged.push(if (value >= 0 && k == at) value as uint8 else b);
+            k += 1;
+        }
+        if (refusedOrRun(damaged.toArray())) {
+            refused += 1;
+        }
+        tried += 1;
+        at += 1;
+    }
+    assertTrue(tried > 0 && refused > 0, f"{refused} of {tried} refused");
+}
+
+@Test
+fn everyByteSetToZeroPart1(): void {
+    damage(0, 0);
+}
+
+@Test
+fn everyByteSetToZeroPart2(): void {
+    damage(0, 1);
+}
+
+@Test
+fn everyByteSetToZeroPart3(): void {
+    damage(0, 2);
+}
+
+@Test
+fn everyByteSetToZeroPart4(): void {
+    damage(0, 3);
+}
+
+@Test
+fn everyByteSetToZeroPart5(): void {
+    damage(0, 4);
+}
+
+@Test
+fn everyByteSetToZeroPart6(): void {
+    damage(0, 5);
+}
+
+@Test
+fn everyByteSetToZeroPart7(): void {
+    damage(0, 6);
+}
+
+@Test
+fn everyByteSetToZeroPart8(): void {
+    damage(0, 7);
+}
+
+@Test
+fn everyByteSetToOnePart1(): void {
+    damage(1, 0);
+}
+
+@Test
+fn everyByteSetToOnePart2(): void {
+    damage(1, 1);
+}
+
+@Test
+fn everyByteSetToOnePart3(): void {
+    damage(1, 2);
+}
+
+@Test
+fn everyByteSetToOnePart4(): void {
+    damage(1, 3);
+}
+
+@Test
+fn everyByteSetToOnePart5(): void {
+    damage(1, 4);
+}
+
+@Test
+fn everyByteSetToOnePart6(): void {
+    damage(1, 5);
+}
+
+@Test
+fn everyByteSetToOnePart7(): void {
+    damage(1, 6);
+}
+
+@Test
+fn everyByteSetToOnePart8(): void {
+    damage(1, 7);
+}
+
+@Test
+fn everyByteSetTo127Part1(): void {
+    damage(127, 0);
+}
+
+@Test
+fn everyByteSetTo127Part2(): void {
+    damage(127, 1);
+}
+
+@Test
+fn everyByteSetTo127Part3(): void {
+    damage(127, 2);
+}
+
+@Test
+fn everyByteSetTo127Part4(): void {
+    damage(127, 3);
+}
+
+@Test
+fn everyByteSetTo127Part5(): void {
+    damage(127, 4);
+}
+
+@Test
+fn everyByteSetTo127Part6(): void {
+    damage(127, 5);
+}
+
+@Test
+fn everyByteSetTo127Part7(): void {
+    damage(127, 6);
+}
+
+@Test
+fn everyByteSetTo127Part8(): void {
+    damage(127, 7);
+}
+
+@Test
+fn everyByteSetTo255Part1(): void {
+    damage(255, 0);
+}
+
+@Test
+fn everyByteSetTo255Part2(): void {
+    damage(255, 1);
+}
+
+@Test
+fn everyByteSetTo255Part3(): void {
+    damage(255, 2);
+}
+
+@Test
+fn everyByteSetTo255Part4(): void {
+    damage(255, 3);
+}
+
+@Test
+fn everyByteSetTo255Part5(): void {
+    damage(255, 4);
+}
+
+@Test
+fn everyByteSetTo255Part6(): void {
+    damage(255, 5);
+}
+
+@Test
+fn everyByteSetTo255Part7(): void {
+    damage(255, 6);
+}
+
+@Test
+fn everyByteSetTo255Part8(): void {
+    damage(255, 7);
+}
+
+@Test
+fn everyEndInsidePart1(): void {
+    damage(-1, 0);
+}
+
+@Test
+fn everyEndInsidePart2(): void {
+    damage(-1, 1);
+}
+
+@Test
+fn everyEndInsidePart3(): void {
+    damage(-1, 2);
+}
+
+@Test
+fn everyEndInsidePart4(): void {
+    damage(-1, 3);
+}
+
+@Test
+fn everyEndInsidePart5(): void {
+    damage(-1, 4);
+}
+
+@Test
+fn everyEndInsidePart6(): void {
+    damage(-1, 5);
+}
+
+@Test
+fn everyEndInsidePart7(): void {
+    damage(-1, 6);
+}
+
+@Test
+fn everyEndInsidePart8(): void {
+    damage(-1, 7);
+}
+
+@Test
+fn aHostsValuesBehindAnySayNothingOfTheHost(): void {
+    let vm = vmOf();
+    try! vm.host(
+        "game",
+        "struct Pos {\n    x: float\n}\nclass Sprite {\n    fn x(): float\n}\nfn origin(): Pos\nfn sprite(): Sprite\n"
+    );
+    try! vm.implement(
+        "game",
+        "origin",
+        (_, _args) => Value.Struct(StructValue { type = "game.Pos", fields = [Value.Float(1.5)] })
+    );
+    try! vm.implement(
+        "game",
+        "sprite",
+        (_, _args) => Value.Handle(Handle { type = "game.Sprite", id = 77 })
+    );
+    try! vm.implement("game", "Sprite.x", (_, _args) => Value.Float(0.0));
+    let inst = started(
+        vm,
+        src(
+            [
+                "import std.reflect { Field, TypeInfo, typeOf }",
+                "import std.reflect",
+                "import host.game { Pos, Sprite, origin, sprite }",
+                "fn said(x: Any): string {",
+                "    let t = typeOf(x)",
+                "    let out: string[] = [f\"{t.name}|{t.module}|{t.kind}\"]",
+                "    for (f in t.fields()) {",
+                "        out.push(f\"{f.name}: {f.type()} = {f.get(x)}\")",
+                "    }",
+                "    return out.join(\";\")",
+                "}",
+                "pub fn pos(): string = said(origin())",
+                "pub fn held(): string = said(sprite())",
+                "pub fn functions(): string {",
+                "    let out: string[] = []",
+                "    for (f in reflect.module(\"host.game\").functions()) {",
+                "        let p = f.value<fn() -> Pos>()",
+                "        if (let make = p) {",
+                "            out.push(f\"{f.name} gives {make().x}\")",
+                "        } else {",
+                "            out.push(f\"{f.name} {f.type()}\")",
+                "        }",
+                "    }",
+                "    return out.join(\";\")",
+                "}",
+            ]
+        )
+    );
+    assertEq(text(inst, "pos"), "Pos|host.game|TypeKind.Struct;x: float = 1.5");
+    assertEq(text(inst, "held"), "Sprite|host.game|TypeKind.Builtin");
+    assertEq(text(inst, "functions"), "origin gives 1.5;sprite fn() -> Sprite");
+}

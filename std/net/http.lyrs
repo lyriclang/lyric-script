@@ -1,0 +1,1941 @@
+//! HTTP/1.1 (RFC 9110, RFC 9112), client and server, over `std.net` (12 rule 51; Lyric 5's `std.http`): the
+//! messages (`Method`, `Status`, `Headers`, `Request`, `Response`, `Body`), the client (`Client`, `get`, `post`)
+//! and the server (`Server`). A module of the right `net`; under scopes of `net` a request and every redirect of it
+//! reach only what they name. There is no TLS — a `transport` of `ClientOptions` may bring one —, no HTTP/2, no
+//! cookies and no proxy.
+//!
+//! What a peer sends is read strictly: lines end in CR LF, and a message whose framing could be read two ways is
+//! refused. What a script sets is checked before it is sent, so that no header or request can be slipped in.
+
+import std.compress { GzipReader, ZlibReader }
+import std.io { Reader, Writer }
+import std.json
+import std.json { Json }
+import std.net { IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, resolve }
+import std.uri { Uri }
+
+// ---------------------------------------------------------------------------------------------
+// The bounds.
+// ---------------------------------------------------------------------------------------------
+
+// a request line or a status line, and a header line
+private let maxLineBytes: int = 16384
+
+// all the lines of a head together, and how many of them may be fields
+private let maxHeadBytes: int = 65536
+
+private let maxFields: int = 128
+
+// a chunk's size line with its extensions
+private let maxChunkLineBytes: int = 4096
+
+// the interim responses before the final one
+private let maxInterim: int = 16
+
+// what is read and dropped of a body nobody wants, before the connection is closed instead
+private let maxDrainBytes: int = 262144
+
+private let pieceBytes: int = 16384
+
+// ---------------------------------------------------------------------------------------------
+// Errors.
+// ---------------------------------------------------------------------------------------------
+
+/// What `HttpError` is about: a peer that does not speak HTTP/1.1, or a message the script made that HTTP cannot
+/// carry (`Protocol`); redirects that cannot be followed (`Redirects`); a scheme or a URL the client does not do
+/// (`Unsupported`).
+enum HttpErrorKind :: Equatable & Debug {
+    Protocol,
+    Redirects,
+    Unsupported,
+}
+
+/// The error of HTTP beside the `IoError`s of the connection.
+struct HttpError :: Error {
+    kind: HttpErrorKind
+    detail: string
+
+    fn message(): string = match (this.kind) {
+        .Protocol => f"not HTTP: {this.detail}",
+        .Redirects => f"redirect: {this.detail}",
+        .Unsupported => f"unsupported: {this.detail}",
+    }
+}
+
+// what is wrong with a message read, and the status a server answers it with
+private struct Bad :: Error {
+    status: int
+    detail: string
+
+    fn message(): string = this.detail
+}
+
+private fn bad(detail: string, status: int = 400): Bad = Bad { status = status, detail = detail }
+
+private fn protocol(detail: string): HttpError = HttpError { kind = HttpErrorKind.Protocol, detail = detail }
+
+private fn invalidData(detail: string): IoError = IoError { kind = IoErrorKind.InvalidData, detail = detail }
+
+private fn tooSlow(): IoError = IoError { kind = IoErrorKind.TimedOut, detail = "the peer took too long" }
+
+private fn ended(detail: string): IoError = IoError { kind = IoErrorKind.UnexpectedEof, detail = detail }
+
+// ---------------------------------------------------------------------------------------------
+// The messages' words.
+// ---------------------------------------------------------------------------------------------
+
+/// A request's method; `Other` for a token beyond the common ones.
+enum Method :: Equatable & Debug & Display {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Options,
+    Other(string),
+
+    /// The method of a token as it stands on the wire, which counts case.
+    static fn of(token: string): Method = match (token) {
+        "GET" => Method.Get,
+        "HEAD" => Method.Head,
+        "POST" => Method.Post,
+        "PUT" => Method.Put,
+        "DELETE" => Method.Delete,
+        "PATCH" => Method.Patch,
+        "OPTIONS" => Method.Options,
+        _ => Method.Other(token),
+    }
+
+    fn show(): string = match (this) {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Other(t) => t,
+    }
+}
+
+/// A status: its code and its reason phrase.
+struct Status :: Equatable & Debug & Display {
+    code: int
+    reason: string = ""
+
+    /// The status of a code with the reason phrase of RFC 9110 §15.
+    static fn of(code: int): Status = Status { code = code, reason = reasonOf(code) }
+
+    fn isInformational(): bool = this.code >= 100 && this.code < 200
+    fn isSuccess(): bool = this.code >= 200 && this.code < 300
+    fn isRedirect(): bool = this.code >= 300 && this.code < 400
+    fn isClientError(): bool = this.code >= 400 && this.code < 500
+    fn isServerError(): bool = this.code >= 500 && this.code < 600
+
+    fn show(): string = if (this.reason.isEmpty()) f"{this.code}" else f"{this.code} {this.reason}"
+}
+
+private fn reasonOf(code: int): string = match (code) {
+    100 => "Continue",
+    101 => "Switching Protocols",
+    200 => "OK",
+    201 => "Created",
+    202 => "Accepted",
+    204 => "No Content",
+    206 => "Partial Content",
+    301 => "Moved Permanently",
+    302 => "Found",
+    303 => "See Other",
+    304 => "Not Modified",
+    307 => "Temporary Redirect",
+    308 => "Permanent Redirect",
+    400 => "Bad Request",
+    401 => "Unauthorized",
+    403 => "Forbidden",
+    404 => "Not Found",
+    405 => "Method Not Allowed",
+    408 => "Request Timeout",
+    409 => "Conflict",
+    410 => "Gone",
+    411 => "Length Required",
+    413 => "Content Too Large",
+    414 => "URI Too Long",
+    415 => "Unsupported Media Type",
+    417 => "Expectation Failed",
+    422 => "Unprocessable Content",
+    429 => "Too Many Requests",
+    431 => "Request Header Fields Too Large",
+    500 => "Internal Server Error",
+    501 => "Not Implemented",
+    502 => "Bad Gateway",
+    503 => "Service Unavailable",
+    504 => "Gateway Timeout",
+    505 => "HTTP Version Not Supported",
+    _ => "",
+}
+
+/// The header fields of a message, in the order written; names count no case. Any name and value can be set; a name
+/// that is no token, or a value with a CR, a LF, a NUL or another control character, is refused when the message is
+/// sent.
+class Headers {
+    var items: (string, string)[]
+
+    static fn new(): Headers = Headers { items = [] }
+
+    /// The first value of the field, `null` where there is none.
+    fn get(name: string): ?string {
+        let wanted = name.toLower()
+        for ((k, v) in this.items) {
+            if (k.toLower() == wanted) {
+                return v
+            }
+        }
+        return null
+    }
+
+    /// Every value of the field, in order.
+    fn all(name: string): string[] {
+        let wanted = name.toLower()
+        let out: string[] = []
+        for ((k, v) in this.items) {
+            if (k.toLower() == wanted) {
+                out.push(v)
+            }
+        }
+        return out
+    }
+
+    fn has(name: string): bool = this.get(name) != null
+
+    /// Sets the field to this value alone.
+    fn set(name: string, value: string) {
+        this.remove(name)
+        this.items.push((name, value))
+    }
+
+    /// Adds one more value of the field.
+    fn add(name: string, value: string) {
+        this.items.push((name, value))
+    }
+
+    fn remove(name: string) {
+        let wanted = name.toLower()
+        let kept: (string, string)[] = []
+        for ((k, v) in this.items) {
+            if (k.toLower() != wanted) {
+                kept.push((k, v))
+            }
+        }
+        this.items = kept
+    }
+
+    fn length(): int = this.items.length()
+
+    fn pairs(): (string, string)[] = this.items[..]
+
+    // whether a value of the field names the token among its commas
+    private fn names(field: string, token: string): bool {
+        for (v in this.all(field)) {
+            for (part in v.split(",")) {
+                if (part.trim().toLower() == token) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+private fn isTokenByte(b: int): bool {
+    if ((b >= 'a' as int && b <= 'z' as int) || (b >= 'A' as int && b <= 'Z' as int)) {
+        return true
+    }
+    if (b >= '0' as int && b <= '9' as int) {
+        return true
+    }
+    return b"!#$%&'*+-.^_`|~".contains(b)
+}
+
+private fn isToken(s: string): bool {
+    let bytes = s.bytes()
+    for (i in 0..bytes.length()) {
+        if (!isTokenByte(bytes[i])) {
+            return false
+        }
+    }
+    return bytes.length() > 0
+}
+
+// no control character but a tab
+private fn isFieldValue(s: string): bool {
+    let bytes = s.bytes()
+    for (i in 0..bytes.length()) {
+        let b = bytes[i]
+        if ((b < 32 && b != 9) || b == 127) {
+            return false
+        }
+    }
+    return true
+}
+
+// a request target or a host: no blank, no control character, nothing beyond ASCII
+private fn isVisible(s: string): bool {
+    let bytes = s.bytes()
+    for (i in 0..bytes.length()) {
+        if (bytes[i] <= 32 || bytes[i] >= 127) {
+            return false
+        }
+    }
+    return true
+}
+
+// the field lines of `headers` but those the framing writes itself, checked
+private fn writeFields(out: StringBuilder, headers: Headers) {
+    for ((name, value) in headers.items) {
+        if (!isToken(name)) {
+            throw protocol(f"'{name}' is no header name")
+        }
+        if (!isFieldValue(value)) {
+            throw protocol(f"the value of '{name}' holds a control character")
+        }
+        let lower = name.toLower()
+        if (lower != "content-length" && lower != "transfer-encoding") {
+            out.appendStr(name)
+            out.appendStr(": ")
+            out.appendStr(value)
+            out.appendStr("\r\n")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The connection.
+// ---------------------------------------------------------------------------------------------
+
+/// A connection: read, written and closed. `TcpStream` is one; a `transport` of `ClientOptions` gives another,
+/// such as one that speaks TLS.
+interface Stream :: Reader & Writer & Closeable { }
+
+extend TcpStream :: Stream { }
+
+// a stream with what was read of it and not yet taken
+private class Line {
+    stream: Stream
+    held: Bytes
+    // the number a client keeps it under while an exchange uses it
+    var id: int = 0
+    var start: int = 0
+    var end: int = 0
+    // whether a byte has come since the last message began
+    var heard: bool = false
+    var closed: bool = false
+    // set by the exchange's deadline, which closes the stream
+    var late: bool = false
+    // the longest one read or write may wait, where it is bounded
+    var patience: ?Duration = null
+
+    static fn new(stream: Stream): Line = Line { stream = stream, held = Bytes.zeroed(pieceBytes) }
+
+    fn close() {
+        if (!this.closed) {
+            this.closed = true
+            try {
+                this.stream.close()
+            } catch (e) {
+            }
+        }
+    }
+
+    fn fill(): bool {
+        if (this.start < this.end) {
+            return true
+        }
+        this.start = 0
+        this.end = 0
+        this.end = this.pull(this.held)
+        if (this.end > 0) {
+            this.heard = true
+        }
+        return this.end > 0
+    }
+
+    // a line without its CR LF, `null` where the stream ends before its first byte; `status` answers one longer
+    // than `limit`
+    fn read(limit: int, status: int): ?string {
+        var taken: ?Bytes = null
+        var line = Bytes.new()
+        loop {
+            if (!this.fill()) {
+                if (taken == null) {
+                    return null
+                }
+                throw ended("the connection ended inside a line")
+            }
+            let at = __bytesFind(this.held.v, 10, this.start, this.end)
+            let upTo = if (at >= 0) at else this.end
+            if (line.length() + upTo - this.start > limit + 1) {
+                throw bad(f"a line beyond {limit} bytes", status)
+            }
+            line.pushAll(this.held[this.start..upTo])
+            taken = line
+            this.start = if (at >= 0) at + 1 else this.end
+            if (at >= 0) {
+                break
+            }
+        }
+        let n = line.length()
+        if (n == 0 || line[n - 1] != 13) {
+            throw bad("a line that ends in LF alone")
+        }
+        line.truncate(n - 1)
+        if (line.contains(13) || line.contains(0)) {
+            throw bad("a CR or a NUL inside a line")
+        }
+        return string.fromUtf8Lossy(line)
+    }
+
+    // up to `max` bytes into the front of `into`, what is held first; 0 at the end of the stream
+    fn take(into: Bytes, max: int): int {
+        let want = if (max < into.length()) max else into.length()
+        if (want <= 0) {
+            return 0
+        }
+        if (this.start == this.end) {
+            if (want == into.length() && want >= pieceBytes) {
+                return this.pull(into)
+            }
+            if (!this.fill()) {
+                return 0
+            }
+        }
+        let held = this.end - this.start
+        let n = if (want < held) want else held
+        this.held.copyInto(into, 0, this.start, this.start + n)
+        this.start += n
+        return n
+    }
+
+    private fn pull(into: Bytes): int {
+        if (let d = this.patience) {
+            return try withTimeout(d, () => this.stream.read(into)) catch (e: TimedOut) throw tooSlow()
+        }
+        return this.stream.read(into)
+    }
+
+    fn send(bytes: Bytes) {
+        if (let d = this.patience) {
+            try withTimeout(d, () => this.stream.writeAll(bytes)) catch (e: TimedOut) throw tooSlow()
+            return
+        }
+        this.stream.writeAll(bytes)
+    }
+}
+
+// the field lines up to the empty one
+private fn readFields(line: Line): Headers {
+    let out = Headers.new()
+    var total = 0
+    loop {
+        let text = line.read(maxLineBytes, 431) ?? throw ended("the connection ended inside a head")
+        if (text.isEmpty()) {
+            return out
+        }
+        total += text.bytes().length()
+        if (total > maxHeadBytes || out.length() >= maxFields) {
+            throw bad("a head beyond its bounds", 431)
+        }
+        if (text.startsWith(" ") || text.startsWith("\t")) {
+            throw bad("a folded header line")
+        }
+        let colon = text.find(":") ?? throw bad("a header line without ':'")
+        let name = text[0..colon]
+        if (!isToken(name)) {
+            throw bad("a header name that is no token")
+        }
+        let value = trimBlanks(text[colon + 1..text.length()])
+        if (!isFieldValue(value)) {
+            throw bad("a control character in a header value")
+        }
+        out.items.push((name, value))
+    }
+}
+
+// spaces and tabs alone, where `trim` would take more
+private fn trimBlanks(s: string): string = s.trimStartMatches(isBlank).trimEndMatches(isBlank)
+
+private fn isBlank(c: char): bool = c == ' ' || c == '\t'
+
+// a decimal of digits alone, `null` for anything else or one beyond 18 digits
+private fn lengthOf(s: string): ?int {
+    let bytes = s.bytes()
+    let n = bytes.length()
+    if (n == 0 || n > 18) {
+        return null
+    }
+    var out = 0
+    for (i in 0..n) {
+        let d = bytes[i] - '0' as int
+        if (d < 0 || d > 9) {
+            return null
+        }
+        out = out * 10 + d
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The bodies.
+// ---------------------------------------------------------------------------------------------
+
+// how a body is framed: nothing, a count, chunks, the connection's end, a reader, bytes in memory
+private enum Framing {
+    Empty,
+    Fixed,
+    Chunked,
+    UntilClose,
+    Source,
+    Held,
+}
+
+// the framing the fields of a head say: one only
+private fn framingOf(headers: Headers, version11: bool): (Framing, int) {
+    let coding = headers.all("Transfer-Encoding")
+    let count = headers.all("Content-Length")
+    if (coding.length() > 0) {
+        if (count.length() > 0) {
+            throw bad("Transfer-Encoding together with Content-Length")
+        }
+        if (coding.length() != 1 || coding[0].toLower() != "chunked" || !version11) {
+            throw bad("a Transfer-Encoding that is not 'chunked' alone, or of HTTP/1.0")
+        }
+        return (Framing.Chunked, 0)
+    }
+    if (count.length() > 0) {
+        if (count.length() != 1) {
+            throw bad("two Content-Length fields")
+        }
+        let n = lengthOf(count[0]) ?? throw bad("a Content-Length that is no number")
+        return (Framing.Fixed, n)
+    }
+    return (Framing.Empty, -1)
+}
+
+/// The body of a message as a `Reader`, ending where the message does. Its `read` throws an `IoError`:
+/// `UnexpectedEof` where the connection ends inside the body, `InvalidData` for chunks that are wrong, `TimedOut`
+/// past the exchange's deadline.
+class Body :: Reader {
+    private framing: Framing
+    private var line: ?Line = null
+    private var source: ?Reader = null
+    private var held: ?Bytes = null
+    private var at: int = 0
+    // the bytes left: of the body, or of the chunk
+    private var left: int = 0
+    private var done: bool = false
+    private var known: ?int = null
+    // the bytes `readAll` may take, and, where `cap` is not negative, `read` as well
+    private var limit: int = 16777216
+    private var cap: int = -1
+    private var passed: int = 0
+    private var tooLarge: bool = false
+    private var broken: bool = false
+    private var slow: bool = false
+    // run once before the first byte is read, then once when the body has ended
+    private var before: ?fn() -> void = null
+    private var after: ?fn(bool) -> void = null
+    // chunked: whether a chunk's data is still to be closed by its CR LF
+    private var open: bool = false
+
+    /// A body of these bytes.
+    static fn of(bytes: Bytes): Body =
+        Body { framing = Framing.Held, held = bytes, known = bytes.length(), done = bytes.isEmpty() }
+
+    /// A body read from `source` as it is sent, with its length where it is known.
+    static fn from(source: Reader, length: ?int = null): Body =
+        Body { framing = Framing.Source, source = source, known = length }
+
+    /// A body without a byte.
+    static fn empty(): Body = Body { framing = Framing.Empty, known = 0, done = true }
+
+    /// The length where it is known before the body is read.
+    fn length(): ?int = this.known
+
+    /// Whether the body has been read to its end.
+    fn isDone(): bool = this.done
+
+    fn read(into: Bytes): int throws [IoError, Cancelled] {
+        if (into.isEmpty()) {
+            return 0
+        }
+        if (this.broken) {
+            throw invalidData("the body could not be read to its end")
+        }
+        if (this.done) {
+            return 0
+        }
+        var n = 0
+        try {
+            if (let first = this.before) {
+                this.before = null
+                first()
+            }
+            n = this.pull(into)
+        } catch (e: Bad) {
+            this.fail()
+            throw invalidData(e.detail)
+        } catch (e: IoError) {
+            let late = this.isLate()
+            this.slow = e.kind == IoErrorKind.TimedOut
+            this.fail()
+            if (late) {
+                throw IoError { kind = IoErrorKind.TimedOut, detail = "the exchange took too long" }
+            }
+            throw e
+        } catch (e: Cancelled) {
+            this.fail()
+            throw e
+        } catch (e) {
+            this.fail()
+            throw invalidData(e.message())
+        }
+        this.passed += n
+        if (this.cap >= 0 && this.passed > this.cap) {
+            this.tooLarge = true
+            this.fail()
+            throw invalidData(f"the body is larger than the bound of {this.cap} bytes")
+        }
+        return n
+    }
+
+    private fn isLate(): bool {
+        if (let line = this.line) {
+            return line.late
+        }
+        return false
+    }
+
+    private fn pull(into: Bytes): int {
+        return match (this.framing) {
+            .Empty => this.finish(),
+            .Held => this.fromHeld(into),
+            .Source => this.fromSource(into),
+            .Fixed => this.fromCount(into),
+            .Chunked => this.fromChunks(into),
+            .UntilClose => this.toTheEnd(into),
+        }
+    }
+
+    private fn fromHeld(into: Bytes): int {
+        let bytes = this.held ?? Bytes.new()
+        let rest = bytes.length() - this.at
+        let n = if (into.length() < rest) into.length() else rest
+        bytes.copyInto(into, 0, this.at, this.at + n)
+        this.at += n
+        if (this.at == bytes.length()) {
+            this.finish()
+        }
+        return n
+    }
+
+    private fn fromSource(into: Bytes): int {
+        if (let source = this.source) {
+            let n = source.read(into)
+            if (n == 0) {
+                this.finish()
+            }
+            return n
+        }
+        return this.finish()
+    }
+
+    private fn fromCount(into: Bytes): int {
+        let line = this.line ?? throw ended("the connection is gone")
+        let n = line.take(into, this.left)
+        if (n == 0) {
+            throw ended(f"the body ended {this.left} bytes early")
+        }
+        this.left -= n
+        if (this.left == 0) {
+            this.finish()
+        }
+        return n
+    }
+
+    private fn fromChunks(into: Bytes): int {
+        let line = this.line ?? throw ended("the connection is gone")
+        if (this.left == 0) {
+            if (this.open) {
+                let end = line.read(maxChunkLineBytes, 400) ?? throw ended("a chunked body that is not ended")
+                if (!end.isEmpty()) {
+                    throw bad("a chunk that is longer than its size says")
+                }
+                this.open = false
+            }
+            let size = line.read(maxChunkLineBytes, 400) ?? throw ended("a chunked body that is not ended")
+            this.left = chunkSize(size)
+            if (this.left == 0) {
+                readFields(line)
+                this.finish()
+                return 0
+            }
+            this.open = true
+        }
+        let n = line.take(into, this.left)
+        if (n == 0) {
+            throw ended("a chunk ended early")
+        }
+        this.left -= n
+        return n
+    }
+
+    private fn toTheEnd(into: Bytes): int {
+        let line = this.line ?? throw ended("the connection is gone")
+        let n = line.take(into, into.length())
+        if (n == 0) {
+            this.finish()
+        }
+        return n
+    }
+
+    private fn finish(): int {
+        this.done = true
+        if (let then = this.after) {
+            this.after = null
+            try {
+                then(true)
+            } catch (e) {
+                // the end of a body closes or keeps a connection, which cannot fail
+            }
+        }
+        return 0
+    }
+
+    private fn fail() {
+        this.done = true
+        this.broken = true
+        if (let then = this.after) {
+            this.after = null
+            try {
+                then(false)
+            } catch (e) {
+                // the end of a body closes or keeps a connection, which cannot fail
+            }
+        }
+    }
+
+    // the rest, whole, within the bound
+    private fn readAll(): Bytes {
+        let out = Bytes.new()
+        if (let n = this.known) {
+            if (n > this.limit) {
+                this.refuse()
+            }
+        }
+        let piece = Bytes.zeroed(pieceBytes)
+        loop {
+            let n = this.read(piece)
+            if (n == 0) {
+                return out
+            }
+            if (out.length() + n > this.limit) {
+                this.refuse()
+            }
+            out.pushAll(if (n == pieceBytes) piece else piece[0..n])
+        }
+    }
+
+    private fn refuse() {
+        this.tooLarge = true
+        this.fail()
+        throw invalidData(f"the body is larger than the bound of {this.limit} bytes")
+    }
+
+    // reads away what is left, up to `max` bytes; whether the end was reached
+    private fn drain(max: int): bool {
+        let piece = Bytes.zeroed(pieceBytes)
+        var total = 0
+        while (!this.done) {
+            total += this.read(piece)
+            if (total > max) {
+                return false
+            }
+        }
+        return !this.broken
+    }
+}
+
+// the size of a chunk: hex digits, then blanks and an extension at most
+private fn chunkSize(line: string): int {
+    let bytes = line.bytes()
+    var i = 0
+    var size = 0
+    while (i < bytes.length()) {
+        let b = bytes[i]
+        let digit = if (b >= '0' as int && b <= '9' as int) b - '0' as int
+            else if (b >= 'a' as int && b <= 'f' as int) b - 'a' as int + 10
+            else if (b >= 'A' as int && b <= 'F' as int) b - 'A' as int + 10
+            else -1
+        if (digit < 0) {
+            break
+        }
+        size = size * 16 + digit
+        i += 1
+        if (i > 15) {
+            throw bad("a chunk size beyond its bounds")
+        }
+    }
+    if (i == 0) {
+        throw bad("a chunk without a size")
+    }
+    while (i < bytes.length() && (bytes[i] == ' ' as int || bytes[i] == '\t' as int)) {
+        i += 1
+    }
+    if (i < bytes.length() && bytes[i] != ';' as int) {
+        throw bad("a chunk size followed by something else")
+    }
+    return size
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request and response.
+// ---------------------------------------------------------------------------------------------
+
+/// A request: its method, URI, headers and body — bytes (`setBody`), a `Reader` (`body`, with `contentLength`
+/// where known, else sent in chunks) or none.
+class Request {
+    var method: Method
+    var uri: Uri
+    var headers: Headers
+    var body: ?Reader = null
+    var contentLength: ?int = null
+    // the bytes `setBody` gave, which can be sent again
+    private var payload: ?Bytes = null
+
+    static fn new(method: Method, uri: Uri): Request =
+        Request { method = method, uri = uri, headers = Headers.new() }
+
+    static fn get(uri: Uri): Request = Request.new(Method.Get, uri)
+
+    /// A POST of these bytes.
+    static fn post(uri: Uri, body: Bytes, contentType: string = "application/octet-stream"): Request {
+        let out = Request.new(Method.Post, uri)
+        out.headers.set("Content-Type", contentType)
+        out.setBody(body)
+        return out
+    }
+
+    /// Makes these bytes the body.
+    fn setBody(bytes: Bytes) {
+        this.payload = bytes
+        this.body = null
+        this.contentLength = bytes.length()
+    }
+
+    /// Makes the text, UTF-8, the body, with its `Content-Type`.
+    fn setText(text: string, contentType: string = "text/plain; charset=utf-8") {
+        this.headers.set("Content-Type", contentType)
+        this.setBody(text.bytes())
+    }
+
+    /// The body whole — a server's handler reads the request it was given this way —, empty where there is none.
+    /// An `IoError` of kind `InvalidData` for one beyond the bound of the options.
+    fn bytes(): Bytes throws [IoError, Cancelled] {
+        if (let bytes = this.payload) {
+            return bytes
+        }
+        if (let source = this.body) {
+            var bytes = Bytes.new()
+            if (source is Body) {
+                bytes = source.readAll()
+            } else {
+                bytes = Body.from(source).readAll()
+            }
+            // a reader gives its bytes once: they are the body from here on
+            this.setBody(bytes)
+            return bytes
+        }
+        return Bytes.new()
+    }
+
+    /// The body as text, a wrong byte U+FFFD.
+    fn text(): string throws [IoError, Cancelled] = string.fromUtf8Lossy(this.bytes())
+
+    /// The body as JSON; a `JsonError` for one that is none.
+    fn json(): Json throws [IoError, Cancelled, json.JsonError] = parseJson(this.text())
+}
+
+/// A response: the status, the headers and the body. A handler makes one with `of`, `withText`, `withJson`,
+/// `stream` or `empty`.
+class Response {
+    var status: Status
+    var headers: Headers
+    var body: Body
+    // what `bytes` has read of the body
+    private var whole: ?Bytes = null
+
+    /// A response of these bytes; `Content-Type` is set where there are any.
+    static fn of(status: int, body: Bytes, contentType: string = "application/octet-stream"): Response {
+        let headers = Headers.new()
+        if (!body.isEmpty()) {
+            headers.set("Content-Type", contentType)
+        }
+        return Response { status = Status.of(status), headers = headers, body = Body.of(body) }
+    }
+
+    /// A response of the text, UTF-8.
+    static fn withText(text: string, status: int = 200, contentType: string = "text/plain; charset=utf-8"): Response =
+        Response.of(status, text.bytes(), contentType)
+
+    /// A response of the value as JSON.
+    static fn withJson(value: Json, status: int = 200): Response =
+        Response.of(status, formatJson(value).bytes(), "application/json")
+
+    /// A response whose body is read from `source` as it is sent, in chunks where `length` is `null`.
+    static fn stream(
+        status: int,
+        source: Reader,
+        length: ?int = null,
+        contentType: string = "application/octet-stream",
+    ): Response {
+        let headers = Headers.new()
+        headers.set("Content-Type", contentType)
+        return Response { status = Status.of(status), headers = headers, body = Body.from(source, length) }
+    }
+
+    /// A response without a body.
+    static fn empty(status: int): Response =
+        Response { status = Status.of(status), headers = Headers.new(), body = Body.empty() }
+
+    /// The body whole. An `IoError` of kind `InvalidData` for one beyond the bound of the options.
+    fn bytes(): Bytes throws [IoError, Cancelled] {
+        if (let bytes = this.whole) {
+            return bytes
+        }
+        let bytes = this.body.readAll()
+        this.whole = bytes
+        return bytes
+    }
+
+    /// The body as text, a wrong byte U+FFFD.
+    fn text(): string throws [IoError, Cancelled] = string.fromUtf8Lossy(this.bytes())
+
+    /// The body as JSON; a `JsonError` for one that is none.
+    fn json(): Json throws [IoError, Cancelled, json.JsonError] = parseJson(this.text())
+}
+
+// outside the classes, where `json` names their method
+private fn parseJson(text: string): Json = json.parse(text)
+
+private fn formatJson(value: Json): string = json.format(value)
+
+// ---------------------------------------------------------------------------------------------
+// The client.
+// ---------------------------------------------------------------------------------------------
+
+/// The options of a `Client`.
+struct ClientOptions {
+    followRedirects: bool = false
+    maxRedirects: int = 10
+    /// The time one exchange may take, from the connection to the last byte of the body: past it `send` throws
+    /// `TimedOut`, a read of the body an `IoError` of kind `TimedOut`.
+    timeout: ?Duration = null
+    /// Whether a connection is kept for the next request to the same host.
+    keepAlive: bool = true
+    userAgent: string = "lyric-script"
+    /// Makes the connection to a host and port; TCP where `null`. With it `https` is sent through it.
+    transport: ?fn(string, int) -> Stream = null
+    /// Whether a response `Content-Encoding: gzip` or `deflate` is decoded: the request then offers both, and
+    /// the response's headers lose `Content-Encoding` and `Content-Length`.
+    decompress: bool = true
+    /// The bytes `text()`, `bytes()` and `json()` read at most, counted after decompression; a compressed body is
+    /// held to it as it comes, too.
+    maxBodyBytes: int = 16777216
+}
+
+// the deadline of one exchange: a task that closes the connection when the time is over
+private class Deadline {
+    done: Channel<int>
+    var line: ?Line = null
+    var late: bool = false
+
+    static fn start(d: Duration): Deadline {
+        let out = Deadline { done = Channel<int>.new(1) }
+        spawnDetached {
+            try {
+                Select.on(out.done, (x) => {}).timeout(d, () => {
+                    out.late = true
+                    if (let line = out.line) {
+                        line.late = true
+                        line.close()
+                    }
+                }).run()
+            } catch (e: Cancelled) {
+                throw e
+            } catch (e) {
+            }
+        }
+        return out
+    }
+
+    fn watch(line: Line) {
+        this.line = line
+        if (this.late) {
+            line.close()
+            throw TimedOut { }
+        }
+    }
+
+    fn stop() {
+        this.line = null
+        try {
+            this.done.close()
+        } catch (e) {
+        }
+    }
+}
+
+// where a request goes
+private struct Target {
+    host: string
+    port: int
+    key: string
+}
+
+/// A client: it keeps a connection per host for the next request. `close()` closes them, and those of responses
+/// whose bodies were not read to their end; `using` closes it on every way out.
+class Client :: Closeable {
+    private options: ClientOptions
+    private idle: Map<string, Line>
+    private var busy: Map<int, Line>
+    private var count: int = 0
+
+    static fn new(options: ClientOptions = ClientOptions { }): Client =
+        Client { options = options, idle = Map<string, Line>.new(), busy = Map<int, Line>.new() }
+
+    /// A GET of the URI; see `send`.
+    fn get(uri: Uri): Response throws [HttpError, IoError, TimedOut, Cancelled] = this.send(Request.get(uri))
+
+    /// A POST of the bytes to the URI; see `send`.
+    fn post(
+        uri: Uri,
+        body: Bytes,
+        contentType: string = "application/octet-stream",
+    ): Response throws [HttpError, IoError, TimedOut, Cancelled] = this.send(Request.post(uri, body, contentType))
+
+    /// Sends the request and reads the head of its response; the body is read from the response. Redirects are
+    /// followed where the options say so: 303, and 301 and 302 of a POST, as a GET; 307 and 308 with the method and
+    /// the body, which must then be bytes. A redirect to another scheme, host or port takes no `Authorization` and
+    /// no `Cookie` with it, and one from `https` to `http` is not followed.
+    ///
+    /// `HttpError`: `Unsupported` for a URL the client does not do, `Redirects`, `Protocol` for a peer that does
+    /// not speak HTTP/1.1 or a header that cannot be sent; `IoError` where the connection fails, with
+    /// `PermissionDenied` outside the run's scopes; `TimedOut` past `timeout`.
+    fn send(request: Request): Response throws [HttpError, IoError, TimedOut, Cancelled] {
+        try {
+            return this.follow(request)
+        } catch (e: HttpError) {
+            throw e
+        } catch (e: IoError) {
+            throw e
+        } catch (e: TimedOut) {
+            throw e
+        } catch (e: Cancelled) {
+            throw e
+        } catch (e) {
+            // what a transport throws beyond these
+            throw protocol(e.message())
+        }
+    }
+
+    private fn follow(request: Request): Response {
+        var deadline: ?Deadline = null
+        if (let d = this.options.timeout) {
+            deadline = Deadline.start(d)
+        }
+        var handed = false
+        defer {
+            if (!handed) {
+                if (let d = deadline) {
+                    d.stop()
+                }
+            }
+        }
+        var req = request
+        var hops = 0
+        loop {
+            let response = this.sendOnce(req, deadline)
+            let code = response.status.code
+            let moved = code == 301 || code == 302 || code == 303 || code == 307 || code == 308
+            let location = response.headers.get("Location")
+            if (!this.options.followRedirects || !moved || location == null) {
+                handed = true
+                return this.handOut(response, deadline)
+            }
+            hops += 1
+            if (hops > this.options.maxRedirects) {
+                response.body.fail()
+                throw redirects(f"more than {this.options.maxRedirects} redirects")
+            }
+            // the redirect's own body read away, so that the connection can be used again
+            if (!response.body.drain(maxDrainBytes)) {
+                response.body.fail()
+            }
+            req = this.next(req, code, location)
+        }
+    }
+
+    /// Closes every connection.
+    fn close() {
+        for ((_, line) in this.idle) {
+            line.close()
+        }
+        this.idle.clear()
+        for ((_, line) in this.busy) {
+            line.close()
+        }
+        this.busy.clear()
+    }
+
+    // the deadline ends with the body
+    private fn handOut(response: Response, deadline: ?Deadline): Response {
+        if (let d = deadline) {
+            if (response.body.done) {
+                d.stop()
+            } else {
+                let then = response.body.after
+                response.body.after = (whole: bool) => {
+                    d.stop()
+                    if (let f = then) {
+                        f(whole)
+                    }
+                }
+            }
+        }
+        return response
+    }
+
+    private fn next(req: Request, code: int, location: string): Request {
+        let reference = try Uri.parse(location) catch (e: ParseError) throw redirects(f"'{location}' is no URI")
+        let target = req.uri.resolve(reference)
+        let from = req.uri.scheme ?? ""
+        let to = target.scheme ?? ""
+        if (from == "https" && to == "http") {
+            throw redirects("from https to http")
+        }
+        let same = from == to && this.target(req.uri).key == this.target(target).key
+        var method = req.method
+        if ((code == 303 && method != Method.Head) || ((code == 301 || code == 302) && method == Method.Post)) {
+            method = Method.Get
+        }
+        let out = Request.new(method, target)
+        let changed = method != req.method
+        for ((name, value) in req.headers.items) {
+            let lower = name.toLower()
+            if (lower == "host" || lower == "expect") {
+                continue
+            }
+            if (changed && lower.startsWith("content-")) {
+                continue
+            }
+            if (!same && (lower == "authorization" || lower == "cookie" || lower == "proxy-authorization")) {
+                continue
+            }
+            out.headers.add(name, value)
+        }
+        if (!changed) {
+            if (req.body != null) {
+                throw redirects(f"a {code} asks for the body again, and a reader gives it once")
+            }
+            if (let bytes = req.payload) {
+                out.setBody(bytes)
+            }
+        }
+        return out
+    }
+
+    private fn target(uri: Uri): Target {
+        let scheme = (uri.scheme ?? "").toLower()
+        if (scheme == "https" && this.options.transport == null) {
+            throw unsupported("https: Lyric-Script has no TLS yet; the `transport` option of ClientOptions can bring one")
+        }
+        if (scheme != "http" && scheme != "https") {
+            throw unsupported(f"the scheme '{scheme}'")
+        }
+        let host = uri.host ?? ""
+        if (host.isEmpty() || !isVisible(host)) {
+            throw unsupported("the URL names no host")
+        }
+        let port = uri.port ?? (if (scheme == "https") 443 else 80)
+        return Target { host = host, port = port, key = f"{scheme}://{host.toLower()}:{port}" }
+    }
+
+    private fn connect(to: Target): Line {
+        var make: fn(string, int) -> Stream = dial
+        if (let given = this.options.transport) {
+            make = given
+        }
+        if (let d = this.options.timeout) {
+            return Line.new(withTimeout(d, () => make(to.host, to.port)))
+        }
+        return Line.new(make(to.host, to.port))
+    }
+
+    private fn sendOnce(req: Request, deadline: ?Deadline): Response {
+        let to = this.target(req.uri)
+        let head = this.headOf(req)
+        if (let line = this.idle.get(to.key)) {
+            this.idle.remove(to.key)
+            line.heard = false
+            try {
+                return this.exchange(line, to, req, head, deadline)
+            } catch (e: IoError) {
+                // the peer closed the connection while it waited: once more, where asking twice does no harm
+                if (line.heard || !isRepeatable(req)) {
+                    throw e
+                }
+            }
+        }
+        return this.exchange(this.connect(to), to, req, head, deadline)
+    }
+
+    private fn exchange(
+        line: Line,
+        to: Target,
+        req: Request,
+        head: Bytes,
+        deadline: ?Deadline,
+    ): Response {
+        var kept = false
+        this.count += 1
+        line.id = this.count
+        this.busy[line.id] = line
+        defer {
+            if (!kept) {
+                this.drop(line)
+            }
+        }
+        try {
+            if (let d = deadline) {
+                d.watch(line)
+            }
+            var failed: ?IoError = null
+            try {
+                writeRequest(line, req, head)
+            } catch (e: IoError) {
+                // the peer may have answered and closed before it read everything
+                failed = e
+            }
+            var response: ?Response = null
+            try {
+                response = this.readResponse(line, to, req)
+            } catch (e: IoError) {
+                throw failed ?? e
+            }
+            kept = true
+            return response ?? throw ended("no response")
+        } catch (e: IoError) {
+            if (line.late) {
+                throw TimedOut { }
+            }
+            throw e
+        } catch (e: Bad) {
+            throw protocol(e.detail)
+        }
+    }
+
+    private fn drop(line: Line) {
+        line.close()
+        this.busy.remove(line.id)
+    }
+
+    // the request line and the fields, checked
+    private fn headOf(req: Request): Bytes {
+        let method = req.method.show()
+        if (!isToken(method)) {
+            throw protocol(f"'{method}' is no method")
+        }
+        var path = if (req.uri.path.isEmpty()) "/" else req.uri.path
+        if (let query = req.uri.query) {
+            path = f"{path}?{query}"
+        }
+        if (!path.startsWith("/") && path != "*") {
+            path = f"/{path}"
+        }
+        if (!isVisible(path)) {
+            throw protocol("a request target with a blank, a control character or one beyond ASCII")
+        }
+        let out = StringBuilder.new()
+        out.appendStr(f"{method} {path} HTTP/1.1\r\n")
+        if (!req.headers.has("Host")) {
+            let scheme = (req.uri.scheme ?? "http").toLower()
+            var host = req.uri.host ?? ""
+            if (host.contains(":")) {
+                host = f"[{host}]"
+            }
+            if (let port = req.uri.port) {
+                if (port != (if (scheme == "https") 443 else 80)) {
+                    host = f"{host}:{port}"
+                }
+            }
+            out.appendStr(f"Host: {host}\r\n")
+        }
+        if (!req.headers.has("User-Agent") && !this.options.userAgent.isEmpty()) {
+            if (!isFieldValue(this.options.userAgent)) {
+                throw protocol("a control character in the user agent")
+            }
+            out.appendStr(f"User-Agent: {this.options.userAgent}\r\n")
+        }
+        if (this.options.decompress && !req.headers.has("Accept-Encoding")) {
+            out.appendStr("Accept-Encoding: gzip, deflate\r\n")
+        }
+        if (!this.options.keepAlive && !req.headers.has("Connection")) {
+            out.appendStr("Connection: close\r\n")
+        }
+        if (req.body != null) {
+            if (let n = req.contentLength) {
+                out.appendStr(f"Content-Length: {n}\r\n")
+            } else {
+                out.appendStr("Transfer-Encoding: chunked\r\n")
+            }
+        } else if (let bytes = req.payload) {
+            out.appendStr(f"Content-Length: {bytes.length()}\r\n")
+        } else if (req.method == Method.Post || req.method == Method.Put || req.method == Method.Patch) {
+            out.appendStr("Content-Length: 0\r\n")
+        }
+        writeFields(out, req.headers)
+        out.appendStr("\r\n")
+        return out.toString().bytes()
+    }
+
+    private fn readResponse(line: Line, to: Target, req: Request): Response {
+        var status = Status { code = 0 }
+        var headers = Headers.new()
+        var version11 = true
+        var interim = 0
+        loop {
+            let text = line.read(maxLineBytes, 400) ?? throw ended("the connection closed before a response")
+            let (read, v11) = statusLine(text)
+            status = read
+            version11 = v11
+            headers = readFields(line)
+            if (!status.isInformational()) {
+                break
+            }
+            interim += 1
+            if (status.code == 101 || interim > maxInterim) {
+                throw bad("an interim response the client did not ask for")
+            }
+        }
+        var framing = Framing.Empty
+        var length = 0
+        if (req.method != Method.Head && status.code != 204 && status.code != 304) {
+            let (said, n) = framingOf(headers, version11)
+            framing = if (said == Framing.Empty) Framing.UntilClose else said
+            length = n
+        }
+        let reusable = this.options.keepAlive && version11 && framing != Framing.UntilClose
+            && !headers.names("Connection", "close") && !req.headers.names("Connection", "close")
+        var body = Body { framing = framing, line = line, left = if (framing == Framing.Fixed) length else 0 }
+        body.limit = this.options.maxBodyBytes
+        body.known = if (framing == Framing.Fixed) length else if (framing == Framing.Empty) 0 else null
+        body.after = (whole: bool) => {
+            this.busy.remove(line.id)
+            if (whole && reusable && line.start == line.end) {
+                if (let old = this.idle.get(to.key)) {
+                    old.close()
+                }
+                this.idle[to.key] = line
+            } else {
+                line.close()
+            }
+        }
+        if (framing == Framing.Empty || (framing == Framing.Fixed && length == 0)) {
+            body.finish()
+        }
+        if (this.options.decompress && !body.done) {
+            let coding = (headers.get("Content-Encoding") ?? "").toLower()
+            if (coding == "gzip" || coding == "x-gzip" || coding == "deflate") {
+                // the decoder reads its source whole before it gives a byte
+                body.cap = this.options.maxBodyBytes
+                let plain = if (coding == "deflate") Body.from(ZlibReader<Body>.new(body))
+                    else Body.from(GzipReader<Body>.new(body))
+                plain.limit = this.options.maxBodyBytes
+                body = plain
+                headers.remove("Content-Encoding")
+                headers.remove("Content-Length")
+            }
+        }
+        return Response { status = status, headers = headers, body = body }
+    }
+}
+
+private fn redirects(detail: string): HttpError = HttpError { kind = HttpErrorKind.Redirects, detail = detail }
+
+private fn unsupported(detail: string): HttpError = HttpError { kind = HttpErrorKind.Unsupported, detail = detail }
+
+// whether sending the request a second time does what sending it once does (RFC 9110 §9.2.2)
+private fn isRepeatable(req: Request): bool {
+    return req.body == null && match (req.method) {
+        .Get => true,
+        .Head => true,
+        .Options => true,
+        .Put => true,
+        .Delete => true,
+        _ => false,
+    }
+}
+
+// a TCP connection to the host: its addresses in the order the resolver gives them
+private fn dial(host: string, port: int): Stream {
+    var addresses: IpAddr[] = []
+    try {
+        addresses = [IpAddr.parse(host)]
+    } catch (e: ParseError) {
+        addresses = resolve(host)
+    }
+    var failure = IoError { kind = IoErrorKind.NotFound, path = host, detail = "no address" }
+    for (ip in addresses) {
+        try {
+            let stream = TcpStream.connect(SocketAddr { ip = ip, port = port })
+            // each message goes out whole: Nagle's waiting would only hold it back
+            stream.setNoDelay(true)
+            return stream
+        } catch (e: IoError) {
+            failure = e
+        }
+    }
+    throw failure
+}
+
+private fn writeRequest(line: Line, req: Request, head: Bytes) {
+    if (let source = req.body) {
+        line.send(head)
+        sendBody(line, source, req.contentLength)
+        return
+    }
+    if (let bytes = req.payload) {
+        if (bytes.length() <= pieceBytes) {
+            // one write for the head and a small body
+            let whole = head[..]
+            whole.pushAll(bytes)
+            line.send(whole)
+            return
+        }
+        line.send(head)
+        line.send(bytes)
+        return
+    }
+    line.send(head)
+}
+
+// a body read from `source`: of the length said, or in chunks
+private fn sendBody(line: Line, source: Reader, length: ?int) {
+    let piece = Bytes.zeroed(pieceBytes)
+    var sent = 0
+    loop {
+        let n = source.read(piece)
+        if (n == 0) {
+            break
+        }
+        let part = if (n == pieceBytes) piece else piece[0..n]
+        if (let total = length) {
+            if (sent + n > total) {
+                throw protocol(f"the body is longer than the {total} bytes it was said to have")
+            }
+            line.send(part)
+        } else {
+            let chunk = f"{n:x}\r\n".bytes()
+            chunk.pushAll(part)
+            chunk.pushAll(b"\r\n")
+            line.send(chunk)
+        }
+        sent += n
+    }
+    if (let total = length) {
+        if (sent != total) {
+            throw protocol(f"the body gave {sent} of the {total} bytes it was said to have")
+        }
+    } else {
+        line.send(b"0\r\n\r\n")
+    }
+}
+
+private fn statusLine(text: string): (Status, bool) {
+    let version11 = text.startsWith("HTTP/1.1 ")
+    if (!version11 && !text.startsWith("HTTP/1.0 ")) {
+        throw bad("a status line that is none")
+    }
+    let bytes = text.bytes()
+    if (bytes.length() < 13 || bytes[12] != ' ' as int) {
+        throw bad("a status line that is none")
+    }
+    let code = lengthOf(string.fromUtf8Lossy(bytes[9..12])) ?? throw bad("a status code that is no number")
+    if (code < 100) {
+        throw bad("a status code below 100")
+    }
+    return (Status { code = code, reason = string.fromUtf8Lossy(bytes[13..bytes.length()]) }, version11)
+}
+
+/// A GET of the URL with redirects followed, the body read whole: the connection is closed when it returns. For a
+/// body read in pieces take a `Client`.
+///
+/// `ParseError` for a text that is no URI, otherwise as `Client.send` and `Response.bytes`.
+fn get(url: string): Response throws [HttpError, IoError, TimedOut, Cancelled, ParseError] =
+    whole(Request.get(Uri.parse(url)))
+
+/// A POST of the bytes to the URL, otherwise as `get`.
+fn post(
+    url: string,
+    body: Bytes,
+    contentType: string = "application/octet-stream",
+): Response throws [HttpError, IoError, TimedOut, Cancelled, ParseError] =
+    whole(Request.post(Uri.parse(url), body, contentType))
+
+private fn whole(request: Request): Response {
+    using let client = Client.new(ClientOptions { followRedirects = true, keepAlive = false })
+    let response = client.send(request)
+    response.body = Body.of(response.bytes())
+    return response
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server.
+// ---------------------------------------------------------------------------------------------
+
+/// The options of a `Server`.
+struct ServerOptions {
+    /// Whether a connection is kept for the next request.
+    keepAlive: bool = true
+    /// The `Server` header; none where empty.
+    serverName: string = "lyric-script"
+    /// The time a connection has for the head of its next request, the wait between two requests included.
+    headTimeout: Duration = Duration.ofSecs(30)
+    /// The time one read of a request's body, or the sending of one piece of a response, may wait for the peer.
+    ioTimeout: Duration = Duration.ofSecs(30)
+    /// The bytes a request's `bytes()`, `text()` and `json()` read at most; a longer body is answered 413.
+    maxBodyBytes: int = 16777216
+    /// Told the text of what a handler threw; the standard error where `null`.
+    onError: ?fn(string) -> void = null
+}
+
+// a request as read
+private struct Head {
+    request: Request
+    body: Body
+    keepAlive: bool
+    version11: bool
+}
+
+/// An HTTP/1.1 server: `bind`, then `serve` with a handler, which runs until `shutdown`.
+class Server :: Closeable {
+    private listener: TcpListener
+    private options: ServerOptions
+    private waiting: Map<int, Line>
+    // the connections being served, and the channel the last of them closes once the server is shut down
+    private live: Map<int, Line>
+    private gone: Channel<int>
+    private var count: int = 0
+    private var closing: bool = false
+
+    /// A server on the address — port 0 for a free one, which `localAddr` says.
+    static fn bind(addr: SocketAddr, options: ServerOptions = ServerOptions { }): Server =
+        Server {
+            listener = TcpListener.bind(addr),
+            options = options,
+            waiting = Map<int, Line>.new(),
+            live = Map<int, Line>.new(),
+            gone = Channel<int>.new(1),
+        }
+
+    fn localAddr(): SocketAddr = this.listener.localAddr()
+
+    /// Takes connections and serves each on a task of its own, until `shutdown()`; then returns once the requests
+    /// under way are answered. What the handler answers is sent; a handler that throws answers 500 without the
+    /// error's text, which goes to `onError`. A request that cannot be read is answered with its status and the
+    /// connection closed. A panic in a handler ends the run. A cancel closes the server and every connection.
+    fn serve(handler: fn(Request) -> Response) {
+        try {
+            while (!this.closing) {
+                var accepted: ?TcpStream = null
+                try {
+                    accepted = this.listener.accept()
+                } catch (e: IoError) {
+                    if (this.closing || e.kind == IoErrorKind.Closed) {
+                        break
+                    }
+                    this.report(e.message())
+                    sleep(Duration.ofMillis(50))
+                    continue
+                }
+                if (let stream = accepted) {
+                    this.start(stream, handler)
+                }
+            }
+            while (this.live.length() > 0) {
+                this.gone.recv()
+            }
+        } catch (e: Cancelled) {
+            this.shutdown()
+            for ((_, line) in this.live) {
+                line.close()
+            }
+            throw e
+        }
+    }
+
+    // a task of its own, which nobody awaits: a panic in it ends the run at once
+    private fn start(stream: TcpStream, handler: fn(Request) -> Response) {
+        this.count += 1
+        let id = this.count
+        let line = Line.new(stream)
+        this.live[id] = line
+        spawnDetached {
+            try {
+                this.connection(id, stream, line, handler)
+            } catch (e: Cancelled) {
+                throw e
+            } catch (e) {
+                this.report(e.message())
+            }
+        }
+    }
+
+    /// Takes no connection and no further request: `serve` returns once the requests under way are answered.
+    fn shutdown() {
+        this.closing = true
+        try {
+            this.listener.close()
+        } catch (e) {
+        }
+        for ((_, line) in this.waiting) {
+            line.close()
+        }
+        this.waiting.clear()
+    }
+
+    fn close() {
+        this.shutdown()
+    }
+
+    private fn report(text: string) {
+        try {
+            if (let tell = this.options.onError) {
+                tell(text)
+            } else {
+                eprintln(f"http: {text}")
+            }
+        } catch (e) {
+            // an `onError` that throws is told to nobody
+        }
+    }
+
+    // one connection: its requests answered in turn
+    private fn connection(id: int, stream: TcpStream, line: Line, handler: fn(Request) -> Response) {
+        defer {
+            this.waiting.remove(id)
+            this.live.remove(id)
+            line.close()
+            if (this.closing && this.live.length() == 0) {
+                try {
+                    this.gone.close()
+                } catch (e) {
+                }
+            }
+        }
+        try {
+            stream.setNoDelay(true)
+            while (!this.closing) {
+                this.waiting[id] = line
+                line.heard = line.start < line.end
+                var head: ?Head = null
+                try {
+                    head = withTimeout(this.options.headTimeout, () => this.readHead(line))
+                } catch (e: TimedOut) {
+                    if (line.heard) {
+                        this.refuse(line, 408)
+                    }
+                    return
+                } catch (e: Bad) {
+                    this.refuse(line, e.status)
+                    return
+                }
+                this.waiting.remove(id)
+                if (let h = head) {
+                    if (!this.answer(line, h, handler)) {
+                        return
+                    }
+                } else {
+                    return
+                }
+            }
+        } catch (e: IoError) {
+            // the peer is gone
+        }
+    }
+
+    // answers a request that cannot be served, and closes: what the peer still sends is read away first, or the
+    // close would reset the connection and the peer lose the answer
+    private fn refuse(line: Line, status: int) {
+        let reason = reasonOf(status)
+        line.send(f"HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".bytes())
+        this.farewell(line)
+    }
+
+    private fn farewell(line: Line) {
+        try {
+            let stream = line.stream
+            if (stream is TcpStream) {
+                stream.shutdown(Shutdown.Write)
+            }
+            withTimeout(Duration.ofSecs(2), () => {
+                let piece = Bytes.zeroed(pieceBytes)
+                var total = 0
+                while (total <= maxDrainBytes) {
+                    let n = line.stream.read(piece)
+                    if (n == 0) {
+                        break
+                    }
+                    total += n
+                }
+            })
+        } catch (e: IoError) {
+        } catch (e: TimedOut) {
+        }
+        line.close()
+    }
+
+    private fn readHead(line: Line): ?Head {
+        var text = line.read(maxLineBytes, 414)
+        // one empty line before a request line is let pass (RFC 9112 §2.2)
+        if (text == "") {
+            text = line.read(maxLineBytes, 414)
+        }
+        if (text == null) {
+            return null
+        }
+        let parts: string[] = []
+        for (p in text.splitN(" ", 4)) {
+            parts.push(p)
+        }
+        if (parts.length() != 3) {
+            throw bad("a request line that is none")
+        }
+        let version = parts[2]
+        let version11 = version == "HTTP/1.1"
+        if (!version11 && version != "HTTP/1.0") {
+            throw bad("a version the server does not speak", if (version.startsWith("HTTP/")) 505 else 400)
+        }
+        if (!isToken(parts[0])) {
+            throw bad("a method that is no token")
+        }
+        let uri = targetOf(parts[1])
+        let headers = readFields(line)
+        let hosts = headers.all("Host")
+        if (hosts.length() > 1 || (version11 && hosts.length() == 0)) {
+            throw bad("a request needs one Host")
+        }
+        let (framing, length) = framingOf(headers, version11)
+        let body = Body { framing = framing, line = line, left = if (framing == Framing.Fixed) length else 0 }
+        body.limit = this.options.maxBodyBytes
+        body.known = if (framing == Framing.Fixed) length else if (framing == Framing.Empty) 0 else null
+        if (framing == Framing.Empty || (framing == Framing.Fixed && length == 0)) {
+            body.done = true
+        }
+        let request = Request { method = Method.of(parts[0]), uri = uri, headers = headers }
+        request.body = body
+        request.contentLength = body.known
+        let keepAlive = if (version11) !headers.names("Connection", "close")
+            else headers.names("Connection", "keep-alive")
+        return Head { request = request, body = body, keepAlive = keepAlive, version11 = version11 }
+    }
+
+    // runs the handler and sends what it answers; whether the connection goes on
+    private fn answer(line: Line, head: Head, handler: fn(Request) -> Response): bool {
+        let body = head.body
+        var waits = false
+        for (expect in head.request.headers.all("Expect")) {
+            if (expect.toLower() != "100-continue") {
+                this.refuse(line, 417)
+                return false
+            }
+            waits = head.version11 && !body.done
+        }
+        // the client sends the body once it is told to, which is when the handler reads it
+        if (waits) {
+            body.before = () => {
+                waits = false
+                try {
+                    line.send(b"HTTP/1.1 100 Continue\r\n\r\n")
+                } catch (e) {
+                }
+            }
+        }
+        line.patience = this.options.ioTimeout
+        defer {
+            line.patience = null
+        }
+        var response = Response.empty(500)
+        try {
+            response = handler(head.request)
+        } catch (e: Cancelled) {
+            throw e
+        } catch (e) {
+            if (body.tooLarge) {
+                response = Response.empty(413)
+            } else if (body.slow) {
+                response = Response.empty(408)
+            } else if (body.broken) {
+                response = Response.empty(400)
+            } else {
+                this.report(e.message())
+            }
+        }
+        var keep = this.options.keepAlive && head.keepAlive && !this.closing
+            && !response.headers.names("Connection", "close")
+        // what the handler left of the request's body, read away so that the next request starts clean; a client
+        // that still waits to be told sends none, so the connection ends. A response read from a source may read
+        // the request's body as it is sent, so that is read away only after it
+        let later = response.body.framing == Framing.Source
+        if (waits && !body.done && !later) {
+            keep = false
+        } else if (keep && !body.done && !later) {
+            try {
+                keep = body.drain(maxDrainBytes)
+            } catch (e: IoError) {
+                keep = false
+                response = Response.empty(400)
+            }
+        }
+        if (body.broken) {
+            keep = false
+        }
+        try {
+            keep = this.writeResponse(line, head, response, keep)
+        } catch (e: HttpError) {
+            this.report(e.message())
+            keep = false
+            this.writeResponse(line, head, Response.empty(500), false)
+        }
+        if (keep && later && !body.done) {
+            keep = !waits && (try? body.drain(maxDrainBytes)) == true
+        }
+        if (!keep) {
+            this.farewell(line)
+        }
+        return keep
+    }
+
+    // sends a response; whether the connection can still be used
+    private fn writeResponse(
+        line: Line,
+        head: Head,
+        response: Response,
+        keep: bool,
+    ): bool {
+        let code = response.status.code
+        if (code < 200 || code > 999) {
+            throw protocol(f"a response of status {code}")
+        }
+        let reason = if (response.status.reason.isEmpty()) reasonOf(code) else response.status.reason
+        if (!isFieldValue(reason)) {
+            throw protocol("a control character in the reason phrase")
+        }
+        let out = StringBuilder.new()
+        out.appendStr(f"HTTP/1.1 {code} {reason}\r\n")
+        if (!this.options.serverName.isEmpty() && !response.headers.has("Server")) {
+            out.appendStr(f"Server: {this.options.serverName}\r\n")
+        }
+        let bodiless = code == 204 || code == 304
+        let body = response.body
+        var chunked = false
+        var length = body.known
+        if (!bodiless) {
+            if (let n = length) {
+                out.appendStr(f"Content-Length: {n}\r\n")
+            } else if (head.version11) {
+                out.appendStr("Transfer-Encoding: chunked\r\n")
+                chunked = true
+            }
+        }
+        // HTTP/1.0 has no chunks: a body of unknown length ends with the connection
+        let toTheEnd = !bodiless && length == null && !head.version11
+        let goesOn = keep && !toTheEnd
+        if (!goesOn && !response.headers.has("Connection")) {
+            out.appendStr("Connection: close\r\n")
+        } else if (goesOn && !head.version11) {
+            out.appendStr("Connection: keep-alive\r\n")
+        }
+        writeFields(out, response.headers)
+        out.appendStr("\r\n")
+        let start = out.toString().bytes()
+        if (head.request.method == Method.Head || bodiless) {
+            line.send(start)
+            return goesOn
+        }
+        let piece = Bytes.zeroed(pieceBytes)
+        var sent = 0
+        var first = true
+        loop {
+            let n = body.read(piece)
+            if (n == 0) {
+                break
+            }
+            let part = if (n == pieceBytes) piece else piece[0..n]
+            sent += n
+            if (let total = length) {
+                if (sent > total) {
+                    this.report(f"a body longer than the {total} bytes it was said to have")
+                    return false
+                }
+            }
+            // the head goes out with the first piece
+            let data = if (first) start[..] else Bytes.new()
+            first = false
+            if (chunked) {
+                data.pushAll(f"{n:x}\r\n".bytes())
+                data.pushAll(part)
+                data.pushAll(b"\r\n")
+            } else {
+                data.pushAll(part)
+            }
+            line.send(data)
+        }
+        if (first) {
+            line.send(start)
+        }
+        if (chunked) {
+            line.send(b"0\r\n\r\n")
+        }
+        if (let total = length) {
+            if (sent != total) {
+                this.report(f"a body of {sent} of the {total} bytes it was said to have")
+                return false
+            }
+        }
+        return goesOn
+    }
+}
+
+// the path and query of a request target; an absolute one as a whole
+private fn targetOf(target: string): Uri {
+    if (!isVisible(target)) {
+        throw bad("a request target that is none")
+    }
+    if (target.startsWith("/")) {
+        // `//x` is a path here, not a host: the reference is read with a host before it
+        let parsed = try Uri.parse(f"http://h{target}") catch (e: ParseError) throw bad("a request target that is none")
+        if (parsed.fragment != null) {
+            throw bad("a request target with a fragment")
+        }
+        return Uri { path = parsed.path, query = parsed.query }
+    }
+    if (target == "*") {
+        return Uri { path = "*" }
+    }
+    let parsed = try Uri.parse(target) catch (e: ParseError) throw bad("a request target that is none")
+    if (parsed.scheme == null || parsed.host == null) {
+        throw bad("a request target that is none")
+    }
+    return parsed
+}

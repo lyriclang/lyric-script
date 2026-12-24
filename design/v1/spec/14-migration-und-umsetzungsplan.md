@@ -3980,6 +3980,13 @@ Anderthalbfache von `json`.
   `reflect.module("pfad").functions()` und `reflect.module()` für das eigene Modul: Name, Attribute, Funktionswert als
   `Any`; der Pfad ist ein Literal und nennt ein geladenes Modul.
 
+**S10d2, geändert (2026-12-24): Daten statt Code.** Der Prototyp mit einer versteckten Funktion je Typ machte ein leeres
+Skript um 173 % größer, sobald es `typeOf` auf ein `Any` rief (169 Funktionen allein für das Prelude), und um 46 % für
+`typeOf([1, 2])`; auch ohne Felder und Konformanzen blieb es über 100 %. Der Compiler schreibt jetzt einen Abschnitt `reflect` in
+den Bytecode (Format 59), nur in Programmen, die fragen: je Typ Name, Modul, Art, Felder mit Ort und Sichtbarkeit,
+Varianten, Konformanzen; Attribute bleiben Code. `TypeInfo` hält den Deskriptor und das fragende Modul, Natives lesen den
+Abschnitt. Grenzen: 40 % mit allen Typen, 20 %, wo der Typ beim Übersetzen feststeht.
+
 **S10d1 ✔ (2026-12-24).** Die sechs Marker in `std/reflect.lyrs`, Attribute an Feldern und Varianten, die drei
 Schreibweisen, `let`-Konstanten (P69); Kapitel 11 Regeln 2–7, 15 Fälle, 22 Tests. Der Compiler hält die geprüften Werte je
 Deklaration in `Program.attributes`; in den Bytecode kommt noch nichts. Entschieden beim Bau:

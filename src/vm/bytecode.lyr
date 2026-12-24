@@ -2,7 +2,7 @@
 //! promise — a head with the magic, the format, the compiler's version and the source's hash,
 //! then the module. Only the toolchain that wrote it reads it back: a head that does not match is
 //! no file of this toolchain, and the reader says so rather than guessing (01 S10).
-import std.collections { List };
+import std.collections { List, Map };
 import std.core { variants };
 import lyric_script.vm.module {
     Boundary,
@@ -13,6 +13,12 @@ import lyric_script.vm.module {
     MapBoundary,
     MapDesc,
     MigrateDecl,
+    ReflectCase,
+    ReflectField,
+    ReflectType,
+    TypeRef,
+    checkReflect,
+    CheckError,
     Function,
     Handler,
     HostDecl,
@@ -217,7 +223,238 @@ fn encode(module: Module, format: int, version: string, sourceHash: string): uin
         w.word(h.function + 1);
         w.text(h.sig);
     }
+    writeReflect(w, module);
     return w.out.toArray();
+}
+
+/// S10d d2: the reflection section: its names once each, the entries, and which descriptor names
+/// which entry. All counts are 0 for a program that asks of no type.
+fn writeReflect(w: Writer, module: Module): void {
+    let names = Names { };
+    for (e in module.reflect) {
+        names.add(e.name);
+        names.add(e.module);
+        for (f in e.fields) {
+            names.add(f.name);
+        }
+        for (v in e.variants) {
+            names.add(v.name);
+            for (f in v.fields) {
+                names.add(f.name);
+            }
+        }
+    }
+    w.texts(names.list.toArray());
+    w.word(module.reflect.length());
+    for (e in module.reflect) {
+        w.word(names.of(e.name));
+        w.word(names.of(e.module));
+        w.byte(e.kind);
+        w.byte(if (e.made) 1 else 0);
+        writeRefs(w, e.args);
+        writeFields(w, names, e.fields);
+        w.word(e.variants.length());
+        for (v in e.variants) {
+            w.word(names.of(v.name));
+            writeFields(w, names, v.fields);
+            w.word(v.attrs + 1);
+            w.word(v.attrsDesc + 1);
+        }
+        writeRefs(w, e.conforms);
+        w.word(e.attrs + 1);
+        w.word(e.attrsDesc + 1);
+    }
+    let links = List<(int, int)>.new();
+    var k = 0;
+    for (t in module.types) {
+        if (let e = t.reflect) {
+            var at = 0;
+            for (x in module.reflect) {
+                if (same(x, e)) {
+                    links.push((k, at));
+                    break;
+                }
+                at += 1;
+            }
+        }
+        k += 1;
+    }
+    w.word(links.length());
+    for ((desc, at) in links) {
+        w.word(desc);
+        w.word(at);
+    }
+}
+
+fn writeFields(w: Writer, names: Names, fields: ReflectField[]): void {
+    w.word(fields.length());
+    for (f in fields) {
+        w.word(names.of(f.name));
+        w.byte(if (f.isVar) 1 else 0);
+        writeRef(w, f.type);
+        w.word(f.s);
+        w.word(f.r);
+        w.word(f.ns);
+        w.word(f.nr);
+        w.word(f.box + 1);
+        w.byte(f.absent);
+        w.word(f.seen + 1);
+        w.word(f.attrs + 1);
+        w.word(f.attrsDesc + 1);
+    }
+}
+
+fn writeRefs(w: Writer, refs: TypeRef[]): void {
+    w.word(refs.length());
+    for (x in refs) {
+        writeRef(w, x);
+    }
+}
+
+fn writeRef(w: Writer, x: TypeRef): void {
+    match (x) {
+        .Desc(k) => {
+            w.byte(0);
+            w.word(k);
+        }
+        .Param(k) => {
+            w.byte(1);
+            w.word(k);
+        }
+        .Made(shape, parts) => {
+            w.byte(2);
+            w.word(shape);
+            writeRefs(w, parts);
+        }
+    }
+}
+
+/// The reflection section into the descriptors of `types`.
+fn readReflect(r: Reader, types: TypeDesc[]): ReflectType[] throws NotOurs {
+    let names = try r.texts();
+    let entries = List<ReflectType>.new();
+    var n = try r.word();
+    while (n > 0) {
+        let name = try named(r, names);
+        let mod = try named(r, names);
+        let kind = try r.byte();
+        let made = try r.byte() == 1;
+        let args = try readRefs(r, 0);
+        let fields = try readFields(r, names);
+        let variants = List<ReflectCase>.new();
+        var nv = try r.word();
+        while (nv > 0) {
+            let vname = try named(r, names);
+            let vfields = try readFields(r, names);
+            let attrs = try r.word() - 1;
+            let desc = try r.word() - 1;
+            variants.push(
+                ReflectCase { name = vname, fields = vfields, attrs = attrs, attrsDesc = desc }
+            );
+            nv -= 1;
+        }
+        let conforms = try readRefs(r, 0);
+        let attrs = try r.word() - 1;
+        let desc = try r.word() - 1;
+        entries.push(
+            ReflectType {
+                name = name,
+                module = mod,
+                kind = kind,
+                made = made,
+                args = args,
+                fields = fields,
+                variants = variants.toArray(),
+                conforms = conforms,
+                attrs = attrs,
+                attrsDesc = desc,
+                pool = types,
+            }
+        );
+        n -= 1;
+    }
+    var links = try r.word();
+    while (links > 0) {
+        let desc = try r.word();
+        let at = try r.word();
+        if (desc < 0 || desc >= types.length() || at < 0 || at >= entries.length()) {
+            throw NotOurs { reason = "a reflection entry of a type the module does not have" };
+        }
+        types[desc].reflect = entries[at];
+        links -= 1;
+    }
+    return entries.toArray();
+}
+
+fn named(r: Reader, names: string[]): string throws NotOurs {
+    let k = try r.word();
+    if (k < 0 || k >= names.length()) {
+        throw NotOurs { reason = "a name the module does not have" };
+    }
+    return names[k];
+}
+
+fn readFields(r: Reader, names: string[]): ReflectField[] throws NotOurs {
+    let out = List<ReflectField>.new();
+    var n = try r.word();
+    while (n > 0) {
+        let name = try named(r, names);
+        let isVar = try r.byte() == 1;
+        let type = try readRef(r, 0);
+        let s = try r.word();
+        let rr = try r.word();
+        let ns = try r.word();
+        let nr = try r.word();
+        let box = try r.word() - 1;
+        let absent = try r.byte();
+        let seen = try r.word() - 1;
+        let attrs = try r.word() - 1;
+        let desc = try r.word() - 1;
+        out.push(
+            ReflectField {
+                name = name,
+                isVar = isVar,
+                type = type,
+                s = s,
+                r = rr,
+                ns = ns,
+                nr = nr,
+                box = box,
+                absent = absent,
+                seen = seen,
+                attrs = attrs,
+                attrsDesc = desc,
+            }
+        );
+        n -= 1;
+    }
+    return out.toArray();
+}
+
+fn readRefs(r: Reader, depth: int): TypeRef[] throws NotOurs {
+    let out = List<TypeRef>.new();
+    var n = try r.word();
+    while (n > 0) {
+        out.push(try readRef(r, depth));
+        n -= 1;
+    }
+    return out.toArray();
+}
+
+/// A type reference; a damaged file's cannot nest without end.
+fn readRef(r: Reader, depth: int): TypeRef throws NotOurs {
+    if (depth > 64) {
+        throw NotOurs { reason = "a type that nests too deep" };
+    }
+    return match (try r.byte()) {
+        0 => TypeRef.Desc(try r.word()),
+        1 => TypeRef.Param(try r.word()),
+        2 => {
+            let shape = try r.word();
+            TypeRef.Made(shape, try readRefs(r, depth + 1))
+        }
+        _ => throw NotOurs { reason = "a type that is none" },
+    };
 }
 
 /// A type at the boundary as its tag, a list's element after it (S8a3).
@@ -662,10 +899,11 @@ fn decode(
         migrates.push(MigrateDecl { name = hname, function = hfn, sig = hsig });
         nhooks -= 1;
     }
+    let reflect = try readReflect(r, types.toArray());
     if (!r.atEnd()) {
         throw NotOurs { reason = "bytes after the module" };
     }
-    return Module {
+    let module = Module {
         name = name,
         functions = functions.toArray(),
         types = types.toArray(),
@@ -683,7 +921,14 @@ fn decode(
         state = state.toArray(),
         shapes = shapes.toArray(),
         migrates = migrates.toArray(),
+        reflect = reflect,
     };
+    let errors = List<CheckError>.new();
+    checkReflect(module, errors);
+    if (errors.length() > 0) {
+        throw NotOurs { reason = "a reflection section that does not fit its module" };
+    }
+    return module;
 }
 
 /// The number of an operation: its place among the operations, as `Op.all()` lists them. Read
@@ -696,6 +941,23 @@ fn opNumber(op: Op): int {
         }
     }
     return 255;
+}
+
+/// The names of the reflection section, each once.
+class Names {
+    list: List<string> = List<string>.new(),
+    at: Map<string, int> = Map<string, int>.new(),
+
+    mut fn add(s: string): void {
+        if (!this.at.containsKey(s)) {
+            this.at.insert(s, this.list.length());
+            this.list.push(s);
+        }
+    }
+
+    fn of(s: string): int {
+        return this.at.get(s) ?? 0;
+    }
 }
 
 /// Writes numbers little-endian and text as its length and its UTF-8 bytes.

@@ -40,6 +40,85 @@ pub class TypeDesc :: [Identity] {
     var isInterface: bool = false,
     /// Its number among the descriptors of a run, the key of their interning.
     var id: int = -1,
+    /// What `std.reflect` says of the type, `null` where the module holds nothing for it
+    /// (S10d d2): a descriptor made at run time takes its shape's.
+    var reflect: ?ReflectType = null,
+}
+
+/// The kinds of a type as `std.reflect` numbers them, in the order of its `TypeKind`.
+pub let kindStruct: int = 0;
+
+pub let kindClass: int = 1;
+
+pub let kindEnum: int = 2;
+
+pub let kindInterface: int = 3;
+
+pub let kindList: int = 4;
+
+pub let kindTuple: int = 5;
+
+pub let kindOptional: int = 6;
+
+pub let kindFunction: int = 7;
+
+pub let kindBuiltin: int = 8;
+
+/// A type as an entry of the reflection section names it: a descriptor of the module, an argument
+/// of the entry's descriptor, or what the run makes of a shape and its parts, as `inst.t` does.
+pub enum TypeRef :: Debug {
+    Desc(int),
+    Param(int),
+    Made(int, TypeRef[]),
+}
+
+/// How a field's value is held: in a reference register as it is, or to be put in a box; and, for
+/// an optional, how its absence is told.
+pub struct ReflectField :: [Debug] {
+    pub name: string,
+    pub isVar: bool,
+    pub type: TypeRef,
+    /// Its slots among its object's `scalars` and `refs`.
+    pub s: int,
+    pub r: int,
+    pub ns: int,
+    pub nr: int,
+    /// The descriptor of the box its value goes in, -1 where the value is a reference as it is.
+    pub box: int = -1,
+    /// 0 where it is no optional, 1 where `nil` says it is absent, 2 where its last scalar slot
+    /// says so.
+    pub absent: int = 0,
+    /// Who may name it: -1 everyone, `2m` the module `m` alone, `2p + 1` the package `p`.
+    pub seen: int = -1,
+    /// The function that builds its attributes and its function value's descriptor, -1 for none.
+    pub attrs: int = -1,
+    pub attrsDesc: int = -1,
+}
+
+/// A variant of an enum: its name, its payload's fields and attributes.
+pub struct ReflectCase :: [Debug] {
+    pub name: string,
+    pub fields: ReflectField[],
+    pub attrs: int = -1,
+    pub attrsDesc: int = -1,
+}
+
+/// What `std.reflect` says of one type. A generic's shape names its arguments `Param`, resolved
+/// against the arguments of the descriptor it belongs to.
+pub class ReflectType :: [Identity] {
+    pub name: string,
+    pub module: string,
+    pub kind: int,
+    /// Whether the name is made of `name` and the arguments' names, at run time.
+    pub made: bool = false,
+    pub args: TypeRef[] = [],
+    pub fields: ReflectField[] = [],
+    pub variants: ReflectCase[] = [],
+    pub conforms: TypeRef[] = [],
+    pub attrs: int = -1,
+    pub attrsDesc: int = -1,
+    /// The descriptors of the entry's module: what a `TypeRef` names.
+    pub var pool: TypeDesc[] = [],
 }
 
 /// The structural kinds of a descriptor's template: a function type (its parameters, then its
@@ -122,6 +201,9 @@ pub class Module :: [Identity] {
     var shapes: TypeShape[] = [],
     /// S9e: the `@Migrate` hooks, one for a top-level `var` at most.
     var migrates: MigrateDecl[] = [],
+    /// S10d d2: what `std.reflect` says of the types, each entry that of the descriptors that
+    /// name it; empty for a program that asks of none.
+    var reflect: ReflectType[] = [],
 }
 
 /// A top-level `let` or `var` of the script (S9a): its name — that of the binding, `module.path.`
@@ -278,7 +360,121 @@ pub fn check(module: Module): CheckError[] {
         checkFunction(module, f, errors);
     }
     checkTables(module, errors);
+    checkReflect(module, errors);
     return errors.toArray();
+}
+
+/// S10d d2: every place an entry of the reflection section names is one of the module: a
+/// descriptor, a function, a slot of the objects of each descriptor that names the entry.
+pub fn checkReflect(module: Module, errors: List<CheckError>): void {
+    let n = module.types.length();
+    for (e in module.reflect) {
+        var right = e.kind >= 0 && e.kind <= kindBuiltin;
+        for (x in e.args) {
+            right = right && refFits(x, n);
+        }
+        for (x in e.conforms) {
+            right = right && refFits(x, n);
+        }
+        right = right && attrsFit(module, e.attrs, e.attrsDesc);
+        for (f in e.fields) {
+            right = right && memberFits(module, f);
+        }
+        for (v in e.variants) {
+            right = right && attrsFit(module, v.attrs, v.attrsDesc);
+            for (f in v.fields) {
+                right = right && memberFits(module, f);
+            }
+        }
+        if (!right) {
+            errors.push(
+                CheckError {
+                    function = "reflect",
+                    pc = -1,
+                    message = f"the entry of '{e.name}' names what the module has none of",
+                }
+            );
+        }
+    }
+    for (t in module.types) {
+        let e = t.reflect;
+        if (e == null) {
+            continue;
+        }
+        var right = true;
+        for (f in e.fields) {
+            right = right
+                && slotsFit(f.s, f.ns, t.scalarFields.length())
+                && slotsFit(f.r, f.nr, t.refFields.length());
+        }
+        var k = 0;
+        for (v in e.variants) {
+            for (f in v.fields) {
+                if (k < t.variants.length()) {
+                    let o = t.variants[k];
+                    right = right
+                        && slotsFit(f.s, f.ns, o.scalarFields.length())
+                        && slotsFit(f.r, f.nr, o.refFields.length());
+                } else {
+                    right = false;
+                }
+            }
+            k += 1;
+        }
+        if (!right) {
+            errors.push(
+                CheckError {
+                    function = "reflect",
+                    pc = -1,
+                    message = f"the entry of '{t.name}' names slots its objects have not",
+                }
+            );
+        }
+    }
+}
+
+fn refFits(x: TypeRef, types: int): bool {
+    return match (x) {
+        .Desc(k) => k >= 0 && k < types,
+        .Param(k) => k >= 0,
+        .Made(shape, parts) => shape >= 0 && shape < types && partsFit(parts, types),
+    };
+}
+
+fn partsFit(parts: TypeRef[], types: int): bool {
+    for (p in parts) {
+        if (!refFits(p, types)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn attrsFit(module: Module, fi: int, desc: int): bool {
+    if (fi == -1) {
+        return true;
+    }
+    return fi >= 0
+        && fi < module.functions.length()
+        && desc >= 0
+        && desc < module.types.length()
+        && module.functions[fi].paramsS == 0
+        && module.functions[fi].paramsR == 1;
+}
+
+fn memberFits(module: Module, f: ReflectField): bool {
+    return refFits(f.type, module.types.length())
+        && f.s >= 0
+        && f.r >= 0
+        && f.ns >= 0
+        && f.nr >= 0
+        && f.box >= -1
+        && f.box < module.types.length()
+        && f.absent >= 0
+        && f.absent <= 2
+        && (f.absent != 2 || f.ns > 0)
+        && (f.absent != 1 || f.nr > 0)
+        && attrsFit(module, f.attrs, f.attrsDesc);
 }
 
 /// S9a: the state table's and the shapes' slots lie within what holds them, their types are

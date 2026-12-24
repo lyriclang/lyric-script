@@ -1,0 +1,533 @@
+//! What `std.reflect` reads (S10d d2): the natives over the reflection section of the module. A
+//! type is a descriptor the script holds as an opaque handle; the entry that says what the type
+//! is comes with the descriptor, so a type taken before a reload keeps what it was.
+import std.collections { List };
+import lyric_script.vm.descriptor { Interning };
+import lyric_script.vm.heap {
+    HeapRef,
+    ScriptArray,
+    ScriptObject,
+    ScriptString,
+    Nil,
+    ScriptType,
+    TypeValue,
+    nilRef,
+};
+import lyric_script.vm.module {
+    ReflectField,
+    ReflectType,
+    TypeDesc,
+    TypeRef,
+    kindEnum,
+    kindFunction,
+    kindList,
+    kindOptional,
+    kindTuple,
+};
+import lyric_script.vm.native { NativeFn };
+
+/// What a native of reflection gives back beside its registers.
+struct ReflectFault {
+    message: string,
+}
+
+fn fault(message: string): ?ReflectFault {
+    return ReflectFault { message = message };
+}
+
+/// What `which` costs before it starts (01 S5c): a unit for the call and one for each thing it
+/// gives, a name a unit for every 32 bytes.
+fn reflectCost(which: NativeFn, s: uint64[], r: HeapRef[], x: int, y: int): int {
+    let o = r[y];
+    if (!(o is ScriptType)) {
+        return 1;
+    }
+    let e = o.d.reflect;
+    if (e == null) {
+        return 1 + o.d.name.length() / 32;
+    }
+    return match (which) {
+        .ReflectName => 1 + o.d.name.length() / 32,
+        .ReflectMembers => {
+            let v = s[x] as int;
+            1 + (if (v < 0) e.fields.length()
+                else if (v < e.variants.length()) e.variants[v].fields.length() else 0)
+        }
+        .ReflectVariantOf => 1 + e.variants.length(),
+        .ReflectGet => 2,
+        _ => 1,
+    };
+}
+
+/// The name of `d` as a script writes it.
+fn nameOf(d: TypeDesc, interning: Interning, depth: int): string {
+    let e = d.reflect;
+    if (e == null) {
+        return d.name;
+    }
+    if (!e.made || depth > 64) {
+        return e.name;
+    }
+    let names = List<string>.new();
+    var first = -1;
+    for (a in e.args) {
+        if (let t = resolve(a, e, d.args, interning, 0)) {
+            if (first < 0) {
+                first = kindOf(t);
+            }
+            names.push(nameOf(t, interning, depth + 1));
+        }
+    }
+    let all = names.toArray();
+    if (all.length() == 0) {
+        return e.name;
+    }
+    if (e.kind == kindList) {
+        return if (first == kindOptional || first == kindFunction) f"({all[0]})[]"
+            else f"{all[0]}[]";
+    }
+    if (e.kind == kindOptional) {
+        return f"?{all[0]}";
+    }
+    if (e.kind == kindTuple) {
+        return f"({all.join(", ")})";
+    }
+    if (e.kind == kindFunction) {
+        let params = List<string>.new();
+        var k = 0;
+        while (k < all.length() - 1) {
+            params.push(all[k]);
+            k += 1;
+        }
+        return f"fn({params.toArray().join(", ")}) -> {all[all.length() - 1]}";
+    }
+    return f"{e.name}<{all.join(", ")}>";
+}
+
+fn kindOf(d: TypeDesc): int {
+    return if (let e = d.reflect) e.kind else -1;
+}
+
+/// The descriptor `x` names in entry `e` at the arguments `args`, made as `inst.t` makes one.
+fn resolve(
+    x: TypeRef,
+    e: ReflectType,
+    args: TypeDesc[],
+    interning: Interning,
+    depth: int
+): ?TypeDesc {
+    return match (x) {
+        .Desc(k) => if (k >= 0 && k < e.pool.length()) e.pool[k] else null,
+        .Param(k) => if (k >= 0 && k < args.length()) args[k] else null,
+        .Made(shape, parts) => {
+            if (shape < 0 || shape >= e.pool.length() || depth > 64) {
+                return null;
+            }
+            let made = List<TypeDesc>.new();
+            for (p in parts) {
+                if (let t = resolve(p, e, args, interning, depth + 1)) {
+                    made.push(t);
+                } else {
+                    return null;
+                }
+            }
+            interning.instance(e.pool[shape], made.toArray())
+        }
+    };
+}
+
+/// The type of the value `o`: a variant's is its enum's.
+fn typeOfValue(o: HeapRef): ?TypeDesc {
+    if (o is ScriptObject) {
+        return o.typeDesc.parent ?? o.typeDesc;
+    }
+    return null;
+}
+
+/// Whether a module or a package may name a member seen as `seen`: `asker` is the module's number
+/// times 65536 and its package's.
+fn maySee(seen: int, asker: int): bool {
+    if (seen < 0) {
+        return true;
+    }
+    return if ((seen & 1) == 0) asker >> 16 == seen >> 1 else (asker & 65535) == seen >> 1;
+}
+
+fn membersOf(e: ReflectType, v: int): ?ReflectField[] {
+    if (v < 0) {
+        return e.fields;
+    }
+    if (v < e.variants.length()) {
+        return e.variants[v].fields;
+    }
+    return null;
+}
+
+/// Appends `x` to the list `holder`.
+fn give(holder: HeapRef, x: HeapRef): bool {
+    if (!(holder is ScriptArray) || holder.nr != 1) {
+        return false;
+    }
+    holder.r.push(x);
+    holder.n += 1;
+    holder.changes += 1;
+    return true;
+}
+
+fn giveInt(holder: HeapRef, x: int): bool {
+    if (!(holder is ScriptArray) || holder.ns != 1) {
+        return false;
+    }
+    holder.s.push(x as uint64);
+    holder.n += 1;
+    holder.changes += 1;
+    return true;
+}
+
+/// Runs the native `which` of reflection; `types` are the running module's descriptors.
+fn reflectNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    interning: Interning,
+    types: TypeDesc[]
+): ?ReflectFault {
+    if (which == NativeFn.ReflectTypeOf) {
+        let d = typeOfValue(r[y]);
+        if (d == null) {
+            return fault("a value of no type");
+        }
+        r[y] = ScriptType { d = d };
+        return null;
+    }
+    if (which == NativeFn.ReflectOf) {
+        let v = r[y];
+        if (!(v is TypeValue)) {
+            return fault("no descriptor");
+        }
+        r[y] = ScriptType { d = v.d };
+        return null;
+    }
+    let o = r[y];
+    if (!(o is ScriptType)) {
+        return fault("a type's field holds no type");
+    }
+    let d = o.d;
+    if (which == NativeFn.ReflectName) {
+        r[y] = ScriptString { text = nameOf(d, interning, 0) };
+        return null;
+    }
+    let e = d.reflect;
+    match (which) {
+        .ReflectModule => r[y] = ScriptString { text = if (e != null) e.module else "" },
+        .ReflectKind => s[x] = (if (e != null) e.kind else 0) as uint64,
+        .ReflectCount => {
+            let what = s[x] as int;
+            s[x] = 0 as uint64;
+            if (e != null) {
+                s[x] = (if (what == 0) e.args.length()
+                    else if (what == 1) e.variants.length() else e.conforms.length()) as uint64;
+            }
+        }
+        .ReflectItem => {
+            let what = s[x] as int;
+            let k = s[x + 1] as int;
+            if (e == null) {
+                return fault("a type with no items");
+            }
+            let list = if (what == 0) e.args else e.conforms;
+            if (k < 0 || k >= list.length()) {
+                return fault("an item out of range");
+            }
+            if (let t = resolve(list[k], e, d.args, interning, 0)) {
+                r[y] = ScriptType { d = t };
+            } else {
+                return fault("a type the module does not name");
+            }
+        }
+        .ReflectMembers => {
+            let v = s[x] as int;
+            let asker = s[x + 1] as int;
+            let holder = r[y + 1];
+            if (e != null) {
+                if (let fields = membersOf(e, v)) {
+                    var k = 0;
+                    for (f in fields) {
+                        if (maySee(f.seen, asker) && !giveInt(holder, k)) {
+                            return fault("a list of places is none");
+                        }
+                        k += 1;
+                    }
+                }
+            }
+        }
+        .ReflectMemberName | .ReflectMemberVar | .ReflectMemberType => {
+            let v = s[x] as int;
+            let k = s[x + 1] as int;
+            if (e == null) {
+                return fault("a type with no fields");
+            }
+            let fields = membersOf(e, v);
+            if (fields == null || k < 0 || k >= fields.length()) {
+                return fault("a field out of range");
+            }
+            let f = fields[k];
+            if (which == NativeFn.ReflectMemberName) {
+                r[y] = ScriptString { text = f.name };
+            } else if (which == NativeFn.ReflectMemberVar) {
+                s[x] = if (f.isVar) 1 else 0;
+            } else if (let t = resolve(f.type, e, d.args, interning, 0)) {
+                r[y] = ScriptType { d = t };
+            } else {
+                return fault("a type the module does not name");
+            }
+        }
+        .ReflectVariantName => {
+            let v = s[x] as int;
+            if (e == null || v < 0 || v >= e.variants.length()) {
+                return fault("a variant out of range");
+            }
+            r[y] = ScriptString { text = e.variants[v].name };
+        }
+        .ReflectVariantOf => s[x] = variantOf(d, r[y + 1], interning) as uint64,
+        .ReflectGet => {
+            let v = s[x] as int;
+            let k = s[x + 1] as int;
+            let got = get(d, v, k, r[y + 1], interning);
+            s[x] = 0 as uint64;
+            if (got != null) {
+                if (!give(r[y + 2], got)) {
+                    return fault("a list for a value is none");
+                }
+                s[x] = 1;
+            }
+        }
+        .ReflectAttributes => {
+            let v = s[x] as int;
+            let k = s[x + 1] as int;
+            r[y] = nilRef();
+            if (e != null) {
+                var fi = -1;
+                var desc = -1;
+                if (k >= 0) {
+                    let fields = membersOf(e, v);
+                    if (fields == null || k >= fields.length()) {
+                        return fault("a field out of range");
+                    }
+                    fi = fields[k].attrs;
+                    desc = fields[k].attrsDesc;
+                } else if (v < 0) {
+                    fi = e.attrs;
+                    desc = e.attrsDesc;
+                } else if (v < e.variants.length()) {
+                    fi = e.variants[v].attrs;
+                    desc = e.variants[v].attrsDesc;
+                }
+                if (fi >= 0 && desc >= 0 && desc < e.pool.length()) {
+                    // the code that builds them went with the version the type was taken from
+                    if (!sameModule(e.pool, types)) {
+                        return fault(
+                            "the attributes of a type taken before a reload are gone with its code"
+                        );
+                    }
+                    r[y] = ScriptObject {
+                        typeDesc = e.pool[desc],
+                        scalars = [fi as uint64],
+                        refs = [],
+                    };
+                }
+            }
+        }
+        _ => { return fault("no native of reflection"); }
+    }
+    return null;
+}
+
+/// Whether the descriptors an entry names are the running module's.
+fn sameModule(pool: TypeDesc[], types: TypeDesc[]): bool {
+    return pool.length() == types.length() && pool.length() > 0 && same(pool[0], types[0]);
+}
+
+/// Whether a value of type `held` is one of `d`'s: the descriptor itself or, after a reload, the
+/// one of the type by the same name in the same module.
+fn sameType(held: TypeDesc, d: TypeDesc, interning: Interning): bool {
+    if (same(held, d)) {
+        return true;
+    }
+    let a = held.reflect;
+    let b = d.reflect;
+    if (a == null || b == null) {
+        return false;
+    }
+    return a.module == b.module && nameOf(held, interning, 0) == nameOf(d, interning, 0);
+}
+
+/// The place among `d`'s variants of the one `value` is, -1 for none.
+fn variantOf(d: TypeDesc, value: HeapRef, interning: Interning): int {
+    let e = d.reflect;
+    let held = typeOfValue(value);
+    if (e == null || held == null || e.kind != kindEnum || !sameType(held, d, interning)) {
+        return -1;
+    }
+    if (!(value is ScriptObject)) {
+        return -1;
+    }
+    var name = value.typeDesc.base;
+    if (same(value.typeDesc, held)) {
+        // an enum of no payloads: a box of its number
+        let now = held.reflect;
+        if (now == null || value.scalars.length() == 0) {
+            return -1;
+        }
+        let tag = value.scalars[0] as int;
+        if (tag < 0 || tag >= now.variants.length()) {
+            return -1;
+        }
+        name = now.variants[tag].name;
+    }
+    var k = 0;
+    for (v in e.variants) {
+        if (v.name == name) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// The field of the descriptor `held` that stands for field `f` of `d`: the field itself, or,
+/// after a reload, the one of its name and type.
+fn fieldIn(
+    held: TypeDesc,
+    d: TypeDesc,
+    v: int,
+    f: ReflectField,
+    interning: Interning
+): ?ReflectField {
+    if (same(held, d)) {
+        return f;
+    }
+    let now = held.reflect;
+    let was = d.reflect;
+    if (now == null || was == null) {
+        return null;
+    }
+    var at = v;
+    if (v >= 0) {
+        at = -1;
+        var k = 0;
+        for (x in now.variants) {
+            if (v < was.variants.length() && x.name == was.variants[v].name) {
+                at = k;
+            }
+            k += 1;
+        }
+        if (at < 0) {
+            return null;
+        }
+    }
+    let fields = membersOf(now, at);
+    if (fields == null) {
+        return null;
+    }
+    for (x in fields) {
+        if (x.name == f.name) {
+            let mine = resolve(f.type, was, d.args, interning, 0);
+            let theirs = resolve(x.type, now, held.args, interning, 0);
+            if (mine == null || theirs == null) {
+                return null;
+            }
+            if (nameOf(mine, interning, 0) != nameOf(theirs, interning, 0)) {
+                return null;
+            }
+            return x;
+        }
+    }
+    return null;
+}
+
+/// Field `k` of variant `v` (-1 for a struct or a class) of `value`, as a reference; `null` where
+/// `value` is no value of it. No slot is read by another layout than the one of the value's own
+/// descriptor.
+fn get(
+    d: TypeDesc,
+    v: int,
+    k: int,
+    value: HeapRef,
+    interning: Interning
+): ?HeapRef {
+    let e = d.reflect;
+    let held = typeOfValue(value);
+    if (e == null || held == null || !sameType(held, d, interning)) {
+        return null;
+    }
+    let fields = membersOf(e, v);
+    if (fields == null || k < 0 || k >= fields.length()) {
+        return null;
+    }
+    if (!(value is ScriptObject)) {
+        return null;
+    }
+    if (v >= 0) {
+        if (v >= e.variants.length() || value.typeDesc.base != e.variants[v].name) {
+            return null;
+        }
+    }
+    let found = fieldIn(held, d, v, fields[k], interning);
+    if (found == null) {
+        return null;
+    }
+    let f = found;
+    if (f.s + f.ns > value.scalars.length() || f.r + f.nr > value.refs.length()) {
+        return null;
+    }
+    var ns = f.ns;
+    if (f.absent == 1 && value.refs[f.r] is Nil) {
+        return nilRef();
+    }
+    if (f.absent == 2) {
+        if (value.scalars[f.s + ns - 1] == 0) {
+            return nilRef();
+        }
+        ns -= 1;
+    }
+    if (f.box < 0) {
+        return if (f.nr > 0) value.refs[f.r] else null;
+    }
+    let entry = held.reflect;
+    if (entry == null || f.box >= entry.pool.length()) {
+        return null;
+    }
+    // a shape's box is the one its arguments name, where that one has its tables
+    var box = entry.pool[f.box];
+    if (held.args.length() > 0) {
+        if (let t = resolve(f.type, entry, held.args, interning, 0)) {
+            var of = t;
+            if (f.absent > 0 && t.args.length() == 1 && kindOf(t) == kindOptional) {
+                of = t.args[0];
+            }
+            if (of.methods.length() > 0) {
+                box = of;
+            }
+        }
+    }
+    let scalars = List<uint64>.new();
+    var i = 0;
+    while (i < ns) {
+        scalars.push(value.scalars[f.s + i]);
+        i += 1;
+    }
+    let refs = List<HeapRef>.new();
+    i = 0;
+    while (i < f.nr) {
+        refs.push(value.refs[f.r + i]);
+        i += 1;
+    }
+    return ScriptObject {
+        typeDesc = box,
+        scalars = scalars.toArray(),
+        refs = refs.toArray(),
+    };
+}

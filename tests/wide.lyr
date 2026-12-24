@@ -1,15 +1,49 @@
-// What a host loads from a task of its own, whose stack is small: a wide program compiles there.
+// What a host loads from a task of its own, whose stack is small: a wide or a deep program compiles
+// there, and one past a bound is told so (S10i; P4). And what a deadlock says of the failed tasks.
+import std.collections { List };
 import std.core { StringBuilder };
-import std.test { assertEq };
-import lyric_script.embed { vmOf };
+import std.task { Cancelled, spawn, yieldNow };
+import std.test { assertEq, assertTrue };
+import std.thread { Thread };
+import std.time { Duration };
+import lyric_script.embed { LoadError, vmOf };
+import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.value { Value };
 
+/// The first error's code of a load, "" where it loads.
 fn loads(text: string): string {
     try {
         let _ = vmOf().load("t.lyrs", text);
         return "";
+    } catch (e: LoadError) {
+        for (f in e.findings) {
+            if (f.error) {
+                return f.code;
+            }
+        }
+        return e.message();
     } catch (e) {
         return e.message();
     }
+}
+
+fn inTime(): Budget {
+    return Budget { deadline = Duration.ofSecs(120) };
+}
+
+// what `go()` of the script returns, an int or a string
+fn went(text: string): string {
+    let inst = try! vmOf().load("t.lyrs", text);
+    try! inst.init(inTime());
+    let out = match (try! inst.call("go", [], inTime())) {
+        .Ok(.Int(n)) => f"{n}",
+        .Ok(.Str(s)) => s,
+        .Panic(p) => f"panic {p.code}",
+        .Error(e) => f"error {e.message}",
+        _ => "something else",
+    };
+    inst.close();
+    return out;
 }
 
 /// The text of a struct joins a part per field.
@@ -22,4 +56,328 @@ fn aStructOfManyFieldsLoads(): void {
     }
     text.append("}\nprintln(Wide { })\n");
     assertEq(loads(text.toString()), "");
+}
+
+@Test
+fn whatOnceOverflowedAHostsTaskRuns(): void {
+    // a sum in a generic function, a long sum, a chain of calls, parentheses
+    let parts = StringBuilder.new();
+    parts.append("fn f<T>(x: T): string = \"\"");
+    for (k in 0..60) {
+        parts.append(f" + \"{k % 10}\"");
+    }
+    parts.append("\nfn go(): int = f(1).length()\n");
+    assertEq(went(parts.toString()), "60");
+    assertEq(
+        went("fn go(): int {\n    let x = 1\n    return " + "x + ".repeat(200) + "x\n}\n"),
+        "201"
+    );
+    assertEq(went("fn go(): int = [0]" + ".map { it + 1 }".repeat(200) + "[0]\n"), "200");
+    assertEq(
+        went("fn f<T>(x: T, n: int): int = " + "(1 + ".repeat(60) + "n" + ")".repeat(60)
+            + "\nfn go(): int = f(1, 2)\n"),
+        "62"
+    );
+}
+
+@Test
+fn nestingIsBoundedAt128(): void {
+    // the body of `go` is an expression, a level of its own
+    let parens = (n: int): string => "fn go(): int = " + "(1 + ".repeat(n) + "0" + ")".repeat(n)
+        + "\n";
+    assertEq(went(parens(127)), "127");
+    assertEq(loads(parens(128)), "LYS-PAR0045");
+    let blocks = (n: int): string => "fn go(): int {\n" + "{\n".repeat(n) + "return 7\n"
+        + "}\n".repeat(n) + "}\n";
+    assertEq(went(blocks(126)), "7");
+    assertEq(loads(blocks(129)), "LYS-PAR0045");
+    let types = (n: int): string => "fn f(x: " + "List<".repeat(n) + "int" + ">".repeat(n)
+        + ") { }\n";
+    assertEq(loads(types(126)), "");
+    assertEq(loads(types(129)), "LYS-PAR0045");
+    let optionals = (n: int): string => "fn go(): int {\n    let x: " + "?".repeat(n)
+        + "int = null\n    return 1\n}\n";
+    assertEq(went(optionals(126)), "1");
+    assertEq(loads(optionals(129)), "LYS-PAR0045");
+    let tuple = (n: int): string => "fn f(x: int) {\n    match (x) {\n        " + "(1, ".repeat(n)
+        + "a" + ")".repeat(n)
+        + " => { }\n        _ => { }\n    }\n}\n";
+    assertEq(loads(tuple(129)), "LYS-PAR0045");
+    assertEq(loads("import std.io " + "{ a ".repeat(129) + "}".repeat(129) + "\n"), "LYS-PAR0045");
+    assertEq(
+        loads("let x = [0]\nprintln(" + "x[^".repeat(129) + "1" + "]".repeat(129) + ")\n"),
+        "LYS-PAR0045"
+    );
+    // holes inside holes count on: each is a level
+    let holes = (n: int): string => "fn go(): string = " + "f\"{".repeat(n) + "1" + "}\"".repeat(n)
+        + "\n";
+    assertEq(went(holes(20)), "1");
+}
+
+@Test
+fn aSumOfTwoThousandLinksAndNoMore(): void {
+    let sum = (n: int): string => "fn go(): int {\n    let x = 1\n    return " + "x + ".repeat(n)
+        + "x\n}\n";
+    assertEq(went(sum(2000)), "2001");
+    assertEq(loads(sum(2001)), "LYS-PAR0045");
+}
+
+@Test
+fn aChainOfCallsAndOfTypeBrackets(): void {
+    // a call of a method is two links: the member and the call
+    let calls = (n: int): string => "fn go(): string = \"a\"" + ".toUpper()".repeat(n) + "\n";
+    assertEq(went(calls(1000)), "A");
+    assertEq(loads(calls(1001)), "LYS-PAR0045");
+    let lists = (n: int): string => "fn f(x: int" + "[]".repeat(n) + ") { }\n";
+    assertEq(loads(lists(2000)), "");
+    assertEq(loads(lists(2001)), "LYS-PAR0045");
+}
+
+@Test
+fn theChainsThatLeanRight(): void {
+    let coalesce = (n: int): string => "fn f(x: ?int): int = " + "x ?? ".repeat(n)
+        + "3\nfn go(): int = f(null)\n";
+    assertEq(went(coalesce(2000)), "3");
+    assertEq(loads(coalesce(2001)), "LYS-PAR0045");
+    let assign = (n: int): string => "fn go(): int {\n    var x = 1\n    " + "x = ".repeat(n)
+        + "5\n    return x\n}\n";
+    assertEq(went(assign(2000)), "5");
+    assertEq(loads(assign(2001)), "LYS-PAR0045");
+}
+
+@Test
+fn elseIfChains(): void {
+    let chain = (n: int): string => {
+        let text = StringBuilder.new();
+        text.append("fn pick(n: int): int {\n    if (n == 0) {\n        return 0\n    }");
+        for (k in 1..=n) {
+            text.append(f" else if (n == {k}) {{\n        return {k}\n    }}");
+        }
+        text.append("\n    return -1\n}\nfn go(): int = pick(900)\n");
+        return text.toString();
+    };
+    // a link's condition nests in the chain so far, and `==` is a link of its own
+    assertEq(went(chain(1999)), "900");
+    assertEq(loads(chain(2001)), "LYS-PAR0045");
+    let value = (n: int): string => {
+        let text = StringBuilder.new();
+        text.append("fn pick(n: int): int = ");
+        for (k in 0..=n) {
+            text.append(f"if (n == {k}) {k} else ");
+        }
+        text.append("-1\nfn go(): int = pick(900)\n");
+        return text.toString();
+    };
+    assertEq(went(value(1500)), "900");
+    assertEq(loads(value(2001)), "LYS-PAR0045");
+}
+
+@Test
+fn chainsWithinChainsCountTogether(): void {
+    // each of the 100 parentheses begins a chain of 30 that goes on around the next
+    let text = (n: int): string => "fn go(): int {\n    let x = 1\n    return " + "(".repeat(100)
+        + "x"
+        + (" + x".repeat(n) + ")").repeat(100) + "\n}\n";
+    assertEq(went(text(20)), "2001");
+    assertEq(loads(text(21)), "LYS-PAR0045");
+}
+
+@Test
+fn whatIsFlatStaysFlat(): void {
+    // many holes, many alternatives: joined by halves, not one deeper each
+    assertEq(
+        went("fn go(): int {\n    let a = 1\n    return f\"" + "{a},".repeat(3000)
+            + "\".length()\n}\n"),
+        "6000"
+    );
+    let text = StringBuilder.new();
+    text.append("fn pick(a: int): int = match (a) {\n    0");
+    for (k in 1..4000) {
+        text.append(f" | {k}");
+    }
+    text.append(" => 1,\n    _ => 0,\n}\nfn go(): int = pick(3999) + pick(4000)\n");
+    assertEq(went(text.toString()), "1");
+}
+
+@Test
+fn evenWhatNoBoundNamesIsADiagnostic(): void {
+    // a pattern's groups are the engine's to walk, past even the compiler's stack
+    assertEq(
+        loads("let r = re\"" + "(".repeat(200000) + "a" + ")".repeat(200000) + "\"\n"),
+        "LYS-PAR0045"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Programs of no shape in particular.
+// ---------------------------------------------------------------------------------------------
+
+class Dice {
+    var seed: int,
+
+    mut fn below(n: int): int {
+        this.seed = (this.seed * 1103515245 + 12345) % 2147483648;
+        return (this.seed / 65536) % n;
+    }
+}
+
+// an int expression: a shape chosen around a smaller one, `room` levels down at most
+fn shaped(dice: Dice, room: int): string {
+    if (room == 0) {
+        return "x";
+    }
+    // now and then a long run, now and then a tall one
+    let long = if (dice.below(40) == 0) 1 + dice.below(2400) else 1 + dice.below(5);
+    let inner = shaped(dice, room - 1);
+    return match (dice.below(9)) {
+        0 => "(" + inner + ")",
+        1 => "g(" + inner + ")",
+        2 => "[" + inner + "][0]",
+        3 => inner + " + x".repeat(long),
+        4 => "(" + inner + ").toString()" + ".toUpper()".repeat(long) + ".length()",
+        5 => "if (x > 0) " + inner + " else " + "if (x > 1) x else ".repeat(long) + "x",
+        6 => "n ?? ".repeat(long) + inner,
+        7 => "match (x) { _ => " + inner + " }",
+        _ => "-(" + inner + ")",
+    };
+}
+
+// eighty programs of one seed: every one compiles or is told why not
+fn programs(seed: int) {
+    let dice = Dice { seed = seed };
+    var compiled = 0;
+    var told = 0;
+    for (k in 0..80) {
+        let room = if (k % 20 == 0) 60 + dice.below(120) else 1 + dice.below(8);
+        let text = "fn g(a: int): int = a\nlet x = 1\nlet n: ?int = null\nlet v = "
+            + shaped(dice, room) + "\n";
+        let code = loads(text);
+        if (code == "") {
+            compiled += 1;
+        } else {
+            assertTrue(code.startsWith("LYS-"), code);
+            told += 1;
+        }
+    }
+    assertTrue(compiled > 30 && told > 0, f"{compiled} compiled, {told} told");
+}
+
+@Test
+fn everyProgramCompilesOrIsTold(): void {
+    programs(42);
+}
+
+@Test
+fn everyProgramOfASecondSeedToo(): void {
+    programs(7);
+}
+
+@Test
+fn everyProgramOfAThirdSeedToo(): void {
+    programs(1999);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The caller's side.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn aCancelledTaskLoadsAndStaysCancelled(): void {
+    var said = "";
+    let t = spawn((): void => {
+        try {
+            yieldNow();
+        } catch (_) { }
+        said = "loaded " + loads("println(1)\n");
+        try {
+            yieldNow();
+        } catch (_) {
+            said = said + "cancelled still";
+        }
+    });
+    try! yieldNow();
+    t.cancel();
+    try? t.await();
+    assertEq(said, "loaded cancelled still");
+}
+
+@Test
+fn twoTasksAndTwoThreadsLoadAtOnce(): void {
+    let one = spawn((): string => loads("fn f(): int = " + "1 + ".repeat(300) + "1\n"));
+    let two = spawn((): string => loads("println(\n"));
+    let there = Thread.spawn((): string => loads("println(2)\n"));
+    assertEq(try! one.await(), "");
+    assertTrue((try! two.await()).startsWith("LYS-PAR"), "a syntax error");
+    assertEq(try! there.await(), "");
+}
+
+// ---------------------------------------------------------------------------------------------
+// A deadlock names what failed.
+// ---------------------------------------------------------------------------------------------
+
+// the trace of the deadlock `go()` runs into
+fn stuck(text: string): string {
+    let inst = try! vmOf().load("t.lyrs", text);
+    try! inst.init(inTime());
+    let out = match (try! inst.call("go", [], inTime())) {
+        .Panic(p) => p.code + "\n" + p.trace.join("\n"),
+        _ => "no panic",
+    };
+    inst.close();
+    return out;
+}
+
+@Test
+fn aDeadlockShowsTheTasksNobodyAwaited(): void {
+    let out = stuck(
+        """
+        struct Mine :: Error {
+            n: int
+            fn message(): string = f"mine {this.n}"
+        }
+        fn go() {
+            let ch = Channel<int>.new(1)
+            spawn((): int => {
+                let xs: int[] = []
+                return xs[3]
+            })
+            spawn((): int => {
+                throw Mine { n = 7 }
+            })
+            for (i in 0..4) {
+                spawn((): int => {
+                    throw Exception(f"boom {i}")
+                })
+            }
+            // one whose error is taken is not told again
+            let taken = spawn((): int => {
+                throw Exception("taken")
+            })
+            try {
+                taken.await()
+            } catch (e) {
+            }
+            ch.recv()
+        }
+        """
+    );
+    assertTrue(out.startsWith("LYS-RT0018\n"), out);
+    assertTrue(
+        out.contains(
+            "a task nobody awaited panicked [LYS-RT0003]: index 3 out of bounds for length 0\n    at "
+        ),
+        out
+    );
+    assertTrue(out.contains("a task nobody awaited failed: Mine: mine 7\n    at "), out);
+    assertTrue(out.contains("a task nobody awaited failed: Exception: boom 0"), out);
+    assertTrue(!out.contains("boom 1"), out);
+    assertTrue(out.endsWith("and 3 more tasks that failed"), out);
+    assertTrue(!out.contains("taken"), out);
+}
+
+@Test
+fn aDeadlockWithNoFailureSaysWhatItSaid(): void {
+    let out = stuck("fn go() {\n    let ch = Channel<int>.new(1)\n    ch.recv()\n}\n");
+    assertTrue(out.startsWith("LYS-RT0018\n"), out);
+    assertTrue(!out.contains("nobody"), out);
 }

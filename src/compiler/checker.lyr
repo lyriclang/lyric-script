@@ -22306,6 +22306,10 @@ class Checker {
                     )) {
                         return call;
                     }
+                    // every enum says its variant's name, where it declares no `name` (S10d3)
+                    if (this.types[i].kind == .Enum && method == "name") {
+                        return this.enumName(receiver, i, args, at);
+                    }
                     this.errorHelp(
                         "LYS-SEM0012",
                         f"'{this.types[i].name}' has no method '{method}'",
@@ -22904,6 +22908,9 @@ class Checker {
             if (let call = this.blanketStatic(this.selfTy(typeIndex), method, args, at)) {
                 return call;
             }
+            if (info.kind == .Enum && (method == "variants" || method == "fromName")) {
+                return this.enumStatic(typeIndex, method, args, at);
+            }
             var lowerCase = false;
             for (c in info.name.chars()) {
                 lowerCase = !(c >= 'A' && c <= 'Z');
@@ -22942,6 +22949,131 @@ class Checker {
         }
         this.preChecked = checkedArgs;
         return this.callExpecting(posTy, [], method, [m], null, args, at);
+    }
+
+    /// `e.name()`: the name of the variant `e` is (S10d3), by a function of the enum, made once;
+    /// in a generic's body, whose copies have each their own instance, written out where it
+    /// stands.
+    mut fn enumName(receiver: TExpr, i: int, args: Arg[], at: Span): TExpr {
+        if (args.length() != 0) {
+            this.error("LYS-SEM0014", "name() takes no argument", at);
+            return TExpr.Unknown;
+        }
+        let t = typeOf(receiver);
+        if (this.namesParam(t)) {
+            let tmp = this.hidden(t, at);
+            let chain = this.nameChain(TExpr.Local(tmp, t), i);
+            return TExpr.Block([TStmt.SetLocal(tmp, receiver, at.line)], boxE(chain), Ty.Str);
+        }
+        let key = f"name:{i}";
+        var index = this.synth.fns.get(key) ?? -1;
+        if (index < 0) {
+            index = this.functions.length();
+            this.functions.push(FnInfo { name = "#name", owner = i, isStatic = false, line = 1 });
+            this.fnDecls.push(null);
+            this.fnStates.push(FnState.Done);
+            this.synth.fns.insert(key, index);
+            let saved = this.ctx;
+            this.ctx = FnCtx.new(index, Ty.Str, false, false);
+            this.declareLocal("x", t, false, nowhereSpan);
+            let body = this.nameChain(TExpr.Local(0, t), i);
+            let f = this.functions[index];
+            f.params = [ParamInfo { name = "x", ty = t, default = null }];
+            f.returns = Ty.Str;
+            f.locals = this.ctx.locals.toArray();
+            f.boxed = this.ctx.boxed.toArray();
+            f.body = [TStmt.Return(body, 1)];
+            this.ctx = saved;
+        }
+        return TExpr.Call(index, [receiver], Ty.Str);
+    }
+
+    /// The variant's name by the tag of `x`, an enum of type `i`.
+    fn nameChain(x: TExpr, i: int): TExpr {
+        let info = this.types[i];
+        var v = info.variants.length() - 1;
+        var rest = TExpr.Str(if (v >= 0) info.variants[v] else "");
+        v -= 1;
+        while (v >= 0) {
+            let tag = TExpr.Tag(boxE(x));
+            let isV = TExpr.Binary(boxE(tag), BinaryOp.Eq, boxE(TExpr.Int(v)), Ty.Bool);
+            rest = TExpr.If(boxE(isV), boxE(TExpr.Str(info.variants[v])), boxE(rest), Ty.Str);
+            v -= 1;
+        }
+        return rest;
+    }
+
+    /// `E.variants()` and `E.fromName(s)` of an enum none of whose variants holds a value (S10d3):
+    /// the list, fresh at each call, and the variant of exactly that name.
+    mut fn enumStatic(i: int, method: string, args: Arg[], at: Span): TExpr {
+        let info = this.types[i];
+        var plain = info.typeParams.length() == 0;
+        for (fields in info.variantFields) {
+            plain = plain && fields.length() == 0;
+        }
+        if (!plain) {
+            this.error(
+                "LYS-SEM0012",
+                f"'{info.name}' has no static member '{method}': only an enum without type parameters whose variants hold no values has its variants listed",
+                at
+            );
+            return TExpr.Unknown;
+        }
+        let t = Ty.Named(i);
+        let count = if (method == "variants") 0 else 1;
+        if (args.length() != count || (count == 1 && args[0].name != null)) {
+            let written = if (count == 0) "variants()" else "fromName(name)";
+            this.error("LYS-SEM0014", f"'{info.name}.{written}' is how it is called", at);
+            return TExpr.Unknown;
+        }
+        if (method == "variants") {
+            let all = List<TExpr>.new();
+            var k = 0;
+            while (k < info.variants.length()) {
+                all.push(this.unitVariant(i, k, at));
+                k += 1;
+            }
+            return TExpr.ListOp(ListOp.Lit, all.toArray(), Ty.List(boxTy(t)));
+        }
+        let text = this.expr(args[0].value, Ty.Str);
+        let arg = this.fit(text, Ty.Str);
+        if (arg == null) {
+            this.error("LYS-SEM0001", f"expected string, found {this.tyName(typeOf(text))}", at);
+            return TExpr.Unknown;
+        }
+        let result = Ty.Optional(boxTy(t));
+        let key = f"fromName:{i}";
+        var index = this.synth.fns.get(key) ?? -1;
+        if (index < 0) {
+            index = this.functions.length();
+            this.functions.push(
+                FnInfo { name = "#fromName", owner = i, isStatic = true, line = 1 }
+            );
+            this.fnDecls.push(null);
+            this.fnStates.push(FnState.Done);
+            this.synth.fns.insert(key, index);
+            let saved = this.ctx;
+            this.ctx = FnCtx.new(index, result, false, false);
+            this.declareLocal("s", Ty.Str, false, nowhereSpan);
+            let s = TExpr.Local(0, Ty.Str);
+            var rest = TExpr.Null(result);
+            var k = info.variants.length() - 1;
+            while (k >= 0) {
+                let name = TExpr.Str(info.variants[k]);
+                let isV = this.equality(s, BinaryOp.Eq, name, nowhereSpan);
+                let value = TExpr.Wrap(boxE(this.unitVariant(i, k, at)), result);
+                rest = TExpr.If(boxE(isV), boxE(value), boxE(rest), result);
+                k -= 1;
+            }
+            let f = this.functions[index];
+            f.params = [ParamInfo { name = "s", ty = Ty.Str, default = null }];
+            f.returns = result;
+            f.locals = this.ctx.locals.toArray();
+            f.boxed = this.ctx.boxed.toArray();
+            f.body = [TStmt.Return(rest, 1)];
+            this.ctx = saved;
+        }
+        return TExpr.Call(index, [arg], result);
     }
 
     /// The member of `name` a call with `args` reaches on type `i` where it has several (S7c5d2):

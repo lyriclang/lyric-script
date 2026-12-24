@@ -508,6 +508,8 @@ pub class ScriptTask :: HeapRef & Identity {
     // S6c1: cancelled, its waits throw `Cancelled`; detached, nobody waits for it
     var cancelled: bool = false,
     detached: bool = false,
+    // S10i: what it ended with was taken — awaited, looked at, or thrown by its scope
+    var heard: bool = false,
     // S6c2: the task scope it belongs to; none for the top level's
     scope: ?ScriptScope = null,
 
@@ -2752,17 +2754,92 @@ fn schedule(shared: RunShared): Outcome {
             found = true;
         }
     }
-    var frames: string[] = [];
+    let trace = List<string>.new();
     if (let w = waiting) {
-        frames = traceOf(module, w.frames, w.fi, w.pc);
+        for (frame in traceOf(module, w.frames, w.fi, w.pc)) {
+            trace.push(frame);
+        }
     }
+    reportUnheard(shared, trace);
     return Outcome.Panic(
         ScriptPanic {
             code = "LYS-RT0018",
             message = "deadlock: every task waits, and nothing can wake one",
-            trace = frames,
+            trace = trace.toArray(),
         }
     );
+}
+
+/// How many failed tasks a deadlock's report shows.
+let unheardShown: int = 3;
+
+/// The report of the error task `t` ended with: its `message()` asked on a task of its own, as
+/// for an error no frame took. Its type names it where the message cannot be had.
+fn askedOf(shared: RunShared, t: TaskState): ScriptError {
+    let module = shared.module;
+    let value = t.thrown;
+    let typeName = if (value is ScriptObject) (value.typeDesc.parent ?? value.typeDesc).name else "";
+    let report = Report {
+        typeName = typeName,
+        trace = recordLines(module, t.record),
+        messages = List<string>.new(),
+        at = value,
+        suppressed = [],
+        suppressedTexts = List<string>.new(),
+    };
+    let target = methodIn(module, value, module.errorMessage);
+    if (target < 0) {
+        return errorOf(report);
+    }
+    let callee = module.functions[target];
+    let x = TaskState {
+        s = [0 as uint64] * grown(0, callee.scalars),
+        r = refArray(grown(0, callee.refs)),
+        frames = FrameStack.new(),
+        fi = target,
+        report = report,
+    };
+    x.r[0] = value;
+    x.frames.push(CallFrame { function = -1, pc = 0, baseS = 0, baseR = 0 });
+    return match (runTask(x, shared)) {
+        .Error(e) => e,
+        _ => errorOf(report),
+    };
+}
+
+/// Appends to `trace` what the tasks ended with that failed and that nothing took: a deadlock is
+/// often their doing, and nothing else would say so.
+fn reportUnheard(shared: RunShared, trace: List<string>): void {
+    var failed = 0;
+    for (h in shared.tasks) {
+        let out = h.result;
+        if (out == null || h.heard || !failedWith(shared.module, h, out)) {
+            continue;
+        }
+        failed += 1;
+        if (failed > unheardShown) {
+            continue;
+        }
+        match (out) {
+            .Panic(p) => {
+                trace.push(f"a task nobody awaited panicked [{p.code}]: {p.message}");
+                for (frame in p.trace) {
+                    trace.push("    " + frame);
+                }
+            }
+            .Error(_) => {
+                let e = askedOf(shared, h.state);
+                trace.push(f"a task nobody awaited failed: {e.typeName}: {e.message}");
+                for (frame in e.trace) {
+                    trace.push("    " + frame);
+                }
+            }
+            _ => { }
+        }
+    }
+    if (failed > unheardShown) {
+        trace.push(f"and {failed - unheardShown} more tasks that failed");
+    }
 }
 
 /// Whether `v` is the prelude's `Cancelled` (S6c1).
@@ -5201,6 +5278,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 s[bs + a] = 0 as uint64;
                 let h = sc.failed;
                 if (h != null) {
+                    h.heard = true;
                     match (h.result ?? Outcome.Switch) {
                         .Panic(p) => {
                             return Outcome.Panic(p);
@@ -5218,6 +5296,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             .TaskVal => {
                 let o = r[br + c];
                 if (o is ScriptTask) {
+                    o.heard = true;
                     match (o.result ?? Outcome.Void) {
                         .Scalar(v) => {
                             s[bs + a] = v;
@@ -5246,6 +5325,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             .TaskErr => {
                 let o = r[br + b];
                 if (o is ScriptTask) {
+                    o.heard = true;
                     r[br + a] = o.state.thrown;
                 }
                 pc += 1;
@@ -5255,6 +5335,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 let o = r[br + b];
                 var text = "";
                 if (o is ScriptTask) {
+                    o.heard = true;
                     match (o.result ?? Outcome.Void) {
                         .Panic(p) => {
                             text = if (c == 0) p.code
@@ -5846,6 +5927,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                     t.frames = frames;
                     return Outcome.Switch;
                 }
+                o.heard = true;
                 s[bs + a] = 0 as uint64;
                 match (res) {
                     .Scalar(v) => {
@@ -5917,6 +5999,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 if (o is ScriptTask) {
                     let res = o.result;
                     if (res != null) {
+                        o.heard = true;
                         st = match (res) {
                             .Error(_) => if (isCancelled(module, o.state.thrown)) 4 else 2,
                             .Panic(_) => 3,

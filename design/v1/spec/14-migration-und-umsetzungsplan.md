@@ -3987,6 +3987,16 @@ den Bytecode (Format 59), nur in Programmen, die fragen: je Typ Name, Modul, Art
 Varianten, Konformanzen; Attribute bleiben Code. `TypeInfo` hält den Deskriptor und das fragende Modul, Natives lesen den
 Abschnitt. Grenzen: 40 % mit allen Typen, 20 %, wo der Typ beim Übersetzen feststeht.
 
+**S10d2 ✔ (2026-12-24).** `typeOf`, `TypeInfo.of`, `reflect.fields`; Kapitel 11 Regeln 8–15, 14 Fälle, 7 Tests. Über einem leeren
+Skript: 17,9 % mit allen Typen, 11 bis 15 % bei bekanntem Typ, 12 Bytes ohne Reflexion. Mitbehoben: Ein Tupel hinter
+`Debug` oder `Any` beendete die VM beim Drucken; `f<A<B>>()` mit `>>` am Ende einer Typliste ließ sich nicht lesen.
+
+**S10d3, geändert (2026-12-24).** Eine Funktion eines Moduls gibt ihren Wert mit `value<F>(): ?F`, `null`, wo ihr Typ nicht genau
+`F` ist, statt als `Any`: Kein `Any` hält in Script einen Funktionswert (`LYS-SEM0131`), und das bleibt so. `attributes()`
+eines `TypeInfo` aus der Zeit vor einem Reload antwortet aus der laufenden Version und bricht nur ab, wo es den Typ, das
+Feld oder die Variante nicht mehr gibt; `TypeInfo` ist auch `Hashable`. Dazu die Reparatur eines `is` gegen einen Typ aus
+einem Typparameter (`T[]` bei einem Struct), das in einer generischen Funktion falsch antwortet.
+
 **S10d1 ✔ (2026-12-24).** Die sechs Marker in `std/reflect.lyrs`, Attribute an Feldern und Varianten, die drei
 Schreibweisen, `let`-Konstanten (P69); Kapitel 11 Regeln 2–7, 15 Fälle, 22 Tests. Der Compiler hält die geprüften Werte je
 Deklaration in `Program.attributes`; in den Bytecode kommt noch nichts. Entschieden beim Bau:

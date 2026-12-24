@@ -1,0 +1,510 @@
+// Data attributes (S10d d1; Script 09 At, §11): a struct with a target marker of std.reflect,
+// where it may stand, how it is written, what its arguments may be, and what the checker keeps of
+// each for the reflection of d2.
+import std.collections { List };
+import std.core { StringBuilder };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { Checked, ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.compiler.typed { TExpr };
+import lyric_script.loader { loadProgram };
+import lyric_script.stdsrc { stdSource };
+import lyric_script.vm.module { check };
+
+/// The import every script here begins with, a line of its own.
+let markers: string = "import std.reflect { OnAny, OnField, OnFunction, OnInterface, OnType, OnVariant }\n";
+
+/// A program: std.reflect as file 1, the modules given as files 2…, and the entry.
+fn checked(entry: string, mods: (string, string)[]): Checked {
+    let units = List<ProgramUnit>.new();
+    let all = List<(string, string)>.new();
+    all.push(("std.reflect", stdSource("std.reflect") ?? ""));
+    for (m in mods) {
+        all.push(m);
+    }
+    var k = 0;
+    while (k < all.length()) {
+        let (name, text) = all[k];
+        let parsed = parse(text, k + 1);
+        for (e in parsed.errors) {
+            assertEq(e.message, "", "the module parses");
+        }
+        units.push(ProgramUnit { name = name, module = parsed.module, file = k + 1 });
+        k += 1;
+    }
+    let parsed = parse(entry);
+    for (e in parsed.errors) {
+        assertEq(e.message, "", "the entry parses");
+    }
+    return checkModule(parsed.module, units.toArray());
+}
+
+/// The codes of the errors of a script that imports the markers.
+fn codes(text: string, mods: (string, string)[] = []): string[] {
+    let out = List<string>.new();
+    for (e in checked(markers + text, mods).errors) {
+        out.push(e.code);
+    }
+    return out.toArray();
+}
+
+/// As `codes`, with the library's modules the script names loaded, so that it has its maps and
+/// sets.
+fn loadedCodes(text: string): string[] {
+    let l = loadProgram("t.lyrs", markers + text);
+    let imported = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            imported.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                }
+            );
+        }
+    }
+    let c = checkModule(
+        l.parses[0].module,
+        imported.toArray(),
+        l.collections,
+        l.numbers,
+        l.bytes
+    );
+    let out = List<string>.new();
+    for (e in c.errors) {
+        out.push(e.code);
+    }
+    return out.toArray();
+}
+
+/// The first error's message.
+fn message(text: string, mods: (string, string)[] = []): string {
+    for (e in checked(markers + text, mods).errors) {
+        return e.message;
+    }
+    return "";
+}
+
+fn parseCodes(text: string): string[] {
+    let out = List<string>.new();
+    for (e in parse(text).errors) {
+        out.push(e.code);
+    }
+    return out.toArray();
+}
+
+/// A checked program without errors.
+fn accepted(text: string, mods: (string, string)[] = []): Checked {
+    let c = checked(markers + text, mods);
+    for (e in c.errors) {
+        assertEq(e.message, "", "the program checks");
+    }
+    return c;
+}
+
+/// An expression kept for an attribute, written out; `?` for what no constant is.
+fn shown(c: Checked, e: TExpr): string {
+    return match (e) {
+        .Int(n) => f"{n}",
+        .Float(x) => f"f{x}",
+        .Bool(b) => f"{b}",
+        .Str(s) => f"'{s}'",
+        .Null(_) => "null",
+        .Unary(_, v, _) => "-" + shown(c, v.value),
+        .Wrap(v, _) => shown(c, v.value),
+        .Variant(t, v) => c.program.types[t].variants[v],
+        .MakeVariant(t, v, _) => c.program.types[t].variants[v],
+        .ListOp(_, items, _) => "[" + listed(c, items) + "]",
+        .Tuple(items, _) => "(" + listed(c, items) + ")",
+        .New(t, items) => c.program.types[t].name + "{" + listed(c, items) + "}",
+        _ => "?",
+    };
+}
+
+fn listed(c: Checked, items: TExpr[]): string {
+    let out = StringBuilder.new();
+    var first = true;
+    for (x in items) {
+        if (!first) {
+            out.append(", ");
+        }
+        first = false;
+        out.append(shown(c, x));
+    }
+    return out.toString();
+}
+
+/// The index of the type, or of the function, named.
+fn typeAt(c: Checked, name: string): int {
+    var k = 0;
+    while (k < c.program.types.length()) {
+        if (c.program.types[k].name == name) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+fn functionAt(c: Checked, name: string): int {
+    var k = 0;
+    while (k < c.program.functions.length()) {
+        if (c.program.functions[k].name == name) {
+            return k;
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// The attributes kept under `key`, written out.
+fn kept(c: Checked, key: string): string {
+    let found = c.program.attributes.get(key);
+    if (found == null) {
+        return "";
+    }
+    let out = StringBuilder.new();
+    for (d in found) {
+        out.append(shown(c, d.value));
+        out.append(";");
+    }
+    return out.toString();
+}
+
+/// One declaration of each site, `@A` before it.
+fn declarationAt(site: string): string {
+    return match (site) {
+        "OnFunction" => "@A\nfn f() {}\n",
+        "OnType" => "@A\nstruct S { x: int }\n",
+        "OnInterface" => "@A\ninterface I {}\n",
+        "OnField" => "struct S { @A x: int }\n",
+        "OnVariant" => "enum E { @A V, W }\n",
+        _ => "",
+    };
+}
+
+@Test
+fn aMarkerAdmitsItsDeclarationAndOnAnyEveryOne(): void {
+    let sites = ["OnFunction", "OnType", "OnInterface", "OnField", "OnVariant"];
+    let all = ["OnFunction", "OnType", "OnInterface", "OnField", "OnVariant", "OnAny"];
+    for (marker in all) {
+        for (site in sites) {
+            let text = "struct A :: [" + marker + "] { }\n" + declarationAt(site);
+            let admits = marker == site || marker == "OnAny";
+            let want: string[] = if (admits) [] else ["LYS-SEM0065"];
+            assertEq(codes(text), want, f"{marker} at {site}");
+        }
+    }
+}
+
+@Test
+fn aClassAnEnumAndAVariantsNamedFieldAreAdmitted(): void {
+    let a = "struct T :: [OnType] { }\nstruct F :: [OnField] { }\n";
+    assertEq(codes(a + "@T class C {}\n@T enum E { V }\n"), []);
+    assertEq(codes(a + "class C { @F var x: int = 0 }\n"), []);
+    assertEq(codes(a + "enum E { V { @F x: int }, W }\n"), []);
+    assertEq(codes(a + "enum E { V { @T x: int } }\n"), ["LYS-SEM0065"]);
+}
+
+@Test
+fn aStructMayCarrySeveralMarkers(): void {
+    let a = "struct A :: OnFunction & OnField { }\n";
+    assertEq(codes(a + "@A fn f() {}\nstruct S { @A x: int }\n"), []);
+    assertEq(codes(a + "@A struct S { x: int }\n"), ["LYS-SEM0065"]);
+    assertEq(
+        message(a + "@A struct S { x: int }\n"),
+        "'@A' cannot stand before a struct, a class or an enum: 'A' has OnFunction, OnField, and there it needs 'OnType' or 'OnAny' of std.reflect"
+    );
+}
+
+@Test
+fn noMarkerAdmitsAMethodAndAStructWithoutOneIsNoAttribute(): void {
+    let a = "struct A :: [OnAny] { }\n";
+    assertEq(codes(a + "struct S { @A fn m() {} }\n"), ["LYS-SEM0065"]);
+    assertEq(codes(a + "enum E { V\n @A fn m() {} }\n"), ["LYS-SEM0065"]);
+    assertEq(codes(a + "interface I { @A fn m() }\n"), ["LYS-SEM0065"]);
+    assertEq(codes(a + "struct S { }\nextend S { @A fn m() {} }\n"), ["LYS-SEM0065"]);
+    assertEq(codes("struct A { }\n@A fn f() {}\n"), ["LYS-SEM0065"]);
+    assertEq(
+        message("struct A { }\n@A fn f() {}\n"),
+        "'@A' cannot stand before a function: 'A' has no target marker, and there it needs 'OnFunction' or 'OnAny' of std.reflect"
+    );
+}
+
+@Test
+fn anAttributeIsAStructWithoutTypeParameters(): void {
+    assertEq(codes("class A :: [OnAny] { }\n@A fn f() {}\n"), ["LYS-SEM0065"]);
+    assertEq(codes("enum A :: [OnAny] { V }\n@A fn f() {}\n"), ["LYS-SEM0065"]);
+    assertEq(codes("interface A { }\n@A fn f() {}\n"), ["LYS-SEM0065"]);
+    assertEq(codes("struct A<T> :: [OnAny] { n: int = 0 }\n@A fn f() {}\n"), ["LYS-SEM0065"]);
+}
+
+@Test
+fn theThreeFormsBuildTheStruct(): void {
+    let c = accepted(
+        "struct Route :: [OnFunction] { path: string, method: string = \"GET\" }\nstruct Mark :: [OnFunction] { n: int = 7 }\n@Route { path = \"/a\", method = \"PUT\" }\nfn a() {}\n@Route(\"/b\")\nfn b() {}\n@Mark\nfn d() {}\n@Mark { } fn e() {}\n"
+    );
+    assertEq(kept(c, f"fn:{functionAt(c, "a")}"), "Route{'/a', 'PUT'};");
+    assertEq(kept(c, f"fn:{functionAt(c, "b")}"), "Route{'/b', 'GET'};");
+    assertEq(kept(c, f"fn:{functionAt(c, "d")}"), "Mark{7};");
+    assertEq(kept(c, f"fn:{functionAt(c, "e")}"), "Mark{7};");
+}
+
+@Test
+fn parenthesesTakeTheOneFieldWithoutADefault(): void {
+    let two = "struct A :: [OnFunction] { x: int, y: int }\n";
+    let none = "struct A :: [OnFunction] { x: int = 1 }\n";
+    let one = "struct A :: [OnFunction] { x: int, y: int = 1, z: ?int }\n";
+    assertEq(codes(two + "@A(1) fn f() {}\n"), ["LYS-SEM0094"]);
+    assertEq(codes(none + "@A(1) fn f() {}\n"), ["LYS-SEM0094"]);
+    assertEq(codes(none + "@A() fn f() {}\n"), ["LYS-SEM0094"]);
+    assertEq(codes(one + "@A(1, 2) fn f() {}\n"), ["LYS-SEM0094"]);
+    assertEq(codes(one + "@A() fn f() {}\n"), ["LYS-SEM0094"]);
+    // a `?T` field without a default starts as null, so it has one
+    let c = accepted(one + "@A(5) fn f() {}\n");
+    assertEq(kept(c, f"fn:{functionAt(c, "f")}"), "A{5, 1, null};");
+}
+
+@Test
+fn theFieldsAreCheckedAsAStructLiteralsAre(): void {
+    let a = "struct A :: [OnFunction] { x: int, y: int = 1 }\n";
+    assertEq(codes(a + "@A { x = \"s\" } fn f() {}\n"), ["LYS-SEM0001"]);
+    assertEq(codes(a + "@A(\"s\") fn f() {}\n"), ["LYS-SEM0001"]);
+    assertEq(codes(a + "@A { x = 1, z = 2 } fn f() {}\n"), ["LYS-SEM0015"]);
+    assertEq(codes(a + "@A { x = 1, x = 2 } fn f() {}\n"), ["LYS-SEM0070"]);
+    assertEq(codes(a + "@A { y = 2 } fn f() {}\n"), ["LYS-SEM0106"]);
+    assertEq(codes(a + "@A fn f() {}\n"), ["LYS-SEM0106"]);
+    // nothing is kept of an attribute that is refused
+    let c = checked(markers + a + "@A { x = \"s\" } fn f() {}\n", []);
+    assertEq(c.program.attributes.length(), 0);
+}
+
+@Test
+fn aPrivateFieldKeepsAnotherModuleFromWritingTheAttribute(): void {
+    let lib = (
+        "lib",
+        "import std.reflect { OnFunction }\nstruct A :: [OnFunction] { private x: int = 1 }\n"
+    );
+    assertEq(codes("import lib { A }\n@A fn f() {}\n", [lib]), ["LYS-RES0009"]);
+}
+
+@Test
+fn theNameIsAnyNameTheTypeHasThere(): void {
+    let web = (
+        "web",
+        "import std.reflect { OnFunction }\nstruct Route :: [OnFunction] { path: string }\nprivate struct Kept :: [OnFunction] { }\n"
+    );
+    for (text in [
+        "import web { Route }\n@Route(\"/\") fn f() {}\n",
+        "import web { Route as R }\n@R(\"/\") fn f() {}\n",
+        "import web\n@web.Route(\"/\") fn f() {}\n",
+        "import web as w\n@w.Route { path = \"/\" } fn f() {}\n",
+        "import web { Route }\ntype R = Route\n@R(\"/\") fn f() {}\n",
+    ]) {
+        let c = accepted(text, [web]);
+        assertEq(kept(c, f"fn:{functionAt(c, "f")}"), "Route{'/'};", text);
+    }
+    assertEq(codes("import web\n@web.Kept fn f() {}\n", [web]), ["LYS-RES0009"]);
+    assertEq(codes("@Route(\"/\") fn f() {}\n", [web]), ["LYS-SEM0011"]);
+    assertEq(codes("import web\n@web.Nope fn f() {}\n", [web]), ["LYS-SEM0011"]);
+}
+
+@Test
+fn aStructOfTheScriptTakesANameOfTheCompilersList(): void {
+    let own = "struct Migrate :: [OnFunction] { n: int = 1 }\nstruct Requires :: [OnFunction] { n: int }\n";
+    // `@Migrate` on a function that is no hook: the struct's data, and the function keeps its name
+    let c = accepted(own + "@Migrate\n@Requires(2)\nfn f() {}\nfn g() { f() }\n");
+    assertEq(kept(c, f"fn:{functionAt(c, "f")}"), "Migrate{1};Requires{2};");
+    assertEq(c.program.migrates.length(), 0);
+    // without such a struct the name is the compiler's
+    let hook = accepted("var score: int = 0\n@Migrate\nfn score(old: int): int = old\n");
+    assertEq(hook.program.migrates.length(), 1);
+    assertEq(codes("@Requires(\"saves\") fn f() {}\n"), ["LYS-SEM0065"]);
+    // one without a marker is still the script's: it is no attribute
+    assertEq(codes("struct Migrate { }\n@Migrate fn f() {}\n"), ["LYS-SEM0065"]);
+    // an interface of the name takes nothing: the name stays the compiler's
+    assertEq(codes("interface Requires { }\n@Requires(\"saves\") fn f() {}\n"), ["LYS-SEM0065"]);
+}
+
+@Test
+fn anAttributeStandsBeforeAFieldAndAVariant(): void {
+    for (text in [
+        "struct S {\n    @A\n    x: int\n}\n",
+        "struct S { @A x: int, @A @B y: int }\n",
+        "class C { @A private var x: int = 0 }\n",
+        "enum E {\n    @A\n    V\n    @B W(int)\n}\n",
+        "enum E { V { @A x: int, @B y: int } }\n",
+        "enum E { @A V, @B fn m() {} }\n",
+    ]) {
+        assertEq(parseCodes(text), [], text);
+    }
+    for (text in [
+        "@A import std.reflect\n",
+        "@A type N = int\n",
+        "@A let x = 1\n",
+        "@A println(1)\n",
+        "@A extend int { }\n",
+        "struct S { @A static let zero: int = 0 }\n",
+        "struct S { @A type Item = int }\n",
+        "enum E { V\n @A static let zero: int = 0 }\n",
+        "interface I { @A type Item }\n",
+        "fn f() {}\n@A\n",
+    ]) {
+        assertEq(parseCodes(text), ["LYS-PAR0042"], text);
+    }
+}
+
+@Test
+fn everyConstantFormIsKept(): void {
+    let c = accepted(
+        "enum Method { Get, Put(int) }\nstruct A :: [OnFunction] {\n    i: int\n    f: float\n    b: bool\n    s: string\n    l: int[]\n    t: (int, string)\n    m: Method\n    n: Method\n    o: ?int\n}\n@A { i = -1, f = 2, b = true, s = \"x\", l = [1, -2], t = (3, \"y\"), m = .Get, n = Method.Get, o = null }\nfn f() {}\n"
+    );
+    assertEq(
+        kept(c, f"fn:{functionAt(c, "f")}"),
+        "A{-1, f2.0, true, 'x', [1, -2], (3, 'y'), Get, Get, null};"
+    );
+}
+
+@Test
+fn aLetIsPutInItsPlace(): void {
+    // of this module and of another, through other `let`s, by every name it has
+    let lib = (
+        "lib",
+        "let root = \"/r\"\nlet paths: string[] = [root]\nenum Method { Get }\nlet get: Method = .Get\nprivate let secret = 1\n"
+    );
+    let a = "struct A :: [OnFunction] { p: string[], q: string, r: float }\n";
+    for (text in [
+        "import lib { paths, root }\nlet one = 1\n@A { p = paths, q = root, r = one }\nfn f() {}\n",
+        "import lib { paths as p, root as q }\nlet one = 1\nlet two = one\n@A { p = p, q = q, r = two }\nfn f() {}\n",
+        "import lib\nlet one = 1\n@A { p = lib.paths, q = lib.root, r = one }\nfn f() {}\n",
+        "import lib as l\n@A { p = l.paths, q = l.root, r = 1 }\nfn f() {}\n",
+    ]) {
+        let c = accepted(a + text, [lib]);
+        assertEq(kept(c, f"fn:{functionAt(c, "f")}"), "A{['/r'], '/r', f1.0};", text);
+    }
+    // a variant through a module's name, and a `let` that comes after its use
+    let e = accepted(
+        "import lib\nstruct B :: [OnFunction] { m: lib.Method, n: lib.Method, k: int }\n@B { m = lib.get, n = lib.Method.Get, k = later }\nfn f() {}\nlet later = 4\n",
+        [lib]
+    );
+    assertEq(kept(e, f"fn:{functionAt(e, "f")}"), "B{Get, Get, 4};");
+    let hidden = "import lib\nstruct B :: [OnFunction] { n: int }\n@B(lib.secret) fn f() {}\n";
+    assertEq(codes(hidden, [lib]), ["LYS-RES0009"]);
+}
+
+@Test
+fn whatRunsIsNoConstant(): void {
+    let a = "struct A :: [OnFunction] { n: int }\nstruct S :: [OnFunction] { s: string }\nfn one(): int = 1\n";
+    for (text in [
+        "@A(one()) fn f() {}\n",
+        "@A(1 + 1) fn f() {}\n",
+        "var v = 1\n@A(v) fn f() {}\n",
+        "let called = one()\n@A(called) fn f() {}\n",
+        "let v = 1\nlet minus = -v\n@A(minus) fn f() {}\n",
+        "let loop: int = loop\n@A(loop) fn f() {}\n",
+        "let (x, y) = (1, 2)\n@A(x) fn f() {}\n",
+        "@A(one) fn f() {}\n",
+        "@A(if (true) 1 else 2) fn f() {}\n",
+        "@S(f\"{1}\") fn f() {}\n",
+        "struct P { static let zero: int = 0 }\n@A(P.zero) fn f() {}\n",
+    ]) {
+        // the cycle and the pattern's `let` are refused where they stand too
+        let found = codes(a + text);
+        assertTrue(found.length() > 0, text);
+        assertEq(found[found.length() - 1], "LYS-SEM0066", text);
+    }
+    assertEq(codes(a + "@A(nothing) fn f() {}\n"), ["LYS-SEM0002"]);
+    assertEq(codes(a + "var v = 1\n@A(v) fn f() {}\n"), ["LYS-SEM0066"]);
+    assertEq(
+        message(a + "let called = one()\n@A(called) fn f() {}\n"),
+        "'called' is no constant: this is computed when the program runs"
+    );
+}
+
+@Test
+fn aValueWithAPayloadOrAStructOrAMapIsNoConstant(): void {
+    let a = "enum E { V(int), W }\nstruct P { x: int }\nstruct A :: [OnFunction] { e: E }\nstruct B :: [OnFunction] { p: P }\nstruct M :: [OnFunction] { m: Map<string, int> }\n";
+    assertEq(loadedCodes(a + "@A(.V(1)) fn f() {}\n"), ["LYS-SEM0066"]);
+    assertEq(loadedCodes(a + "@B(P { x = 1 }) fn f() {}\n"), ["LYS-SEM0066"]);
+    assertEq(loadedCodes(a + "@M([\"a\": 1]) fn f() {}\n"), ["LYS-SEM0066"]);
+    assertEq(loadedCodes(a + "@A(.W) fn f() {}\n"), []);
+}
+
+@Test
+fn aLiteralProtocolDoesNotRunForAnAttribute(): void {
+    let a = "struct Id :: [FromStringLiteral] {\n    s: string\n    static fn fromStringLiteral(s: string): Id = Id { s = s }\n}\nstruct A :: [OnFunction] { id: Id }\n";
+    assertEq(loadedCodes(a + "@A(\"x\") fn f() {}\n"), ["LYS-SEM0066"]);
+    assertEq(loadedCodes(a + "let id: Id = \"x\"\n@A(id) fn f() {}\n"), ["LYS-SEM0066"]);
+    assertEq(loadedCodes(a + "let ids: Set<int> = [1]\nstruct B :: [OnFunction] { s: Set<int> }\n@B([1]) fn f() {}\n"), ["LYS-SEM0066"]);
+}
+
+@Test
+fn aDataAttributeStandsOnNoGenericDeclaration(): void {
+    let a = "struct A :: [OnAny] { }\n";
+    for (text in [
+        "@A fn f<T>(x: T) {}\n",
+        "@A struct S<T> { x: T }\n",
+        "@A enum E<T> { V(T) }\n",
+        "@A interface I<T> { }\n",
+        "struct S<T> { @A x: T }\n",
+        "enum E<T> { @A V, W(T) }\n",
+        "enum E<T> { V { @A x: T } }\n",
+    ]) {
+        assertEq(codes(a + text), ["LYS-SEM0067"], text);
+    }
+}
+
+@Test
+fn oneAttributeTypeStandsOnceUnderWhateverName(): void {
+    let a = "struct A :: [OnAny] { n: int }\ntype B = A\n";
+    assertEq(codes(a + "@A(1) @A(1) fn f() {}\n"), ["LYS-SEM0068"]);
+    assertEq(codes(a + "@A(1)\n@B(2)\nfn f() {}\n"), ["LYS-SEM0068"]);
+    assertEq(codes(a + "struct S { @A(1) @B(1) x: int }\n"), ["LYS-SEM0068"]);
+    assertEq(codes(a + "@A(1) fn f() {}\n@B(2) fn g() {}\n"), []);
+}
+
+@Test
+fn theCheckerKeepsEachDeclarationsAttributesInOrder(): void {
+    let c = accepted(
+        "struct A :: [OnAny] { n: int }\nstruct B :: [OnAny] { n: int }\n@B(1)\n@A(2)\nstruct S {\n    w: int\n    @A(3) x: int\n}\n@A(4) interface I {}\n@A(5) enum E {\n    V\n    @B(6) W { @A(7) p: int, @B(8) q: int }\n}\n@A(9) fn f() {}\n"
+    );
+    let s = typeAt(c, "S");
+    let e = typeAt(c, "E");
+    assertEq(kept(c, f"type:{s}"), "B{1};A{2};");
+    assertEq(kept(c, f"field:{s}:0"), "");
+    assertEq(kept(c, f"field:{s}:1"), "A{3};");
+    assertEq(kept(c, f"type:{typeAt(c, "I")}"), "A{4};");
+    assertEq(kept(c, f"type:{e}"), "A{5};");
+    assertEq(kept(c, f"variant:{e}:1"), "B{6};");
+    assertEq(kept(c, f"payload:{e}:1:0"), "A{7};");
+    assertEq(kept(c, f"payload:{e}:1:1"), "B{8};");
+    assertEq(kept(c, f"fn:{functionAt(c, "f")}"), "A{9};");
+    let first = c.program.attributes.get(f"fn:{functionAt(c, "f")}");
+    assertTrue(first != null);
+    if (let list = first) {
+        assertEq(list[0].type, typeAt(c, "A"));
+    }
+    // and the program generates as one without attributes does
+    assertEq(check(generate(c.program, "t")).length(), 0);
+}
+
+@Test
+fn stdReflectIsLoadedWhereItIsImportedAlone(): void {
+    assertTrue(!names("println(1)\n"));
+    assertTrue(!names(""));
+    assertTrue(names("import std.reflect { OnAny }\nstruct A :: [OnAny] { }\n"));
+}
+
+/// Whether a script's program holds std.reflect.
+fn names(text: string): bool {
+    for (n in loadProgram("t.lyrs", text).names) {
+        if (n == "std.reflect") {
+            return true;
+        }
+    }
+    return false;
+}

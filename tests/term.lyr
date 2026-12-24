@@ -1,0 +1,435 @@
+// `std.term` (S10h; 12 rule 52): the styles and sequences as bytes, the decoder, the answers without
+// a terminal, and what a host gives. What needs a terminal is checked by hand.
+import std.term { StdStream, isTerminal };
+import std.test { assertEq, assertTrue };
+import std.time { Duration };
+import lyric_script.embed { vmOf };
+import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.value { Value };
+
+fn inTime(): Budget {
+    return Budget { deadline = Duration.ofSecs(120) };
+}
+
+fn loaded(text: string, allow: string[] = [], terminal: bool = false): Instance {
+    let inst = try! vmOf().load("t.lyrs", text, allow, false, null, terminal);
+    try! inst.init(inTime());
+    return inst;
+}
+
+fn said(r: CallResult): string {
+    return match (r) {
+        .Ok(.Str(s)) => s,
+        .Ok(.Int(n)) => f"{n}",
+        .Panic(p) => f"panic {p.code} {p.message}",
+        .Error(e) => f"error {e.message}",
+        _ => "something else",
+    };
+}
+
+// what `go()` of the script returns
+fn went(text: string, allow: string[] = [], terminal: bool = false): string {
+    let inst = loaded(text, allow, terminal);
+    let out = said(try! inst.call("go", [], inTime()));
+    inst.close();
+    return out;
+}
+
+@Test
+fn aStyleIsTheseBytes(): void {
+    let out = went(
+        """
+        import std.term { Style, Color, reset }
+        fn go(): string {
+            let all = Style {
+                fg = Color.Red, bg = Color.BrightWhite, bold = true, dim = true, italic = true,
+                underline = true, inverse = true, strike = true,
+            }
+            let wide = Style { fg = Color.Index(300), bg = Color.Rgb(-1, 128, 999) }
+            let plain = Style { }
+            return [
+                all.sgr(), wide.sgr(), Style { fg = Color.BrightBlack }.force("x"), plain.sgr(),
+                plain.force("y"), f"{plain.isPlain()}", reset(),
+            ].join("|")
+        }
+        """
+    );
+    assertEq(
+        out,
+        "\u{1b}[1;2;3;4;7;9;31;107m|\u{1b}[38;5;255;48;2;0;128;255m|\u{1b}[90mx\u{1b}[0m||y|true|\u{1b}[0m"
+    );
+}
+
+@Test
+fn theSequencesOfTheCursorAndTheScreen(): void {
+    let out = went(
+        """
+        import std.term {
+            cursorUp, cursorDown, cursorForward, cursorBack, cursorNextLine, cursorTo, cursorHide,
+            cursorShow, cursorSave, cursorRestore, clearScreen, clearToEnd, eraseLine, eraseToEndOfLine,
+        }
+        fn go(): string = [
+            cursorUp(), cursorDown(2), cursorForward(3), cursorBack(4), cursorNextLine(5), cursorTo(6, 7),
+            cursorUp(0), cursorDown(-3), cursorTo(0, -1), cursorHide(), cursorShow(), cursorSave(),
+            cursorRestore(), clearScreen(), clearToEnd(), eraseLine(), eraseToEndOfLine(),
+        ].join(" ").replace("\u{1b}", "^")
+        """
+    );
+    assertEq(
+        out,
+        "^[1A ^[2B ^[3C ^[4D ^[5E ^[6;7H   ^[1;1H ^[?25l ^[?25h ^[s ^[u ^[2J^[H ^[0J ^[2K\r ^[0K"
+    );
+}
+
+// `short(e)` names an event, `events(bytes, cut)` what the decoder makes of `bytes` fed in pieces
+let tools: string = """
+    import std.term { TermDecoder, TermEvent, KeyCode, KeyMods, MouseKind }
+
+    fn held(m: KeyMods): string {
+        var out = ""
+        if (m.ctrl) {
+            out = out + "C-"
+        }
+        if (m.alt) {
+            out = out + "M-"
+        }
+        if (m.shift) {
+            out = out + "S-"
+        }
+        if (m.super) {
+            out = out + "W-"
+        }
+        return out
+    }
+
+    fn key(c: KeyCode): string = match (c) {
+        .Char(x) => f"'{x}'",
+        .F(n) => f"F{n}",
+        _ => f"{c:?}".replace("KeyCode.", ""),
+    }
+
+    fn short(e: TermEvent): string = match (e) {
+        .Key(k) => held(k.mods) + key(k.code),
+        .Mouse(m) => held(m.mods) + f"{m.kind:?}".replace("MouseKind.", "") + f"@{m.col},{m.row}",
+        .Resize(w, h) => f"{w}x{h}",
+        .Paste(t) => "paste[" + t.replace("\u{1b}", "^") + "]",
+        .Eof => "eof",
+    }
+
+    fn drain(d: TermDecoder, out: string[], flush: bool) {
+        loop {
+            let e = if (flush) d.flushTimeout() else d.nextEvent()
+            if (let x = e) {
+                out.push(short(x))
+            } else {
+                return
+            }
+        }
+    }
+
+    // fed up to `first`, then in pieces of `rest`
+    fn events(data: Bytes, first: int, rest: int): string {
+        let d = TermDecoder.new()
+        let out: string[] = []
+        var at = 0
+        var n = first
+        while (at < data.length()) {
+            if (at + n > data.length()) {
+                n = data.length() - at
+            }
+            d.feed(data[at..at + n])
+            drain(d, out, false)
+            at += n
+            n = rest
+        }
+        drain(d, out, true)
+        return out.join(" ")
+    }
+
+    fn whole(data: Bytes): string = events(data, data.length() + 1, 1)
+
+    // "" where every cut of `data` gives the events of the whole, else the first that does not
+    fn cuts(data: Bytes): string {
+        let want = whole(data)
+        if (events(data, 1, 1) != want) {
+            return "byte by byte"
+        }
+        for (k in 1..data.length()) {
+            if (events(data, k, data.length()) != want) {
+                return f"cut at {k}"
+            }
+        }
+        return ""
+    }
+    """;
+
+// the events of each input, one line each, with a cut that gives others said behind it
+fn decoded(inputs: string[]): string {
+    var list = "";
+    for (x in inputs) {
+        list = list + "\"" + x + "\".bytes(), ";
+    }
+    return went(
+        tools + "\nfn go(): string {\n    let out: string[] = []\n    for (data in [" + list
+            + "]) {\n        let bad = cuts(data)\n        out.push(whole(data) + bad)\n    }\n"
+            + "    return out.join(\"\\n\")\n}\n"
+    );
+}
+
+@Test
+fn everyKeyWithItsModifiers(): void {
+    assertEq(
+        decoded(
+            [
+                "a Z~\\r\\n\\t\\u{8}\\u{7f}\\u{0}\\u{1}\\u{1a}\\u{1c}",
+                "\\u{1b}[A\\u{1b}[B\\u{1b}[C\\u{1b}[D\\u{1b}[H\\u{1b}[F\\u{1b}[Z",
+                "\\u{1b}[1~\\u{1b}[2~\\u{1b}[3~\\u{1b}[4~\\u{1b}[5~\\u{1b}[6~\\u{1b}[7~\\u{1b}[8~",
+                "\\u{1b}[11~\\u{1b}[15~\\u{1b}[17~\\u{1b}[21~\\u{1b}[23~\\u{1b}[24~\\u{1b}[P\\u{1b}[Q\\u{1b}[R\\u{1b}[S",
+                "\\u{1b}[1;2A\\u{1b}[1;3B\\u{1b}[1;5C\\u{1b}[1;9D\\u{1b}[3;8~\\u{1b}[27;5;13~\\u{1b}[97;5u",
+                "\\u{1b}OA\\u{1b}OB\\u{1b}OC\\u{1b}OD\\u{1b}OH\\u{1b}OF\\u{1b}OP\\u{1b}OQ\\u{1b}OR\\u{1b}OS",
+                "\\u{1b}x\\u{1b}\\r\\u{1b}é\\u{1b}\\u{1b}[A",
+            ]
+        ),
+        [
+            "'a' ' ' 'Z' '~' Enter Enter Tab Backspace Backspace C-' ' C-'a' C-'z' C-'\\'",
+            "Up Down Right Left Home End BackTab",
+            "Home Insert Delete End PageUp PageDown Home End",
+            "F1 F5 F6 F10 F11 F12 F1 F2 F3 F4",
+            "S-Up M-Down C-Right W-Left C-M-S-Delete C-Enter C-'a'",
+            "Up Down Right Left Home End F1 F2 F3 F4",
+            "M-'x' M-Enter M-'é' Esc Up",
+        ].join("\n")
+    );
+}
+
+@Test
+fn textOfOneToFourBytesAndBroken(): void {
+    let out = went(
+        tools
+            + """
+
+        fn go(): string {
+            let good = "aé€🙂".bytes()
+            // a byte that begins nothing, a sequence cut short by another, an overlong one, a
+            // surrogate, one past the last code point
+            let broken = Bytes.from(
+                [128, 255, 195, 97, 226, 130, 98, 224, 128, 128, 237, 160, 128, 244, 144, 128, 128, 99].iter()
+            )
+            return whole(good) + cuts(good) + "\\n" + whole(broken) + cuts(broken)
+        }
+        """
+    );
+    assertEq(out, "'a' 'é' '€' '🙂'\n'a' 'b' 'c'");
+}
+
+@Test
+fn theMouseAPasteAndWhatIsSkipped(): void {
+    assertEq(
+        decoded(
+            [
+                "\\u{1b}[<0;5;7M\\u{1b}[<0;5;7m\\u{1b}[<2;1;1M\\u{1b}[<32;6;7M\\u{1b}[<35;8;9M",
+                "\\u{1b}[<64;1;2M\\u{1b}[<65;1;2M\\u{1b}[<28;3;4M\\u{1b}[<129;3;4M",
+                "\\u{1b}[200~a\\u{1b}[31m\\r\\u{1b}[20\\u{1b}[201~b",
+                "\\u{1b}[?1;2c\\u{1b}[>0c\\u{1b}[=1c\\u{1b}[5;9R\\u{1b}[1:2m\\u{1b}[999~\\u{1b}[<1;2Mz",
+                "\\u{1b}[<99999999999999999999;99999999999999999999;1M\\u{1b}[99999999999999999999A",
+                "\\u{1b}[99999999999999999999~\\u{1b}[99999999999999999999u\\u{1b}[128578u\\u{1b}[55296u",
+            ]
+        ),
+        [
+            "Down(0)@5,7 Up(0)@5,7 Down(2)@1,1 Drag(0)@6,7 Move@8,9",
+            "ScrollUp@1,2 ScrollDown@1,2 C-M-S-Down(0)@3,4 Down(5)@3,4",
+            "paste[a^[31m\r^[20] 'b'",
+            "'z'",
+            "Down(0)@1114112,1 Up",
+            "'🙂'",
+        ].join("\n")
+    );
+}
+
+@Test
+fn anEscapeAlone(): void {
+    let out = went(
+        tools
+            + """
+
+        fn go(): string {
+            let d = TermDecoder.new()
+            d.feed("\u{1b}".bytes())
+            let before = d.nextEvent() == null
+            let pending = d.hasPending()
+            let out: string[] = []
+            drain(d, out, true)
+            // the start of a sequence that never ends is ESC and what follows it
+            d.feed("\u{1b}[1".bytes())
+            drain(d, out, true)
+            return f"{before} {pending} {d.hasPending()} " + out.join(" ")
+        }
+        """
+    );
+    assertEq(out, "true true false Esc Esc '[' '1'");
+}
+
+@Test
+fn noBytesMakeItPanicOrDependOnTheCut(): void {
+    let out = went(
+        tools
+            + """
+
+        var seed = 42
+        fn below(n: int): int {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            return (seed / 65536) % n
+        }
+
+        fn go(): string {
+            let pieces = [
+                "a", "\u{1b}", "[", "O", "A", "~", ";", "<", "M", "m", "200", "201", "1",
+                "99999999999999999999", "é", "🙂", "\r", "?", "u", "R", "27",
+            ]
+            for (k in 0..3000) {
+                let data = Bytes.new()
+                for (i in 0..1 + below(10)) {
+                    if (below(5) == 0) {
+                        data.push(below(256))
+                    } else {
+                        data.pushAll(pieces[below(pieces.length())].bytes())
+                    }
+                }
+                let want = whole(data)
+                let split = 1 + below(data.length())
+                if (events(data, 1, 1) != want || events(data, split, data.length()) != want) {
+                    return f"{data:?}"
+                }
+            }
+            return ""
+        }
+        """
+    );
+    assertEq(out, "");
+}
+
+// how many slices of the budget a call takes
+fn slicesOf(inst: Instance, name: string): int {
+    var r = try! inst.call(name, [], Budget { fuel = 2000 });
+    var n = 1;
+    while (true) {
+        match (r) {
+            .Suspended => {
+                r = try! inst.resume(Budget { fuel = 2000 });
+                n += 1;
+            }
+            _ => {
+                break;
+            }
+        }
+    }
+    assertEq(said(r) == "0", false);
+    return n;
+}
+
+// Many events, numbers without end or one long paste in a single feed: twice the bytes, twice the
+// work and no more.
+@Test
+fn decodingTakesNoMoreThanLinearWork(): void {
+    let pieces = [
+        "a",
+        "\\u{1b}[1;5A",
+        "\\u{1b}[<999999999999999999999999;1;1M",
+        "\\u{1b}[200~x\\u{1b}[201~",
+    ];
+    for (piece in pieces) {
+        let inst = loaded(
+            """
+            import std.term { TermDecoder }
+            fn count(data: Bytes): int {
+                let d = TermDecoder.new()
+                d.feed(data)
+                var n = 0
+                while (d.nextEvent() != null) {
+                    n += 1
+                }
+                return n
+            }
+            """
+                + f"\nfn a(): int = count(\"{piece}\".repeat(8000).bytes())\n"
+                + f"fn b(): int = count(\"{piece}\".repeat(16000).bytes())\n"
+        );
+        let one = slicesOf(inst, "a");
+        let two = slicesOf(inst, "b");
+        inst.close();
+        assertTrue(one > 20 && two * 10 <= one * 22, f"{piece}: {two} slices after {one}");
+    }
+}
+
+// a script that says how `enter` ends
+let entering: string = """
+    import std.term { TermSession }
+    fn go(): string {
+        try {
+            using let term = TermSession.enter()
+            return "entered"
+        } catch (e: IoError) {
+            return f"{e.kind:?} {e.message()}"
+        }
+    }
+    """;
+
+@Test
+fn aHostsTerminalIsNotTakenUnasked(): void {
+    assertEq(
+        went(entering),
+        "IoErrorKind.Unsupported unsupported (the host has not given the terminal)"
+    );
+}
+
+@Test
+fn aHostThatGivesItGivesWhatItHas(): void {
+    // as in CI, where the standard input is no terminal; by hand it may be one
+    let expected = if (isTerminal(StdStream.Stdin)) "entered"
+        else "IoErrorKind.Unsupported unsupported (the standard input is no terminal)";
+    assertEq(went(entering, [], true), expected);
+}
+
+@Test
+fn theQuestionsNeedNoRight(): void {
+    let out = went(
+        """
+        import std.term { StdStream, isTerminal, size, colorsEnabled }
+        fn go(): string {
+            let _ = colorsEnabled()
+            return f"{isTerminal(StdStream.Stdin)} {isTerminal(StdStream.Stdout)} {size() == null}"
+        }
+        """
+    );
+    let input = isTerminal(StdStream.Stdin);
+    let output = isTerminal(StdStream.Stdout);
+    assertEq(out, f"{input} {output} {!output}");
+}
+
+@Test
+fn theEnvironmentDecidesTheColours(): void {
+    // NO_COLOR before FORCE_COLOR before TERM, an empty value none; the last lines leave the
+    // variables empty, which counts as not set
+    let out = went(
+        """
+        import std.term { colorsEnabled, Style, Color }
+        import std.os { setEnv }
+        fn with(no: string, force: string, term: string): string {
+            setEnv("NO_COLOR", no)
+            setEnv("FORCE_COLOR", force)
+            setEnv("TERM", term)
+            return f"{colorsEnabled()}"
+        }
+        fn go(): string {
+            let red = Style { fg = Color.Red }
+            let out = [with("1", "1", ""), with("", "1", "dumb"), red.apply("x").replace("\u{1b}", "^")]
+            out.push(with("", "", "dumb"))
+            out.push(red.apply("x"))
+            let _ = with("", "", "")
+            return out.join(" ")
+        }
+        """,
+        ["os"]
+    );
+    assertEq(out, "false true ^[31mx^[0m false x");
+}

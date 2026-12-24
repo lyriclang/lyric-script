@@ -86,11 +86,15 @@ struct Parsed {
     blockImports: ImportDecl[] = [],
 }
 
-/// How deeply expressions, blocks and prefix operators may nest before the parse refuses
-/// (`LYS-PAR0045`). The parser recurses on whatever stack its caller has, a task's among them; on
-/// a test's task it reached 90 levels of parentheses and overflowed at 95 (S2c, measured), so 64
-/// leaves room (Lyric 5's floor of 128 is a thread's).
-let maxNesting: int = 64;
+/// How deeply expressions, blocks, prefix operators, types, patterns and import lists may nest
+/// before the parse refuses (`LYS-PAR0045`): Lyric 5's floor. Every pass of the compiler recurses
+/// on what nests, on a stack of its own (`stack.lyr`).
+let maxNesting: int = 128;
+
+/// How many links a chain may have (`LYS-PAR0045`): what grows the tree without nesting it — an
+/// operator, a call, a member, an index, `??`, `else if`, a `[]` of a type. Chains that stand
+/// within one another count together, along the path to the deepest of them.
+let maxChain: int = 2000;
 
 /// What a name stands for, from what `expect` was asked for where a name is wanted: a binding's, a
 /// parameter's, a function's, a field's, a type's, an import alias's; empty for the other
@@ -184,6 +188,11 @@ class Parser {
     warnings: List<Diagnostic>,
     var pos: int = 0,
     var depth: int = 0,
+    // the links of the longest chain of the tree read last, along one path through it
+    var tall: int = 0,
+    // the links above the place read, of the forms that recurse before they are counted: what
+    // stands right of `??` or of an assignment, and after `else if`
+    var above: int = 0,
     // a `>>` of which one `>` closed type arguments, the other still to read
     var halfShr: bool = false,
     // in a match arm's guard, which a `=>` ends: no lambda begins there (Lyric 5 does likewise)
@@ -412,8 +421,6 @@ class Parser {
         }
     }
 
-    /// A link of an `else if` chain: a level of nesting, refused past the bound with the form that
-    /// takes any number of cases.
     /// Whether the parenthesis at `ahead` closes on a token that opens a block or a list of
     /// conformances, `{` or `::`: an extend block's tuple, not a call's arguments.
     mut fn opensABlockAfterParens(ahead: int): bool {
@@ -435,14 +442,24 @@ class Parser {
         return false;
     }
 
-    mut fn enterLink(t: Token): void throws SyntaxError {
-        this.depth += 1;
-        // two levels short of the bound: the link's block and its first expression come next
-        if (this.depth > maxNesting - 2) {
-            this.depth -= 1;
+    /// A chain of `height` links with one more, at `t`: refused past the bound.
+    mut fn link(height: int, t: Token): int throws SyntaxError {
+        if (height + 1 + this.above > maxChain) {
             throw this.failure(
                 "LYS-PAR0045",
-                f"more than {maxNesting - 2} links of 'else if' nest too deep: a 'match' takes any number of arms",
+                f"a chain of more than {maxChain} links: give a part of it a name of its own",
+                t
+            );
+        }
+        return height + 1;
+    }
+
+    /// The link an `else if` adds, refused with the form that takes any number of cases.
+    mut fn elseLink(t: Token): void throws SyntaxError {
+        if (this.above >= maxChain) {
+            throw this.failure(
+                "LYS-PAR0045",
+                f"more than {maxChain} links of 'else if': a 'match' takes any number of arms",
                 t
             );
         }
@@ -803,6 +820,10 @@ class Parser {
 
     /// The `{ … }` of an import: its items, one path each, with `as`, or a list of its own.
     mut fn parseImportList(): ImportNode[] throws SyntaxError {
+        try this.enter(this.current());
+        defer {
+            this.depth -= 1;
+        }
         this.advance();
         this.skipNewlines();
         let nodes = List<ImportNode>.new();
@@ -2023,11 +2044,18 @@ class Parser {
             this.advance();
             this.skipNewlines();
             if (this.atWord("if")) {
-                // a link of an `else if` chain nests as a block does (S7e1: four hundred of them
-                // overflowed the checker's stack)
-                try this.enterLink(this.current());
+                // a link of an `else if` chain: the passes after this recurse once for each
+                let at = this.current();
+                let outer = this.tall;
+                this.tall = 0;
+                try this.elseLink(at);
+                this.above += 1;
+                defer {
+                    this.above -= 1;
+                }
                 otherwise = boxedStmt(try this.parseIf());
-                this.depth -= 1;
+                let height = this.tall + 1;
+                this.tall = if (outer > height) outer else height;
             } else {
                 let b = try this.parseBlock();
                 otherwise = boxedStmt(Stmt.Block(b, b.span));
@@ -2215,7 +2243,10 @@ class Parser {
     /// that the frames on the way down stay small (at -O0 every temporary has its own slot).
     mut fn parseBinary(min: int): Expr throws SyntaxError {
         let first = this.current();
+        let outer = this.tall;
+        this.tall = 0;
         var left = try this.parseUnary();
+        var height = this.tall;
         loop {
             let t = this.current();
             let (l, r) = this.power(t);
@@ -2224,11 +2255,14 @@ class Parser {
             }
             this.advance();
             if (this.isWord(t, "as") || this.isWord(t, "is")) {
+                height = try this.link(height, t);
                 left = try this.typeOperator(left, t, first);
                 continue;
             }
             let startsWithTry = this.atWord("try");
-            let right = try this.parseBinary(r);
+            this.tall = 0;
+            // a right side that binds again to the right recurses once per link
+            let right = if (r < l) try this.rightOf(r, t) else try this.parseBinary(r);
             // `try?`, `try!` and a `try` with clauses stand at the start of what they cover; the
             // right of an assignment is such a start (06 §3 rule 2)
             if (startsWithTry && t.kind != .Assign && assignmentOp(t.kind) == null) {
@@ -2241,9 +2275,21 @@ class Parser {
                     _ => { }
                 }
             }
+            height = try this.link(if (height > this.tall) height else this.tall, t);
             left = try this.infix(left, t, l, right, first);
         }
+        this.tall = if (outer > height) outer else height;
         return left;
+    }
+
+    /// The right side of `??` or of an assignment, which the chain goes on in.
+    mut fn rightOf(r: int, t: Token): Expr throws SyntaxError {
+        let _ = try this.link(0, t);
+        this.above += 1;
+        defer {
+            this.above -= 1;
+        }
+        return try this.parseBinary(r);
     }
 
     /// `x as T`, and `x is T`, which stands at the comparisons' level and does not chain.
@@ -2349,7 +2395,11 @@ class Parser {
     /// that a call nested in an argument holds a small frame here.
     mut fn parsePostfix(base: Expr, first: Token): Expr throws SyntaxError {
         var e = base;
+        var height = this.tall;
         loop {
+            let at = this.current();
+            this.tall = 0;
+            var last = false;
             if (this.at(.LParen)) {
                 e = try this.callAfter(e, first);
             } else if (this.at(.Lt) && takesTypeArgs(e) && this.typeArgsAhead()) {
@@ -2373,8 +2423,14 @@ class Parser {
                 let up = this.at(.PlusPlus);
                 this.advance();
                 e = Expr.Step(boxed(e), up, false, this.since(first));
-                break;
+                last = true;
             } else {
+                this.tall = height;
+                break;
+            }
+            height = try this.link(if (height > this.tall) height else this.tall, at);
+            if (last) {
+                this.tall = height;
                 break;
             }
         }
@@ -2433,6 +2489,11 @@ class Parser {
     /// them whose ends may be left out — `a..` to the end (`a..^0`), `..b` from the start.
     mut fn parseIndex(): Expr throws SyntaxError {
         let first = this.current();
+        // `a[^a[^a[…]]]` comes through no `parseExpr`
+        try this.enter(first);
+        defer {
+            this.depth -= 1;
+        }
         var lower = Expr.Int(0, this.since(first));
         if (!this.at(.DotDot) && !this.at(.DotDotEq)) {
             lower = try this.indexBound();
@@ -3152,9 +3213,17 @@ class Parser {
         this.advance();
         var otherwise = Expr.Bool(false, this.since(first));
         if (this.atWord("if")) {
-            try this.enterLink(this.current());
+            let at = this.current();
+            let outer = this.tall;
+            this.tall = 0;
+            try this.elseLink(at);
+            this.above += 1;
+            defer {
+                this.above -= 1;
+            }
             otherwise = try this.parseIfExpr();
-            this.depth -= 1;
+            let height = this.tall + 1;
+            this.tall = if (outer > height) outer else height;
         } else {
             otherwise = try this.parseBranch();
         }
@@ -3437,6 +3506,12 @@ class Parser {
         }
         let sub = Parser.new(this.source, lexed.tokens);
         sub.depth = this.depth;
+        sub.above = this.above;
+        defer {
+            if (sub.tall > this.tall) {
+                this.tall = sub.tall;
+            }
+        }
         var e = Expr.Null(this.spanOf(t));
         try {
             e = sub.parseExpr();
@@ -3479,6 +3554,10 @@ class Parser {
     /// `Type { … }`, a tuple, or one in parentheses.
     mut fn parsePattern(): Pattern throws SyntaxError {
         let first = this.current();
+        try this.enter(first);
+        defer {
+            this.depth -= 1;
+        }
         if (this.at(.LBracket)) {
             return try this.listPattern(first);
         }
@@ -3646,7 +3725,12 @@ class Parser {
 
     mut fn parseType(): TypeExpr throws SyntaxError {
         let first = this.current();
+        try this.enter(first);
+        defer {
+            this.depth -= 1;
+        }
         var ty = try this.parseTypeAtom();
+        var height = 0;
         // `int[4]`, `int[N]`: Lyric 5's inline array, its length part of the type
         if (this.at(.LBracket)
             && (this.peek(1).kind == .Int || this.peek(1).kind == .Ident)
@@ -3659,6 +3743,7 @@ class Parser {
             );
         }
         while (this.at(.LBracket) && this.peek(1).kind == .RBracket) {
+            height = try this.link(height, this.current());
             this.advance();
             this.advance();
             ty = TypeExpr.List(boxedType(ty), this.since(first));
@@ -3704,6 +3789,11 @@ class Parser {
         // `??T`: the lexer reads `??` as one token; in a type it is two `?`
         if (this.at(.QuestionQuestion)) {
             this.advance();
+            // the second of the two levels
+            try this.enter(first);
+            defer {
+                this.depth -= 1;
+            }
             let inner = try this.parseType();
             let once = TypeExpr.Optional(boxedType(inner), this.since(first));
             return TypeExpr.Optional(boxedType(once), this.since(first));

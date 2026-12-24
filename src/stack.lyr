@@ -1,0 +1,53 @@
+// The compiler's own stack (S10i; P4): every pass of it recurses on what a script nests or chains, and
+// the stack of its caller may be a task's, which is small. So it runs on a task of its own.
+import std.task { Channel, Select, Task, TaskScope, spawnWithStack };
+import std.time { Duration };
+
+/// What the compiler's task reserves. Its pages cost memory once touched, and are given back when
+/// the task ends: a small script commits 64 KiB of it.
+let compilerStack: int = 512 * 1024 * 1024;
+
+/// What `body` returns, run on a stack of `compilerStack` bytes, or what `tooDeep` returns where
+/// even that stack was not enough. The caller waits as if it had called `body`: a panic of it is
+/// the caller's, and a cancel of the caller cancels `body`, whose result is returned as ever, the
+/// cancel shown at the caller's next wait.
+fn onOwnStack<T>(body: fn() -> T, tooDeep: fn() -> T): T {
+    let done = Channel<bool>.new(1);
+    let work = spawnWithStack(compilerStack, () => {
+        let out = body();
+        try? done.send(true);
+        return out;
+    });
+    // `await` would raise the panic of an overflow again, so the end is waited for without it; a
+    // panic sends nothing, and the timer finds it
+    while (!work.isDone()) {
+        try {
+            Select.on(done, (_) => { }).timeout(Duration.ofMillis(20), () => { }).run();
+        } catch (_) {
+            work.cancel();
+            passTurn();
+        }
+    }
+    return match (work.status()) {
+        .Done(out) => out,
+        .Panicked(p) => if (p.code == "LYR-RT0006") tooDeep() else again(work, p.message),
+        .Running | .Failed(_) | .Cancelled => again(work, "the compiler's task ended with no result"),
+    };
+}
+
+// The panic of `work` raised in the caller, with its code and trace; in a cancelled caller, which
+// cannot await, with its message alone.
+fn again<T>(work: Task<T>, message: string): T {
+    try {
+        return work.await();
+    } catch (_) {
+        panic(message);
+    }
+}
+
+// Lets the other tasks run where no wait may: a scope waits for its tasks whatever the mark says.
+fn passTurn(): void {
+    let scope = TaskScope.new();
+    scope.spawn(() => { });
+    try! scope.close();
+}

@@ -1,0 +1,364 @@
+// `std.reflect` over a program's own types (S10d d2): a type named where it is written is the one
+// its value has, `fields()` and `get` say what the Debug form says, a type taken before a reload
+// keeps what it was, and the module's reflection section reads back and is checked.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.embed { Vm, vmOf };
+import lyric_script.stdsrc { stdPackage, stdSource };
+import lyric_script.vm.bytecode { decode, encode };
+import lyric_script.vm.interp { Budget, Instance };
+import lyric_script.vm.module { Module, ReflectType, check };
+
+fn src(lines: string[]): string {
+    return lines.join("\n") + "\n";
+}
+
+fn started(vm: Vm, source: string): Instance {
+    let inst = try! vm.load("t.lyrs", source, []);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn text(inst: Instance, name: string): string {
+    return match (try! inst.call(name, [], Budget { })) {
+        .Ok(.Str(s)) => s,
+        .Ok(_) => "no string",
+        .Panic(p) => f"error: {p.message}",
+        _ => "no answer",
+    };
+}
+
+// twenty types, each a declaration's and a value of it
+let kinds: (string, string)[] = [
+    ("int", "1"),
+    ("float", "1.5"),
+    ("bool", "true"),
+    ("char", "'c'"),
+    ("string", "\"s\""),
+    ("int[]", "[1, 2]"),
+    ("string[][]", "[[\"a\"]]"),
+    ("Map<string, int>", "Map<string, int>.new()"),
+    ("Set<int>", "Set<int>.new()"),
+    ("User", "User { name = \"a\", age = 1 }"),
+    ("Node", "Node { value = 1 }"),
+    ("Pair<int, string>", "Pair { first = 1, second = \"b\" }"),
+    ("Pair<User, int[]>", "Pair { first = User { name = \"b\", age = 2 }, second = [1] }"),
+    ("Box<int>", "Box { items = [1], one = 2 }"),
+    ("Shape", "Shape.Dot"),
+    ("Color", "Color.Red"),
+    ("Maybe<int>", "Maybe.Some(1)"),
+    ("Dog", "Dog { }"),
+    ("(int, string)", "(1, \"a\")"),
+    ("fn(int) -> int", "(x: int) => x"),
+    ("?int", "nothing()"),
+];
+
+let declarations: string = """
+import std.reflect { TypeInfo, typeOf }
+struct User {
+    name: string
+    age: int
+}
+class Node {
+    var next: ?Node = null
+    value: int
+}
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+struct Box<T> {
+    items: T[]
+    one: T
+}
+enum Shape {
+    Dot
+    Circle(float)
+    Rect { w: int, h: int }
+}
+enum Color {
+    Red
+    Green
+}
+enum Maybe<T> {
+    Some(T)
+    None
+}
+interface Named {
+    fn who(): string
+}
+struct Dog :: Named & Equatable {
+    fn who(): string = "d"
+}
+fn nothing(): ?int = null
+fn described(t: TypeInfo): string {
+    var out = f"{t.name}|{t.module}|{t.kind}|{t.args()}|{t.conformances()}|{t.attributes()}"
+    for (f in t.fields()) {
+        out = f"{out}|{f.name}: {f.type()} {f.isVar}"
+    }
+    for (v in t.variants()) {
+        out = f"{out}|{v.name}"
+        for (f in v.fields()) {
+            out = f"{out} {f.name}: {f.type()}"
+        }
+    }
+    return out
+}
+""";
+
+@Test
+fn aTypeWrittenIsTheTypeItsValueHas(): void {
+    let lines = List<string>.new();
+    lines.push(declarations);
+    var k = 0;
+    for ((name, value) in kinds) {
+        lines.push(f"pub fn written{k}(): string = described(TypeInfo.of<{name}>())");
+        lines.push(f"let value{k}: {name} = {value}");
+        lines.push(f"pub fn had{k}(): string = described(typeOf(value{k}))");
+        lines.push(
+            f"pub fn equal{k}(): string = f\"{{TypeInfo.of<{name}>() == typeOf(value{k})}}\""
+        );
+        k += 1;
+    }
+    let inst = started(vmOf(), src(lines.toArray()));
+    k = 0;
+    for ((name, _) in kinds) {
+        let written = text(inst, f"written{k}");
+        assertTrue(written.startsWith(f"{name}||"), written);
+        assertEq(text(inst, f"had{k}"), written, name);
+        assertEq(text(inst, f"equal{k}"), "true", name);
+        k += 1;
+    }
+}
+
+// twenty structs and classes of every kind of field, and a value of each
+let shapes: (string, string)[] = [
+    ("a: int", "a = -7"),
+    ("a: float, b: float", "a = 0.5, b = -0.0"),
+    ("a: bool, b: char", "a = false, b = 'x'"),
+    ("a: string", "a = \"two words\""),
+    ("a: ?int, b: ?int", "a = 4, b = null"),
+    ("a: ?string, b: ?string", "a = \"s\", b = null"),
+    ("a: ?float, b: ?bool", "a = 1.25, b = true"),
+    ("a: ?char, b: int", "a = null, b = 3"),
+    ("a: (int, string), b: int", "a = (1, \"x\"), b = 2"),
+    ("a: (int, int), b: (string, string)", "a = (1, 2), b = (\"p\", \"q\")"),
+    ("a: ?(int, int), b: ?(int, int)", "a = (3, 4), b = null"),
+    ("a: int[], b: string[]", "a = [1, 2], b = []"),
+    ("a: Inner, b: int", "a = Inner { x = 1, y = \"y\" }, b = 9"),
+    ("a: ?Inner, b: ?Inner", "a = Inner { x = 2, y = \"z\" }, b = null"),
+    ("a: Color, b: ?Color", "a = Color.Green, b = Color.Red"),
+    ("a: Shape, b: Shape", "a = Shape.Circle(2.5), b = Shape.Dot"),
+    ("a: Map<string, int>, b: int", "a = Map<string, int>.new(), b = 1"),
+    ("a: Inner[], b: ?Inner[]", "a = [Inner { x = 3, y = \"w\" }], b = null"),
+    ("a: ?int[], b: int[][]", "a = [5], b = [[6], []]"),
+    ("a: (bool, float), b: char", "a = (true, 2.0), b = ' '"),
+];
+
+@Test
+fn fieldsAndGetSayWhatTheDebugFormSays(): void {
+    let lines = List<string>.new();
+    lines.push("import std.reflect { fields }");
+    lines.push("struct Inner {\n    x: int\n    y: string\n}");
+    lines.push("enum Color {\n    Red\n    Green\n}");
+    lines.push("enum Shape {\n    Dot\n    Circle(float)\n}");
+    lines.push(
+        src(
+            [
+                "fn said(x: Any): string {",
+                "    let parts: string[] = []",
+                "    for (f in fields(x)) {",
+                "        parts.push(f\"{f.name} = {f.get(x)}\")",
+                "    }",
+                "    return parts.join(\", \")",
+                "}",
+            ]
+        )
+    );
+    var k = 0;
+    for ((declared, value) in shapes) {
+        let head = if (k % 2 == 0) f"struct S{k}" else f"class S{k}";
+        lines.push(f"{head} {{\n    {declared.replace(", b: ", "\n    b: ")}\n}}");
+        lines.push(f"let v{k} = S{k} {{ {value} }}");
+        lines.push(f"pub fn said{k}(): string = f\"S{k} {{{{ {{said(v{k})}} }}}}\"");
+        lines.push(f"pub fn shown{k}(): string = f\"{{v{k}}}\"");
+        k += 1;
+    }
+    let inst = started(vmOf(), src(lines.toArray()));
+    k = 0;
+    while (k < shapes.length()) {
+        assertEq(text(inst, f"said{k}"), text(inst, f"shown{k}"), f"S{k}");
+        k += 1;
+    }
+}
+
+// a type, a field and a value held in top-level `var`s over a reload
+fn held(declared: string, value: string): string {
+    return src(
+        [
+            "import std.reflect { Field, TypeInfo, typeOf }",
+            declared,
+            "var kept: ?TypeInfo = null",
+            "var field: ?Field = null",
+            "var old: ?U = null",
+            "if (kept == null) {",
+            f"    let u = U {{ {value} }}",
+            "    kept = typeOf(u)",
+            "    field = typeOf(u).fields()[1]",
+            "    old = u",
+            "}",
+            "pub fn names(): string {",
+            "    var out = \"\"",
+            "    for (f in kept!.fields()) {",
+            "        out = f\"{out}{f.name}: {f.type()};\"",
+            "    }",
+            "    return out",
+            "}",
+            "pub fn read(): string {",
+            "    var out = \"\"",
+            "    for (f in kept!.fields()) {",
+            "        out = f\"{out}{f.get(old!)};\"",
+            "    }",
+            "    return f\"{out}{field!.get(old!)}\"",
+            "}",
+            "pub fn now(): string = f\"{typeOf(old!) == kept!} {typeOf(old!).fields().length()}\"",
+        ]
+    );
+}
+
+@Test
+fn aTypeTakenBeforeAReloadKeepsWhatItWas(): void {
+    let vm = vmOf();
+    let inst = started(vm, held("struct U { a: int, b: string }", "a = 1, b = \"one\""));
+    assertEq(text(inst, "names"), "a: int;b: string;");
+    assertEq(text(inst, "read"), "1;\"one\";\"one\"");
+    // the value is rebuilt with the new layout: the old type's fields are found by name and type
+    let wider = "struct U { c: (int, int) = (0, 0), a: int, d: ?int = 3, b: string }";
+    let r = try! vm.reload(inst, "t.lyrs", held(wider, "a = 2, b = \"two\""), Budget { });
+    assertEq(r.report.rebuilt, ["U"]);
+    assertEq(text(inst, "names"), "a: int;b: string;");
+    assertEq(text(inst, "read"), "1;\"one\";\"one\"");
+    assertEq(text(inst, "now"), "true 4");
+}
+
+@Test
+fn aTypeTakenBeforeAReloadReadsNoOtherLayout(): void {
+    let vm = vmOf();
+    let inst = started(vm, held("struct U { a: int, b: string }", "a = 1, b = \"one\""));
+    // `a` changes its type: the value starts over, `old` is null until the statements set it
+    let other = src(
+        [
+            "import std.reflect { Field, TypeInfo }",
+            "struct U { a: string, b: int }",
+            "var kept: ?TypeInfo = null",
+            "var field: ?Field = null",
+            "pub fn read(): string = f\"{kept!.fields()[0].get(U { a = \"x\", b = 2 })}\"",
+            "pub fn moved(): string = f\"{field!.get(U { a = \"x\", b = 2 })}\"",
+        ]
+    );
+    try! vm.reload(inst, "t.lyrs", other, Budget { });
+    assertTrue(text(inst, "read").startsWith("error: a field of U is read"), text(inst, "read"));
+    assertTrue(text(inst, "moved").startsWith("error: a field of U is read"), text(inst, "moved"));
+}
+
+fn compiled(source: string): Module {
+    let parsed = parse(source);
+    let library = parse(stdSource("std.reflect") ?? "", 1);
+    let units = [
+        ProgramUnit {
+            name = "std.reflect",
+            module = library.module,
+            file = 1,
+            package = stdPackage,
+        }
+    ];
+    let checked = checkModule(parsed.module, units);
+    for (e in checked.errors) {
+        assertEq(e.message, "", "the source checks");
+    }
+    let module = generate(checked.program, "demo");
+    for (fault in check(module)) {
+        assertEq(fault.message, "", "the module is sound");
+    }
+    return module;
+}
+
+let small: string = """
+import std.reflect { OnType, typeOf }
+struct Tag :: OnType { t: int }
+@Tag(1)
+struct P {
+    x: ?int
+    name: string
+}
+enum E {
+    A(int)
+    B
+}
+fn f(x: Any) {
+    println(typeOf(x).name)
+}
+f(P { x = 1, name = "p" })
+f(E.A(1))
+""";
+
+@Test
+fn aModuleThatReflectsReadsBackAsItWasWritten(): void {
+    let m = compiled(small);
+    assertTrue(m.reflect.length() > 0, "entries");
+    let bytes = encode(m, 3, "1.0.0-test", "abc");
+    let back = try! decode(bytes, 3, "1.0.0-test", "abc");
+    assertEq(back.reflect.length(), m.reflect.length());
+    assertEq(encode(back, 3, "1.0.0-test", "abc"), bytes);
+}
+
+@Test
+fn aDamagedSectionIsNoneOfOurs(): void {
+    let m = compiled(small);
+    let bytes = encode(m, 3, "1.0.0-test", "abc");
+    let without = compiled(small);
+    without.reflect = [];
+    for (d in without.types) {
+        d.reflect = null;
+    }
+    let first = encode(without, 3, "1.0.0-test", "abc").length();
+    // every byte from where the section could begin, and every end inside it: read, or refused
+    var at = first - 64;
+    var refused = 0;
+    while (at < bytes.length()) {
+        let damaged = List<uint8>.new();
+        for (b in bytes) {
+            damaged.push(b);
+        }
+        damaged[at] = 0xFF;
+        try {
+            decode(damaged.toArray(), 3, "1.0.0-test", "abc");
+        } catch (_) {
+            refused += 1;
+        }
+        at += 7;
+    }
+    assertTrue(refused > 0, "some damage is seen");
+}
+
+@Test
+fn anEntryNamingWhatTheModuleHasNotIsAFault(): void {
+    let m = compiled(small);
+    m.reflect = [
+        ReflectType {
+            name = "Q",
+            module = "",
+            kind = 0,
+            args = [],
+            fields = [],
+            variants = [],
+            conforms = [],
+            attrs = 100000,
+            pool = m.types,
+        }
+    ];
+    assertTrue(check(m).length() > 0, "a fault");
+}

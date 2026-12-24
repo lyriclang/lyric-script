@@ -5,7 +5,7 @@
 //! temporaries are taken above the locals like a stack and given back after each statement, and a
 //! call's arguments go on top of the registers still live, where the callee's frame starts (S1's
 //! convention). Loops are rotated: the test stands after the body, so a turn costs one jump.
-import std.collections { List, Map };
+import std.collections { List, Map, Set };
 import lyric_script.compiler.ast { BinaryOp };
 import lyric_script.compiler.typed {
     ListOp,
@@ -17,6 +17,11 @@ import lyric_script.compiler.typed {
     Ty,
     FieldInfo,
     FnInfo,
+    FnTy,
+    RefTy,
+    ReflectEntry,
+    ReflectMember,
+    ReflectOpen,
     GlobalInfo,
     TypeInfo,
     elemOffset,
@@ -43,9 +48,16 @@ import lyric_script.vm.module {
     MigrateDecl,
     Module,
     ReturnKind,
+    ReflectCase,
+    ReflectField,
+    ReflectType,
     TypeDesc,
+    TypeRef,
     TypeShape,
     fnKind,
+    kindFunction,
+    kindOptional,
+    kindTuple,
     optionalKind,
     tupleKind,
 };
@@ -97,6 +109,8 @@ fn generate(p: Program, name: string): Module {
         functions.push(g.generate());
         k += 1;
     }
+    // S10d d2: what `std.reflect` reads, on the descriptors — making some more
+    let reflect = reflectOf(p, layout);
     let types = List<TypeDesc>.new();
     for (d in layout.descs) {
         types.push(d);
@@ -113,10 +127,15 @@ fn generate(p: Program, name: string): Module {
     if (p.channelClosed >= 0 && p.channelClosed < layout.moduleType.length()) {
         channelClosedType = layout.moduleType[p.channelClosed];
     }
+    let all = types.toArray();
+    for (e in reflect) {
+        e.pool = all;
+    }
     return Module {
         name = name,
         functions = functions.toArray(),
-        types = types.toArray(),
+        types = all,
+        reflect = reflect,
         globalsS = layout.globalsS,
         globalsR = layout.globalsR,
         errorMessage = p.errorMessage,
@@ -131,6 +150,241 @@ fn generate(p: Program, name: string): Module {
         shapes = shapesOf(p, layout),
         migrates = migratesOf(p),
     };
+}
+
+/// S10d d2: the reflection section: an entry on each descriptor of each type the checker asked
+/// for, and one of its kind on every other structural descriptor.
+fn reflectOf(p: Program, layout: Placement): ReflectType[] {
+    let out = List<ReflectType>.new();
+    if (p.reflect.length() == 0) {
+        return out.toArray();
+    }
+    let maker = Reflector { p = p, layout = layout };
+    let made = List<(ReflectType, ?ReflectType)>.new();
+    for (e in p.reflect) {
+        made.push((maker.closed(e), maker.opened(e)));
+    }
+    var k = 0;
+    for (e in p.reflect) {
+        let (closed, open) = made[k];
+        k += 1;
+        for (d in maker.descsOf(e)) {
+            let desc = maker.desc(d);
+            if (desc.reflect != null) {
+                continue;
+            }
+            desc.reflect = closed;
+            if (let o = open) {
+                if (layout.structural.shapes.contains(d)) {
+                    desc.reflect = o;
+                }
+            }
+        }
+    }
+    // a lambda's function value: its signature's entry
+    var fi = 0;
+    for (f in p.functions) {
+        let at = layout.closureType[fi];
+        fi += 1;
+        if (at < 0 || f.name == "#attrs") {
+            continue;
+        }
+        let params = List<Ty>.new();
+        for (x in f.params) {
+            params.push(x.ty);
+        }
+        let ft = Ty.Fn(FnTy { params = params.toArray(), result = Box<Ty> { value = f.returns } });
+        var j = 0;
+        for (e in p.reflect) {
+            if (e.ty == ft) {
+                let (closed, _) = made[j];
+                layout.descs[at].reflect = closed;
+                break;
+            }
+            j += 1;
+        }
+    }
+    // a structural descriptor no entry is of: its kind's, its parts the descriptor's
+    var s = 0;
+    while (s < layout.structural.descs.length()) {
+        let d = layout.structural.descs[s];
+        s += 1;
+        if (d.reflect != null) {
+            continue;
+        }
+        let args = List<TypeRef>.new();
+        var a = 0;
+        for (_ in d.args) {
+            args.push(TypeRef.Param(a));
+            a += 1;
+        }
+        d.reflect = ReflectType {
+            name = d.name,
+            module = "",
+            kind = if (d.template == fnKind) kindFunction
+                else if (d.template == tupleKind) kindTuple else kindOptional,
+            made = true,
+            args = args.toArray(),
+        };
+    }
+    let seen: Set<ReflectType> = [];
+    for (d in layout.descs) {
+        if (let e = d.reflect) {
+            if (!seen.contains(e)) {
+                seen.insert(e);
+                out.push(e);
+            }
+        }
+    }
+    for (d in layout.structural.descs) {
+        if (let e = d.reflect) {
+            if (!seen.contains(e)) {
+                seen.insert(e);
+                out.push(e);
+            }
+        }
+    }
+    return out.toArray();
+}
+
+/// What turns the checker's entries into the module's.
+struct Reflector {
+    p: Program,
+    layout: Placement,
+
+    fn index(t: Ty): int {
+        return this.layout.structural.descOf(
+            t,
+            this.layout.typeDescOf,
+            this.layout.builtinDesc,
+            this.layout.anyDesc,
+            this.layout.descs
+        );
+    }
+
+    fn desc(k: int): TypeDesc {
+        return this.layout.structural.at(k, this.layout.descs);
+    }
+
+    /// The descriptors of the entry's type: its values', its boxes' and the one a shared copy
+    /// makes others of.
+    fn descsOf(e: ReflectEntry): int[] {
+        let out = List<int>.new();
+        out.push(this.index(e.ty));
+        if (e.index >= 0) {
+            for (k in [
+                this.layout.moduleType[e.index],
+                this.layout.boxType[e.index],
+                this.layout.typeDescOf[e.index],
+            ]) {
+                if (k >= 0) {
+                    out.push(k);
+                }
+            }
+        }
+        return out.toArray();
+    }
+
+    fn ref(x: RefTy): TypeRef {
+        return match (x) {
+            .Of(t) => TypeRef.Desc(this.index(t)),
+            .Param(k) => TypeRef.Param(k),
+            .Made(shape, parts) => {
+                let at = this.index(shape);
+                this.layout.structural.shapes.insert(at);
+                TypeRef.Made(at, this.refs(parts))
+            }
+        };
+    }
+
+    fn refs(xs: RefTy[]): TypeRef[] {
+        let out = List<TypeRef>.new();
+        for (x in xs) {
+            out.push(this.ref(x));
+        }
+        return out.toArray();
+    }
+
+    fn attrsDesc(fi: int): int {
+        return if (fi < 0) -1 else this.layout.closureType[fi];
+    }
+
+    fn field(m: ReflectMember, at: Loc, type: TypeRef): ReflectField {
+        let (ns, nr) = slotsOf(m.ty, this.p.types);
+        return ReflectField {
+            name = m.name,
+            isVar = m.isVar,
+            type = type,
+            s = at.s,
+            r = at.r,
+            ns = ns,
+            nr = nr,
+            box = if (m.boxed < 0) -1 else this.layout.boxType[m.boxed],
+            absent = m.absent,
+            seen = m.seen,
+            attrs = m.attrs,
+            attrsDesc = this.attrsDesc(m.attrs),
+        };
+    }
+
+    fn entry(e: ReflectEntry, open: ?ReflectOpen): ReflectType {
+        let fields = List<ReflectField>.new();
+        for (m in e.fields) {
+            let type = if (let o = open) this.ref(o.fields[m.k])
+                else TypeRef.Desc(this.index(m.ty));
+            fields.push(this.field(m, this.layout.fieldLoc[e.index][m.k], type));
+        }
+        let variants = List<ReflectCase>.new();
+        var v = 0;
+        for (arm in e.variants) {
+            let payload = List<ReflectField>.new();
+            for (m in arm.fields) {
+                let type = if (let o = open) this.ref(o.variants[v][m.k])
+                    else TypeRef.Desc(this.index(m.ty));
+                payload.push(this.field(m, this.layout.variantLoc[e.index][v][m.k], type));
+            }
+            variants.push(
+                ReflectCase {
+                    name = arm.name,
+                    fields = payload.toArray(),
+                    attrs = arm.attrs,
+                    attrsDesc = this.attrsDesc(arm.attrs),
+                }
+            );
+            v += 1;
+        }
+        var name = e.name;
+        var args = e.args;
+        var conforms = e.conforms;
+        if (let o = open) {
+            name = o.name;
+            args = o.args;
+            conforms = o.conforms;
+        }
+        return ReflectType {
+            name = name,
+            module = e.module,
+            kind = e.kind,
+            made = open != null,
+            args = this.refs(args),
+            fields = fields.toArray(),
+            variants = variants.toArray(),
+            conforms = this.refs(conforms),
+            attrs = e.attrs,
+            attrsDesc = this.attrsDesc(e.attrs),
+        };
+    }
+
+    fn closed(e: ReflectEntry): ReflectType {
+        return this.entry(e, null);
+    }
+
+    fn opened(e: ReflectEntry): ?ReflectType {
+        if (e.open == null) {
+            return null;
+        }
+        return this.entry(e, e.open);
+    }
 }
 
 /// S9e: the `@Migrate` hooks, each by the state name of its `var` and the canonical text of its
@@ -883,6 +1137,8 @@ class Structural {
     descs: List<TypeDesc>,
     byName: Map<string, int>,
     base: int,
+    // the descriptors a shared copy makes others of (`inst.t`), and those an entry makes them of
+    shapes: Set<int> = [],
     // the box descriptor of each list type's entry, by its element's key (S7c4c3b)
     var lists: Map<string, int> = Map<string, int>.new(),
 
@@ -2415,6 +2671,8 @@ class FnGen {
                 this.emit(Op.CallS, slot, bs, br);
                 this.move(dst, Loc { s = bs, r = br + 1 }, t);
             }
+            // gone once the copies are made (S10d d2)
+            .HeldAs(_, _) => { }
             // S3i: descriptors (11 Gen)
             .DescOfType(t, _) => {
                 if (dst.r >= 0) {
@@ -2427,7 +2685,9 @@ class FnGen {
                 this.arguments(parts, bs, br);
                 this.need(bs, br + parts.length());
                 if (dst.r >= 0) {
-                    this.emit(Op.InstT, dst.r, this.descOf(shape), br);
+                    let at = this.descOf(shape);
+                    this.layout.structural.shapes.insert(at);
+                    this.emit(Op.InstT, dst.r, at, br);
                 }
             }
             .DescOfValue(x, _) => {

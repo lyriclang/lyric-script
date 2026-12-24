@@ -11,6 +11,17 @@
 //! at 0900.
 import std.collections { List, Map, Set };
 import std.core { StringBuilder };
+import lyric_script.vm.module {
+    kindBuiltin,
+    kindClass,
+    kindEnum,
+    kindFunction,
+    kindInterface,
+    kindList,
+    kindOptional,
+    kindStruct,
+    kindTuple,
+};
 import lyric_script.compiler.ast {
     AliasDecl,
     Attribute,
@@ -69,6 +80,12 @@ import lyric_script.compiler.typed {
     ConstraintAsk,
     AliasInfo,
     FieldInfo,
+    RefTy,
+    ReflectArm,
+    ReflectEntry,
+    ReflectMember,
+    ReflectOpen,
+    isPlainRef,
     FixedTy,
     FnInfo,
     GlobalInfo,
@@ -232,6 +249,21 @@ fn checkModule(
         errors = c.errors.toArray(),
         warnings = c.warnings.toArray(),
     };
+}
+
+/// What a program's asking of types has made (S10d d2).
+class Reflection {
+    // the modules that hold a `typeOf`, a `TypeInfo.of` or a `reflect.fields`
+    var askers: Set<int> = Set<int>.new(),
+    // whether one asks of an interface, `Any` or a type parameter: then every type has an entry
+    var all: bool = false,
+    var queued: Set<string> = Set<string>.new(),
+    var queue: List<Ty> = List<Ty>.new(),
+    var done: int = 0,
+    var entries: List<ReflectEntry> = List<ReflectEntry>.new(),
+    var attrFns: Map<string, int> = Map<string, int>.new(),
+    var typesDone: int = 0,
+    var functionsDone: int = 0,
 }
 
 /// A top-level `let` as an attribute's argument reads it (S10d): its value and its module.
@@ -736,6 +768,8 @@ class Checker {
     // S10d: the data attributes by declaration (`Program.attributes`), and the top-level `let`s
     // an attribute's argument may name, by key
     var attributes: Map<string, DataAttribute[]> = Map<string, DataAttribute[]>.new(),
+    // what `std.reflect` asks for (S10d d2)
+    var reflect: Reflection = Reflection { },
     var constants: Map<string, ConstDecl> = Map<string, ConstDecl>.new(),
     // the functions by where they stand, and the parts of the attribute under way
     var fnAt: Map<string, int> = Map<string, int>.new(),
@@ -793,6 +827,7 @@ class Checker {
             slots = this.slotCount,
             genericSlots = this.genericSlots,
             debugSlot = this.debugSlot,
+            reflect = this.reflect.entries.toArray(),
             fnDebug = this.fnDebug,
             textSlot = this.synth.textSlot,
             errorMessage = this.errorSlot("message"),
@@ -9300,7 +9335,8 @@ class Checker {
         var given = 0;
         while (ti < this.types.length()
             || k < this.functions.length()
-            || given < this.synth.openPending.length()) {
+            || given < this.synth.openPending.length()
+            || this.reflectPending()) {
             while (ti < this.types.length()) {
                 this.tableInstance(ti);
                 this.tableSelf(ti);
@@ -9311,6 +9347,7 @@ class Checker {
                 this.fillOpenEntry(this.synth.openPending[given]);
                 given += 1;
             }
+            this.reflectStep(ti);
             while (k < this.functions.length()) {
                 let info = this.functions[k];
                 if (info.typeParams.length() == 0 && info.templateOf < 0) {
@@ -10174,7 +10211,15 @@ class Checker {
                     this.textInCopy(this.specExpr(x.value, a), a[k], true)
                 }
             }
+            .DescOfType(dt, _) if (hasParam(dt)) => {
+                // a type a copy is the first to name has an entry too (S10d d2)
+                if (this.reflect.askers.length() > 0 && !this.dynamic(dt)) {
+                    this.reflectWant(this.subst(dt, a));
+                }
+                this.descExpr(dt, a)
+            }
             .DescOfType(_, _) | .InstDesc(_, _, _) | .DescOfValue(_, _) | .DescArg(_, _, _) => e,
+            .HeldAs(x, t) => this.heldAs(this.specExpr(x.value, a), this.subst(t, a)),
             .DescVariant(_, _, _) | .NewD(_, _, _, _, _) => e,
             .SameRef(x, y) => TExpr.SameRef(this.specBox(x, a), this.specBox(y, a)),
             .IsIface(x, k, t) => TExpr.IsIface(this.specBox(x, a), k, this.subst(t, a)),
@@ -17996,6 +18041,7 @@ class Checker {
         let one = if (args.length() == 1) this.expr(args[0].value, null) else TExpr.Unknown;
         return match (name) {
             "__chanReady" => TExpr.ChanReady(boxE(one)),
+            "__held" => this.heldIn(one, expected, at),
             "__chanWatch" => TExpr.ChanWatch(boxE(one)),
             "__parkWatched" => TExpr.ParkWatched,
             "__sleep" => TExpr.Sleep(boxE(one)),
@@ -19364,6 +19410,679 @@ class Checker {
         }
     }
 
+    // ----- std.reflect (S10d d2) -----
+
+    /// The declaration `name` of std.reflect, a function; -1 where the program does not import the
+    /// module.
+    fn reflectFnKey(name: string): int {
+        let fs = this.fnByName.get(f"std.reflect::{name}");
+        if (fs == null || fs.length() == 0) {
+            return -1;
+        }
+        return fs[0];
+    }
+
+    fn reflectType(name: string): int {
+        return this.typeIndex.get(f"std.reflect::{name}") ?? -1;
+    }
+
+    /// The module that asks, as a native takes it: its number times 65536 and its package's.
+    mut fn asker(): TExpr {
+        this.reflect.askers.insert(this.mod);
+        return TExpr.Int(this.mod * 65536 + this.pkgOf(this.mod));
+    }
+
+    /// Whether a value of `t` may be of another type at run time.
+    fn openType(t: Ty): bool {
+        if (hasParam(t) || t == Ty.Named(this.anyIndex)) {
+            return true;
+        }
+        return match (t) {
+            .Named(i) => this.types[i].kind == .Interface,
+            .Assoc(_, _, _) => true,
+            _ => false,
+        };
+    }
+
+    /// The `TypeInfo` of the handle the native `native` gives for `arg`.
+    mut fn typeInfoFrom(native: string, arg: TExpr): TExpr {
+        let any = Ty.Named(this.anyIndex);
+        let handle = this.stdNative(native, [arg], any);
+        let info = Ty.Named(this.reflectType("TypeInfo"));
+        return TExpr.Call(this.reflectFnKey("__info"), [handle, this.asker()], info);
+    }
+
+    /// `typeOf(v)`: the type of the value's own descriptor.
+    mut fn typeInfoOf(v: TExpr, at: Span): TExpr {
+        let t = typeOf(v);
+        let any = Ty.Named(this.anyIndex);
+        if (this.openType(t)) {
+            this.reflect.all = true;
+        } else {
+            this.reflectWant(t);
+        }
+        // a type parameter's value: each copy makes it the value it is behind `Any`
+        if (hasParam(t)) {
+            return this.typeInfoFrom("reflect.typeOf", TExpr.Upcast(boxE(v), any));
+        }
+        if (let boxed = this.fit(v, any)) {
+            return this.typeInfoFrom("reflect.typeOf", boxed);
+        }
+        // a value with no descriptor of its own: its static type's
+        return TExpr.Block(
+            [TStmt.Expr(v, at.line)],
+            boxE(this.typeInfoFrom("reflect.of", TExpr.DescOfType(t, any))),
+            Ty.Named(this.reflectType("TypeInfo"))
+        );
+    }
+
+    /// `TypeInfo.of<T>()`.
+    mut fn typeInfoFor(t: Ty, _at: Span): TExpr {
+        if (hasParam(t)) {
+            this.reflect.all = true;
+        } else {
+            this.reflectWant(t);
+        }
+        return this.typeInfoFrom("reflect.of", TExpr.DescOfType(t, Ty.Named(this.anyIndex)));
+    }
+
+    /// std.reflect's `__held(x)`: the value of `x`, which a test found to be an `A`, as one.
+    mut fn heldIn(x: TExpr, expected: ?Ty, at: Span): TExpr {
+        if (let t = expected) {
+            let held = match (t) {
+                .Optional(inner) => inner.value,
+                _ => t,
+            };
+            return TExpr.HeldAs(boxE(x), held);
+        }
+        this.error("LYS-ICE0001", "'__held' stands where no type is known", at);
+        return TExpr.Unknown;
+    }
+
+    /// `typeOf(x)` and `reflect.fields(x)`, asked where they stand; null for any other call.
+    mut fn reflectCallOf(candidates: int[], args: Arg[], at: Span): ?TExpr {
+        if (candidates.length() != 1) {
+            return null;
+        }
+        let typeOfFn = this.reflectFnKey("typeOf");
+        let fieldsFn = this.reflectFnKey("fields");
+        if (candidates[0] != typeOfFn && candidates[0] != fieldsFn) {
+            return null;
+        }
+        if (args.length() != 1 || args[0].name != null) {
+            return null;
+        }
+        let v = this.expr(args[0].value, null);
+        if (typeOf(v) == .Unknown) {
+            return TExpr.Unknown;
+        }
+        let info = this.typeInfoOf(v, at);
+        if (candidates[0] == typeOfFn) {
+            return info;
+        }
+        return this.reflectFields(info);
+    }
+
+    /// `info.fields()`.
+    mut fn reflectFields(info: TExpr): TExpr {
+        let fields = this.methodOf(this.reflectType("TypeInfo"), "fields") ?? -1;
+        return TExpr.Call(
+            fields,
+            [info],
+            Ty.List(boxTy(Ty.Named(this.reflectType("Field"))))
+        );
+    }
+
+    /// The type of a `TypeInfo.of<T>()`'s receiver: std.reflect's `TypeInfo`, by name or through
+    /// its module.
+    mut fn namesTypeInfo(e: Expr): bool {
+        let info = this.reflectType("TypeInfo");
+        if (info < 0) {
+            return false;
+        }
+        return match (e) {
+            .Name(n, _) => this.lookupLocal(n) == null
+                && (this.typeIndex.get(this.q(n)) ?? -1) == info,
+            .Member(object, name, false, _) => match (object.value) {
+                .Name(m, _) => this.lookupLocal(m) == null
+                    && name == "TypeInfo"
+                    && this.moduleNamed(m) != null,
+                _ => false,
+            },
+            _ => false,
+        };
+    }
+
+    // --- the entries ---------------------------------------------------------------------------
+
+    /// The key of a type among the entries.
+    fn reflectKeyOf(t: Ty): string {
+        return match (t) {
+            .Named(i) => f"n{i}",
+            _ => "s" + t.debug(),
+        };
+    }
+
+    mut fn reflectWant(t: Ty): void {
+        let key = this.reflectKeyOf(t);
+        if (!this.reflect.queued.contains(key)) {
+            this.reflect.queued.insert(key);
+            this.reflect.queue.push(t);
+        }
+    }
+
+    fn reflectPending(): bool {
+        return this.reflect.done < this.reflect.queue.length();
+    }
+
+    /// What a step of `instantiate` adds: where every type has an entry, each new one's and each
+    /// lambda's; then the entries asked for.
+    mut fn reflectStep(upTo: int): void {
+        if (this.reflect.all) {
+            if (this.reflect.typesDone == 0) {
+                for (t in [Ty.Int, Ty.Float, Ty.Bool, Ty.Char, Ty.Str]) {
+                    this.reflectWant(t);
+                }
+            }
+            while (this.reflect.typesDone < upTo) {
+                this.reflectTypeAt(this.reflect.typesDone);
+                this.reflect.typesDone += 1;
+            }
+        }
+        while (this.reflect.done < this.reflect.queue.length()) {
+            let t = this.reflect.queue[this.reflect.done];
+            this.reflect.done += 1;
+            this.reflectBuild(t);
+        }
+        if (this.reflect.all) {
+            while (this.reflect.functionsDone < this.functions.length()) {
+                this.reflectClosure(this.reflect.functionsDone);
+                this.reflect.functionsDone += 1;
+            }
+        }
+    }
+
+    /// Entry `i` of the types, where it is one a value can have.
+    mut fn reflectTypeAt(i: int): void {
+        let info = this.types[i];
+        if (info.blanketAt >= 0
+            || (info.typeParams.length() > 0 && (info.template < 0 || info.template == i))) {
+            return;
+        }
+        let t = this.selfTy(i);
+        if (!hasParam(t)) {
+            this.reflectWant(t);
+        }
+    }
+
+    mut fn reflectClosure(fi: int): void {
+        let f = this.functions[fi];
+        if (!f.env || f.typeParams.length() > 0 || f.templateOf >= 0 || f.name == "#attrs") {
+            return;
+        }
+        let params = List<Ty>.new();
+        for (p in f.params) {
+            params.push(p.ty);
+        }
+        let ft = Ty.Fn(FnTy { params = params.toArray(), result = boxTy(f.returns) });
+        if (!hasParam(ft)) {
+            this.reflectWant(ft);
+        }
+    }
+
+    fn mentionsAny(t: Ty): bool {
+        return match (t) {
+            .Named(i) => i == this.anyIndex || this.anyAmong(this.types[i].args),
+            .List(e) => this.mentionsAny(e.value),
+            .Optional(e) => this.mentionsAny(e.value),
+            .Tuple(tt) => this.anyAmong(tt.elements),
+            .Fn(ft) => this.anyAmong(ft.params) || this.mentionsAny(ft.result.value),
+            _ => false,
+        };
+    }
+
+    fn anyAmong(ts: Ty[]): bool {
+        for (t in ts) {
+            if (this.mentionsAny(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Whether `t` names a type parameter, in the arguments of a named type too.
+    fn namesParam(t: Ty): bool {
+        return match (t) {
+            .Named(i) => {
+                var found = false;
+                for (a in this.types[i].args) {
+                    found = found || this.namesParam(a);
+                }
+                found
+            }
+            .List(e) => this.namesParam(e.value),
+            .Optional(e) => this.namesParam(e.value),
+            _ => hasParam(t),
+        };
+    }
+
+    mut fn anyList(n: int): Ty[] {
+        let out = List<Ty>.new();
+        var k = 0;
+        while (k < n) {
+            out.push(Ty.Named(this.anyIndex));
+            k += 1;
+        }
+        return out.toArray();
+    }
+
+    mut fn refOf(t: Ty): RefTy {
+        this.reflectWant(t);
+        return RefTy.Of(t);
+    }
+
+    mut fn refsOf(ts: Ty[]): RefTy[] {
+        let out = List<RefTy>.new();
+        for (t in ts) {
+            out.push(this.refOf(t));
+        }
+        return out.toArray();
+    }
+
+    /// `t`, a type of a generic's declaration, as a descriptor's arguments make it; `n` of them.
+    mut fn openRef(t: Ty, n: int): RefTy {
+        if (!this.namesParam(t)) {
+            return this.refOf(t);
+        }
+        let parts = List<Ty>.new();
+        match (t) {
+            .Param(k) => {
+                return RefTy.Param(k);
+            }
+            .Named(i) => {
+                for (a in this.types[i].args) {
+                    parts.push(a);
+                }
+            }
+            .List(e) => parts.push(e.value),
+            .Optional(e) => parts.push(e.value),
+            .Tuple(tt) => {
+                for (x in tt.elements) {
+                    parts.push(x);
+                }
+            }
+            .Fn(ft) => {
+                for (x in ft.params) {
+                    parts.push(x);
+                }
+                parts.push(ft.result.value);
+            }
+            _ => { }
+        }
+        let shape = this.subst(t, this.anyList(n));
+        this.reflectWant(shape);
+        let made = List<RefTy>.new();
+        for (p in parts) {
+            made.push(this.openRef(p, n));
+        }
+        return RefTy.Made(shape, made.toArray());
+    }
+
+    /// Whether a field of type `ty` of type `i` is how the standard library keeps its value, and
+    /// no member of it: what a class of the prelude's holds (a map's lists, a task's handle), or
+    /// a handle of the VM's in another of the library's types.
+    fn reflectRepresents(i: int, ty: Ty): bool {
+        let info = this.types[i];
+        if (info.mod < 0) {
+            return info.kind == .Class || ty == Ty.Named(this.anyIndex);
+        }
+        return ty == Ty.Named(this.anyIndex)
+            && (this.modNames.get(info.mod) ?? "").startsWith("std.");
+    }
+
+    /// The module an entry's type is declared in, by its path: empty for the entry's own and
+    /// built-ins.
+    fn reflectModule(i: int): string {
+        let info = this.types[i];
+        if (info.kind == .Builtin || info.mod == 0 || this.preludeMods.contains(info.mod)) {
+            return "";
+        }
+        return this.modNames.get(info.mod) ?? "";
+    }
+
+    /// The interfaces type `i` conforms to, each once.
+    mut fn reflectIfaces(i: int): int[] {
+        let info = this.types[i];
+        let list = List<int>.new();
+        if (info.template >= 0 && info.template != i) {
+            let tmpl = this.types[info.template];
+            for (x in tmpl.ifaces) {
+                let cond = tmpl.condIfaces.get(x);
+                if (cond == null || this.meetsBlock(info.args, cond)) {
+                    list.push(this.ifaceAt(x, info.args));
+                }
+            }
+            for (x in info.instIfaces) {
+                list.push(x);
+            }
+        } else if (info.kind == .Interface) {
+            for (x in info.parents) {
+                list.push(x);
+            }
+        } else {
+            for (x in info.ifaces) {
+                list.push(x);
+            }
+        }
+        let out = List<int>.new();
+        let seen = Set<int>.new();
+        for (x in list) {
+            // (the compiler's own, `__Step` and the like, are no script's)
+            if (!seen.contains(x) && !declaredName(this.types[x].name).startsWith("__")) {
+                seen.insert(x);
+                out.push(x);
+            }
+        }
+        return out.toArray();
+    }
+
+    /// Who may name member `name` of type `i`: -1 everyone, `2m` the module `m` alone, `2p + 1`
+    /// the package `p`; -2 where no module that asks may, and the member is left out.
+    fn reflectSeen(i: int, name: string): int {
+        var info = this.types[i];
+        if (info.template >= 0) {
+            info = this.types[info.template];
+        }
+        let hidden = info.hidden.contains(name);
+        if (!hidden && !info.internalNames.contains(name)) {
+            return -1;
+        }
+        for (m in this.reflect.askers) {
+            if (if (hidden) m == info.mod else this.pkgOf(m) == this.pkgOf(info.mod)) {
+                return if (hidden) info.mod * 2 else this.pkgOf(info.mod) * 2 + 1;
+            }
+        }
+        return -2;
+    }
+
+    /// The hidden function that builds the attributes kept under `key`, -1 where there are none.
+    mut fn reflectAttrs(key: string): int {
+        if (let known = this.reflect.attrFns.get(key)) {
+            return known;
+        }
+        let data = this.attributes.get(key);
+        if (data == null || data.length() == 0) {
+            return -1;
+        }
+        let any = Ty.Named(this.anyIndex);
+        let listTy = Ty.List(boxTy(any));
+        let index = this.functions.length();
+        this.functions.push(FnInfo { name = "#attrs", owner = -1, isStatic = true, line = 1 });
+        this.fnDecls.push(null);
+        this.fnStates.push(FnState.Done);
+        this.reflect.attrFns.insert(key, index);
+        let values = List<TExpr>.new();
+        for (d in data) {
+            values.push(this.fit(d.value, any) ?? d.value);
+        }
+        let f = this.functions[index];
+        f.env = true;
+        f.returns = listTy;
+        f.locals = [Ty.Fn(FnTy { params = [], result = boxTy(listTy) })];
+        f.boxed = [false];
+        f.body = [TStmt.Return(TExpr.ListOp(ListOp.Lit, values.toArray(), listTy), 1)];
+        return index;
+    }
+
+    /// The Debug and text forms of a box whose entry `get` is the first to need: the types' tables
+    /// were filled before (an instance's get theirs with its copies).
+    mut fn reflectTables(i: int): void {
+        let info = this.types[i];
+        if (info.kind != .Builtin || (info.template >= 0 && info.template != i)) {
+            return;
+        }
+        let debug = this.debugSlot;
+        if (debug >= 0 && !info.witness.containsKey(debug)) {
+            info.witness.insert(debug, this.boxTextOf(i, false));
+        }
+        let text = this.synth.textSlot;
+        if (text >= 0 && !info.witness.containsKey(text)) {
+            info.witness.insert(text, this.boxTextOf(i, true));
+        }
+    }
+
+    /// A field of declared type `ty`, at `k`: who may name it and how its value is read.
+    mut fn reflectMember(
+        name: string,
+        isVar: bool,
+        ty: Ty,
+        k: int,
+        seen: int,
+        attrs: int
+    ): ReflectMember {
+        this.reflectWant(ty);
+        var inner = ty;
+        var absent = 0;
+        match (ty) {
+            .Optional(x) => {
+                inner = x.value;
+                absent = if (isPlainRef(x.value, this.types.toArray())) 1 else 2;
+            }
+            _ => { }
+        }
+        let any = Ty.Named(this.anyIndex);
+        var boxed = -1;
+        if (inner != any && !hasParam(inner)) {
+            if (let fitted = this.fit(TExpr.Local(0, inner), any)) {
+                match (fitted) {
+                    .BoxOf(_, ti, _) => {
+                        boxed = ti;
+                    }
+                    _ => { }
+                }
+            } else if (this.boxed(inner)) {
+                // a tuple is no `Any` where a script writes it; what `get` gives is one in a box
+                boxed = this.entryOf(inner);
+            }
+            if (boxed >= 0) {
+                this.reflectTables(boxed);
+            }
+            this.reflectWant(inner);
+        }
+        return ReflectMember {
+            name = name,
+            isVar = isVar,
+            ty = ty,
+            k = k,
+            boxed = boxed,
+            absent = absent,
+            seen = seen,
+            attrs = attrs,
+        };
+    }
+
+    /// The entry of the type `t`.
+    mut fn reflectBuild(t: Ty): void {
+        var index = -1;
+        match (t) {
+            .Named(i) => {
+                index = i;
+            }
+            _ => {
+                index = this.entryOf(t);
+            }
+        }
+        let name = this.tyName(t);
+        var module = "";
+        var kind = kindBuiltin;
+        let parts = List<Ty>.new();
+        let fields = List<ReflectMember>.new();
+        let variants = List<ReflectArm>.new();
+        var attrs = -1;
+        var origin = -1;
+        match (t) {
+            .List(e) => {
+                kind = kindList;
+                parts.push(e.value);
+            }
+            .Optional(e) => {
+                kind = kindOptional;
+                parts.push(e.value);
+            }
+            .Tuple(tt) => {
+                kind = kindTuple;
+                for (x in tt.elements) {
+                    parts.push(x);
+                }
+            }
+            .Fn(ft) => {
+                kind = kindFunction;
+                for (x in ft.params) {
+                    parts.push(x);
+                }
+                parts.push(ft.result.value);
+            }
+            .Named(i) => {
+                let info = this.types[i];
+                origin = if (info.template >= 0) info.template else i;
+                let declared = this.types[origin];
+                module = this.reflectModule(origin);
+                if (!info.vmHeld) {
+                    kind = match (declared.kind) {
+                        .Struct => kindStruct,
+                        .Class => kindClass,
+                        .Enum => kindEnum,
+                        .Interface => kindInterface,
+                        _ => kindBuiltin,
+                    };
+                }
+                if (info.template >= 0) {
+                    for (a in info.args) {
+                        parts.push(a);
+                    }
+                }
+                attrs = this.reflectAttrs(f"type:{origin}");
+                if (kind == kindStruct || kind == kindClass) {
+                    var k = 0;
+                    for (f in info.fields) {
+                        let seen = this.reflectSeen(i, f.name);
+                        if (seen != -2 && !this.reflectRepresents(origin, f.ty)) {
+                            fields.push(
+                                this.reflectMember(
+                                    f.name,
+                                    f.isVar,
+                                    f.ty,
+                                    k,
+                                    seen,
+                                    this.reflectAttrs(f"field:{origin}:{k}")
+                                )
+                            );
+                        }
+                        k += 1;
+                    }
+                } else if (kind == kindEnum) {
+                    var v = 0;
+                    for (vname in info.variants) {
+                        let payload = List<ReflectMember>.new();
+                        var k = 0;
+                        for (f in info.variantFields[v]) {
+                            payload.push(
+                                this.reflectMember(
+                                    f.name,
+                                    false,
+                                    f.ty,
+                                    k,
+                                    -1,
+                                    this.reflectAttrs(f"payload:{origin}:{v}:{k}")
+                                )
+                            );
+                            k += 1;
+                        }
+                        variants.push(
+                            ReflectArm {
+                                name = vname,
+                                fields = payload.toArray(),
+                                attrs = this.reflectAttrs(f"variant:{origin}:{v}"),
+                            }
+                        );
+                        v += 1;
+                    }
+                }
+            }
+            _ => { }
+        }
+        let conforms = List<RefTy>.new();
+        if (index >= 0) {
+            for (x in this.reflectIfaces(index)) {
+                if (!this.namesParam(Ty.Named(x))) {
+                    conforms.push(this.refOf(Ty.Named(x)));
+                }
+            }
+        }
+        var open: ?ReflectOpen = null;
+        if (parts.length() > 0 && this.mentionsAny(t)) {
+            open = this.reflectOpen(origin, index, parts.length());
+        }
+        let entry = ReflectEntry {
+            ty = t,
+            index = index,
+            name = name,
+            module = module,
+            kind = kind,
+            args = this.refsOf(parts.toArray()),
+            fields = fields.toArray(),
+            variants = variants.toArray(),
+            conforms = conforms.toArray(),
+            attrs = attrs,
+            open = open,
+        };
+        this.reflect.entries.push(entry);
+    }
+
+    /// The view of a generic's entry whose arguments the descriptor gives: `n` of them.
+    mut fn reflectOpen(origin: int, index: int, n: int): ReflectOpen {
+        let args = List<RefTy>.new();
+        var k = 0;
+        while (k < n) {
+            args.push(RefTy.Param(k));
+            k += 1;
+        }
+        var name = "";
+        let fields = List<RefTy>.new();
+        let variants = List<RefTy[]>.new();
+        let conforms = List<RefTy>.new();
+        if (origin >= 0) {
+            let declared = this.types[origin];
+            name = declaredName(declared.name);
+            for (f in declared.fields) {
+                fields.push(this.openRef(f.ty, n));
+            }
+            for (payload in declared.variantFields) {
+                let one = List<RefTy>.new();
+                for (f in payload) {
+                    one.push(this.openRef(f.ty, n));
+                }
+                variants.push(one.toArray());
+            }
+            for (x in this.reflectIfaces(origin)) {
+                conforms.push(this.openRef(Ty.Named(x), n));
+            }
+        } else if (index >= 0) {
+            for (x in this.reflectIfaces(index)) {
+                if (!this.namesParam(Ty.Named(x))) {
+                    conforms.push(this.refOf(Ty.Named(x)));
+                }
+            }
+        }
+        return ReflectOpen {
+            name = name,
+            args = args.toArray(),
+            fields = fields.toArray(),
+            variants = variants.toArray(),
+            conforms = conforms.toArray(),
+        };
+    }
+
     /// Every type's text — its Debug form where not `text` — in table slot `slot`.
     mut fn fillSlot(slot: int, text: bool): void {
         let n = this.types.length();
@@ -19371,8 +20090,12 @@ class Checker {
         while (i < n) {
             let info = this.types[i];
             let instance = info.template >= 0 && info.template != i;
-            // the lists' entry holds no list; each instance of it, its element's list (S7c3)
-            let lists = info.kind == .Builtin && info.name == "List";
+            // the lists' entry holds no list; each instance of it, its element's list (S7c3).
+            // Where a program reflects, a shape's template likewise, so that an instance's box,
+            // which `get` may give, is read by its own parts
+            let lists = info.kind == .Builtin
+                && (info.name == "List"
+                    || info.typeParams.length() > 0 && this.reflect.askers.length() > 0);
             if ((info.kind == .Builtin && instance) || info.vmHeld) {
                 info.witness.insert(slot, this.boxTextOf(i, text));
             } else if (info.kind != .Interface && !instance && !lists) {
@@ -19805,6 +20528,18 @@ class Checker {
                         if (candidates != null) {
                             return this.callWritten(name, candidates, tys.toArray(), args, at, iat);
                         }
+                    }
+                    // `TypeInfo.of<T>()` (§11)
+                    .Member(object, "of", false, _) if (this.namesTypeInfo(object.value)) => {
+                        if (tys.length() != 1 || args.length() != 0) {
+                            this.error(
+                                "LYS-SEM0014",
+                                "TypeInfo.of<T>() takes one type argument and no value",
+                                at
+                            );
+                            return TExpr.Unknown;
+                        }
+                        return this.typeInfoFor(tys[0], at);
                     }
                     // `it.collect<int[]>()`: at a method of a value (Lyric 5 §9.2 rule 4)
                     .Member(object, method, false, memberAt) => {
@@ -21128,8 +21863,10 @@ class Checker {
             tys.push(p.ty);
         }
         let fnTy = Ty.Fn(FnTy { params = tys.toArray(), result = boxTy(rt) });
+        // std.reflect's `typeOf` and `fields` as values ask as the module that takes them
+        let asks = target == this.reflectFnKey("typeOf") || target == this.reflectFnKey("fields");
         let known = this.thunks.get(target);
-        if (known != null) {
+        if (known != null && !asks) {
             return TExpr.Closure(known, [], fnTy);
         }
         let index = this.functions.length();
@@ -21165,12 +21902,19 @@ class Checker {
             flags.push(false);
         }
         info.boxed = flags.toArray();
-        let call = TExpr.Call(target, args.toArray(), rt);
+        var call = TExpr.Call(target, args.toArray(), rt);
+        if (asks) {
+            let asked = this.typeInfoOf(args[0], at);
+            call = if (target == this.reflectFnKey("typeOf")) asked
+                else this.reflectFields(asked);
+        }
         info.body = [TStmt.Return(if (rt == .Void) null else call, at.line)];
         if (rt == .Void) {
             info.body = [TStmt.Expr(call, at.line), TStmt.Return(null, at.line)];
         }
-        this.thunks.insert(target, index);
+        if (!asks) {
+            this.thunks.insert(target, index);
+        }
         return TExpr.Closure(index, [], fnTy);
     }
 
@@ -22089,6 +22833,10 @@ class Checker {
         if (info.kind == .Interface) {
             return this.qualifiedCall(typeIndex, method, args, at);
         }
+        if (typeIndex == this.reflectType("TypeInfo") && method == "of") {
+            this.error("LYS-SEM0014", "TypeInfo.of<T>() takes its type: write it", at);
+            return TExpr.Unknown;
+        }
         // `Shape.Num(3)`: a variant with a payload by position
         let k = this.variantIndex(typeIndex, method);
         if (k >= 0) {
@@ -22590,6 +23338,10 @@ class Checker {
         // the arguments a member's choice checked already (S7c5d2)
         var pre = this.preChecked;
         this.preChecked = [];
+        let asked = this.reflectCallOf(candidates, written, at);
+        if (let made = asked) {
+            return made;
+        }
         var args = written;
         // one that takes exactly the count first, then one whose variadic parameter takes the rest
         // (Lyric 5 08 §1 rule 1; S7e4a)
@@ -23840,6 +24592,7 @@ fn isIntrinsic(name: string): bool {
     }
     return match (name) {
         "__chanReady" | "__chanWatch" | "__parkWatched" | "__sleep" => true,
+        "__held" => true,
         "__timerAfter" | "__listTruncate" | "__listChanges" | "__listCheck" | "__boundsPanic" => true,
         "__changedPanic" | "__debugOf" | "__argumentPanic" => true,
         "__coNext" | "__coClose" | "__scopeClose" => true,

@@ -1,0 +1,714 @@
+//! The network of a script (12 rule 50; S10f): Lyric 5's `std.net`, driven from the VM's natives.
+//!
+//! A call that waits runs on a Lyric 5 task of its own, as every native that waits does, but one the
+//! VM keeps a handle of: a cancel of the script's task cancels it where it waits. Lyric 5's calls
+//! take bytes or a connection from a socket only by the call that hands them over, so a wait that is
+//! cancelled took none. Lyric 5 holds one waiter each way on a socket: a second call that would
+//! read is refused, one that would write waits its turn.
+//!
+//! The scopes of `net` (01 S1, S3; 17 rule 6) are checked here, on the call's task, since a scope
+//! that names a host is resolved when an address is first checked.
+
+import std.collections { List, Map, Set };
+import std.core { ParseError };
+import std.io { IoError };
+import std.net { IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket, resolve };
+import std.task { Cancelled, sleep, spawn, yieldNow };
+import std.time { Duration };
+
+import lyric_script.rights { NetScope, hostName, netScopeOf };
+import lyric_script.vm.heap { ScriptArray, ScriptSocket };
+
+/// What a native that waits brought (S7g2): a number, a failure as `-(kind << 32 | code)`; a text; bytes;
+/// the numbers of an address.
+pub struct WaitAnswer {
+    n: int,
+    text: ?string = null,
+    bytes: ?uint8[] = null,
+    ints: ?int[] = null,
+}
+
+/// An `IoError` as a number, the way the runtime's calls answer: the kinds counted from 1 in their
+/// order, and what `std.core`'s prelude reads back in `__ioFailure`.
+pub fn failureCode(e: IoError): int {
+    let kind = match (e.kind) {
+        .NotFound => 1,
+        .PermissionDenied => 2,
+        .AlreadyExists => 3,
+        .IsDirectory => 4,
+        .NotDirectory => 5,
+        .InvalidInput => 6,
+        .InvalidData => 7,
+        .UnexpectedEof => 8,
+        .TimedOut => 9,
+        .ConnectionRefused => 10,
+        .ConnectionReset => 11,
+        .AddrInUse => 12,
+        .BrokenPipe => 13,
+        .Closed => 14,
+        .Unsupported => 15,
+        .Other { code } => {
+            return -((16 << 32) | (code & 0xFFFFFFFF));
+        }
+        _ => 16,
+    };
+    return -(kind << 32);
+}
+
+/// The code that marks a refusal of the run's scopes among the system's `PermissionDenied` (S8e).
+pub let scopeRefusal: int = 4242;
+
+/// The most bytes one read, write or receive moves: a call takes part of a longer buffer.
+pub let netChunk: int = 65536;
+
+// the failures `std.net` words itself: `InvalidInput` with a code of its own
+let busyAnswer: int = -((6 << 32) | 4243);
+
+let rangeAnswer: int = -((6 << 32) | 4244);
+
+/// The network of one run: the sockets to close when it ends, the jobs that wait, the scopes of
+/// `net` and what their names resolved to.
+pub class NetState {
+    var sockets: List<ScriptSocket> = List<ScriptSocket>.new(),
+    var limit: int = 64,
+    jobs: Map<int, fn() -> void> = Map<int, fn() -> void>.new(),
+    var nextJob: int = 0,
+    // counts the ends of the instance: a job of an earlier one opens nothing
+    var epoch: int = 0,
+    /// The scopes of `net`, `null` where the class is given whole.
+    var scopes: ?NetScope[] = null,
+    // the addresses each name of a scope has resolved to, and the names asked for them
+    seen: Map<string, List<IpAddr>> = Map<string, List<IpAddr>>.new(),
+    asked: Set<string> = Set<string>.new(),
+}
+
+/// The network of a run whose grants of `net` name the scopes `scopes`, `null` for the whole class.
+pub fn netStateOf(scopes: ?string[]): NetState {
+    let state = NetState { };
+    if (let given = scopes) {
+        let out = List<NetScope>.new();
+        for (s in given) {
+            if (let scope = netScopeOf(s)) {
+                out.push(scope);
+            }
+        }
+        state.scopes = out.toArray();
+    }
+    return state;
+}
+
+// keeps `socket` for the run's end to close; what the script closed is let go of as the list grows
+fn register(state: NetState, socket: ScriptSocket): void {
+    if (socket.held) {
+        return;
+    }
+    if (state.sockets.length() >= state.limit) {
+        let open = List<ScriptSocket>.new();
+        for (s in state.sockets) {
+            if (!s.closed) {
+                open.push(s);
+            }
+        }
+        state.sockets = open;
+        state.limit = if (open.length() < 32) 64 else open.length() * 2;
+    }
+    socket.held = true;
+    state.sockets.push(socket);
+}
+
+/// Ends the network of a run that ends: its jobs are cancelled where they wait and its sockets
+/// closed.
+pub fn netCloseAll(state: NetState): void {
+    state.epoch += 1;
+    let waiting = List<fn() -> void>.new();
+    for ((_, stop) in state.jobs) {
+        waiting.push(stop);
+    }
+    for (stop in waiting) {
+        stop();
+    }
+    for (socket in state.sockets) {
+        let _ = netClose(socket);
+    }
+    state.sockets = List<ScriptSocket>.new();
+}
+
+// one job that waits: whether it still counts, and whether it holds the socket's read side
+class NetJob {
+    id: int,
+    var live: bool = true,
+    reads: bool,
+}
+
+fn release(state: NetState, job: NetJob, socket: ?ScriptSocket): void {
+    if (!job.live) {
+        return;
+    }
+    job.live = false;
+    state.jobs.remove(job.id);
+    if (let s = socket) {
+        if (job.reads) {
+            s.reading = false;
+        }
+    }
+}
+
+/// Starts `job` on a Lyric 5 task, hands what it brought to `deliver`, and answers what cancels
+/// it; a job cancelled before its turn does not run (`wanted`). A job that reads holds the socket's
+/// read side until it ends or is cancelled — let go of before `deliver`, which may wait —;
+/// `connecting` closes the socket a cancel leaves unmade.
+pub fn netStart(
+    state: NetState,
+    socket: ?ScriptSocket,
+    reads: bool,
+    connecting: bool,
+    wanted: fn() -> bool,
+    job: fn() -> WaitAnswer,
+    deliver: fn(WaitAnswer) -> void
+): fn() -> void {
+    var holds = false;
+    if (let s = socket) {
+        register(state, s);
+        if (reads && !s.reading) {
+            s.reading = true;
+            holds = true;
+        }
+    }
+    let entry = NetJob { id = state.nextJob, reads = holds };
+    state.nextJob += 1;
+    let task = spawn(
+        () => {
+            if (wanted()) {
+                let answer = job();
+                release(state, entry, socket);
+                deliver(answer);
+            } else {
+                release(state, entry, socket);
+            }
+            return 0;
+        }
+    );
+    let stop = () => {
+        release(state, entry, socket);
+        if (connecting) {
+            if (let s = socket) {
+                s.closed = true;
+            }
+        }
+        task.cancel();
+    };
+    state.jobs.insert(entry.id, stop);
+    return stop;
+}
+
+/// The numbers a script's list holds.
+pub fn intsOf(list: ScriptArray): int[] {
+    let out = List<int>.new();
+    var k = 0;
+    while (k < list.n) {
+        out.push(list.s[k] as int);
+        k += 1;
+    }
+    return out.toArray();
+}
+
+/// Puts `values` into a script's list of `int`, in place of what it held.
+pub fn holdInts(list: ScriptArray, values: int[]): void {
+    list.s.clear();
+    for (v in values) {
+        list.s.push(v as uint64);
+    }
+    list.n = values.length();
+    list.changes += 1;
+}
+
+// the IP address of four or eight parts, `null` where a part is outside its range
+fn ipFrom(parts: int[]): ?IpAddr {
+    let top = if (parts.length() == 4) 255 else 65535;
+    if (parts.length() != 4 && parts.length() != 8) {
+        return null;
+    }
+    for (p in parts) {
+        if (p < 0 || p > top) {
+            return null;
+        }
+    }
+    if (parts.length() == 4) {
+        return IpAddr.V4(
+            parts[0] as uint8,
+            parts[1] as uint8,
+            parts[2] as uint8,
+            parts[3] as uint8
+        );
+    }
+    return IpAddr.V6(
+        parts[0] as uint16,
+        parts[1] as uint16,
+        parts[2] as uint16,
+        parts[3] as uint16,
+        parts[4] as uint16,
+        parts[5] as uint16,
+        parts[6] as uint16,
+        parts[7] as uint16
+    );
+}
+
+// appends the address's parts
+fn pushParts(out: List<int>, ip: IpAddr): void {
+    match (ip) {
+        .V4(a, b, c, d) => {
+            out.push(a as int);
+            out.push(b as int);
+            out.push(c as int);
+            out.push(d as int);
+        }
+        .V6(a, b, c, d, e, f, g, h) => {
+            out.push(a as int);
+            out.push(b as int);
+            out.push(c as int);
+            out.push(d as int);
+            out.push(e as int);
+            out.push(f as int);
+            out.push(g as int);
+            out.push(h as int);
+        }
+    }
+}
+
+// a socket address as the script reads it: the port, then the parts
+fn addressInts(addr: SocketAddr): int[] {
+    let out = List<int>.new();
+    out.push(addr.port as int);
+    pushParts(out, addr.ip);
+    return out.toArray();
+}
+
+fn answered(n: int): fn() -> WaitAnswer {
+    return () => WaitAnswer { n = n };
+}
+
+fn closedAnswer(): WaitAnswer {
+    return WaitAnswer { n = failureCode(IoError { kind = .Closed, detail = "" }) };
+}
+
+fn refused(): WaitAnswer {
+    return WaitAnswer { n = -((2 << 32) | scopeRefusal) };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scopes.
+// ---------------------------------------------------------------------------------------------
+
+// what a resolution of `name` gave, kept where a scope names it
+fn learn(state: NetState, name: string, found: List<IpAddr>): void {
+    let scopes = state.scopes;
+    if (scopes == null) {
+        return;
+    }
+    let host = hostName(name);
+    var named = false;
+    for (s in scopes) {
+        if (s.ip == null && s.host == host) {
+            named = true;
+        }
+    }
+    if (!named) {
+        return;
+    }
+    var known = state.seen.get(host) ?? List<IpAddr>.new();
+    for (ip in found) {
+        known.push(ip);
+    }
+    state.seen.insert(host, known);
+}
+
+// whether the scopes let a call reach the address: a scope of that address, or of a name that has
+// resolved to it in this run — the names resolved when an address is first checked
+fn reaches(state: NetState, ip: IpAddr, port: int): bool {
+    let scopes = state.scopes;
+    if (scopes == null) {
+        return true;
+    }
+    for (s in scopes) {
+        if ((s.port == 0 || s.port == port) && s.ip == ip) {
+            return true;
+        }
+    }
+    for (s in scopes) {
+        if (s.ip != null || (s.port != 0 && s.port != port)) {
+            continue;
+        }
+        if (!state.asked.contains(s.host)) {
+            try {
+                let found = resolve(s.host);
+                learn(state, s.host, found);
+                state.asked.insert(s.host);
+            } catch (_: IoError) {
+                // a name nobody knows has given no address
+            }
+        }
+        if (let known = state.seen.get(s.host)) {
+            for (a in known) {
+                if (a == ip) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// whether the scopes let `resolve` ask for the name: a scope of that name, or of that address
+fn mayResolve(state: NetState, name: string): bool {
+    let scopes = state.scopes;
+    if (scopes == null) {
+        return true;
+    }
+    let ip: ?IpAddr = try IpAddr.parse(name) catch (_) null;
+    let host = hostName(name);
+    for (s in scopes) {
+        if (let asked = ip) {
+            if (s.ip == asked) {
+                return true;
+            }
+        } else if (s.ip == null && s.host == host) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The calls that wait.
+// ---------------------------------------------------------------------------------------------
+
+/// Binds a listener (`kind` 0) or a UDP socket (1) into `socket`.
+pub fn netBindJob(
+    state: NetState,
+    socket: ScriptSocket,
+    kind: int,
+    parts: int[],
+    port: int
+): fn() -> WaitAnswer {
+    let ip = ipFrom(parts);
+    if (ip == null || port < 0 || port > 65535) {
+        return answered(rangeAnswer);
+    }
+    let addr = SocketAddr { ip = ip, port = port as uint16 };
+    let epoch = state.epoch;
+    return () => {
+        if (!reaches(state, addr.ip, port)) {
+            socket.closed = true;
+            return refused();
+        }
+        if (state.epoch != epoch) {
+            return closedAnswer();
+        }
+        try {
+            if (kind == 0) {
+                socket.listener = TcpListener.bind(addr);
+            } else {
+                socket.udp = UdpSocket.bind(addr);
+            }
+        } catch (e: IoError) {
+            socket.closed = true;
+            return WaitAnswer { n = failureCode(e) };
+        }
+        return WaitAnswer { n = 0 };
+    };
+}
+
+/// Connects a stream into `socket`.
+pub fn netConnectJob(
+    state: NetState,
+    socket: ScriptSocket,
+    parts: int[],
+    port: int
+): fn() -> WaitAnswer {
+    let ip = ipFrom(parts);
+    if (ip == null || port < 0 || port > 65535) {
+        return answered(rangeAnswer);
+    }
+    let addr = SocketAddr { ip = ip, port = port as uint16 };
+    let epoch = state.epoch;
+    return () => {
+        try {
+            if (!reaches(state, addr.ip, port)) {
+                socket.closed = true;
+                return refused();
+            }
+            // a cancel that came while a scope's name was resolved ends the call here
+            yieldNow();
+            if (state.epoch != epoch) {
+                return closedAnswer();
+            }
+            let stream = TcpStream.connect(addr);
+            if (state.epoch != epoch) {
+                try? stream.close();
+                return closedAnswer();
+            }
+            socket.stream = stream;
+            return WaitAnswer { n = 0 };
+        } catch (e: IoError) {
+            socket.closed = true;
+            return WaitAnswer { n = failureCode(e) };
+        } catch (_: Cancelled) {
+            socket.closed = true;
+            return closedAnswer();
+        }
+    };
+}
+
+/// Accepts the next connection of `socket`'s listener into `into`.
+pub fn netAcceptJob(state: NetState, socket: ScriptSocket, into: ScriptSocket): fn() -> WaitAnswer {
+    if (socket.reading) {
+        return answered(busyAnswer);
+    }
+    let epoch = state.epoch;
+    return () => {
+        if (socket.listener == null || state.epoch != epoch) {
+            return closedAnswer();
+        }
+        try {
+            let stream = socket.listener!.accept();
+            if (state.epoch != epoch) {
+                try? stream.close();
+                return closedAnswer();
+            }
+            into.stream = stream;
+            register(state, into);
+            return WaitAnswer { n = 0 };
+        } catch (e: IoError) {
+            return WaitAnswer { n = failureCode(e) };
+        } catch (_: Cancelled) {
+            return closedAnswer();
+        }
+    };
+}
+
+/// Reads up to `room` bytes of `socket`'s stream, into an array of their own.
+pub fn netReadJob(state: NetState, socket: ScriptSocket, room: int): fn() -> WaitAnswer {
+    if (socket.reading) {
+        return answered(busyAnswer);
+    }
+    let epoch = state.epoch;
+    let n = if (room > netChunk) netChunk else room;
+    return () => {
+        if (socket.stream == null || state.epoch != epoch) {
+            return closedAnswer();
+        }
+        let into = [0 as uint8] * n;
+        try {
+            let got = socket.stream!.read(into[..]);
+            return WaitAnswer { n = got, bytes = into };
+        } catch (e: IoError) {
+            return WaitAnswer { n = failureCode(e) };
+        } catch (_: Cancelled) {
+            return closedAnswer();
+        }
+    };
+}
+
+/// Writes `from`, the bytes the call was handed, to `socket`'s stream, after the writes before it.
+pub fn netWriteJob(state: NetState, socket: ScriptSocket, from: uint8[]): fn() -> WaitAnswer {
+    let epoch = state.epoch;
+    return () => {
+        try {
+            while (socket.writing) {
+                sleep(Duration.ofMillis(1));
+            }
+            if (socket.stream == null || state.epoch != epoch) {
+                return closedAnswer();
+            }
+            socket.writing = true;
+            defer {
+                socket.writing = false;
+            }
+            return WaitAnswer { n = socket.stream!.write(from[..]) };
+        } catch (e: IoError) {
+            return WaitAnswer { n = failureCode(e) };
+        } catch (_: Cancelled) {
+            return closedAnswer();
+        }
+    };
+}
+
+/// Sends `from` as one datagram of `socket`, after the sends before it.
+pub fn netSendToJob(
+    state: NetState,
+    socket: ScriptSocket,
+    from: uint8[],
+    parts: int[],
+    port: int
+): fn() -> WaitAnswer {
+    let ip = ipFrom(parts);
+    if (ip == null || port < 0 || port > 65535) {
+        return answered(rangeAnswer);
+    }
+    let addr = SocketAddr { ip = ip, port = port as uint16 };
+    let epoch = state.epoch;
+    return () => {
+        try {
+            if (!reaches(state, addr.ip, port)) {
+                return refused();
+            }
+            // a cancel that came while a scope's name was resolved sends nothing
+            yieldNow();
+            while (socket.writing) {
+                sleep(Duration.ofMillis(1));
+            }
+            if (socket.udp == null || state.epoch != epoch) {
+                return closedAnswer();
+            }
+            socket.writing = true;
+            defer {
+                socket.writing = false;
+            }
+            return WaitAnswer { n = socket.udp!.sendTo(from[..], addr) };
+        } catch (e: IoError) {
+            return WaitAnswer { n = failureCode(e) };
+        } catch (_: Cancelled) {
+            return closedAnswer();
+        }
+    };
+}
+
+/// Receives the next datagram of `socket`, up to `room` bytes of it, and its sender.
+pub fn netRecvFromJob(state: NetState, socket: ScriptSocket, room: int): fn() -> WaitAnswer {
+    if (socket.reading) {
+        return answered(busyAnswer);
+    }
+    let epoch = state.epoch;
+    let n = if (room > netChunk) netChunk else room;
+    return () => {
+        if (socket.udp == null || state.epoch != epoch) {
+            return closedAnswer();
+        }
+        let into = [0 as uint8] * n;
+        try {
+            let (got, sender) = socket.udp!.recvFrom(into[..]);
+            return WaitAnswer { n = got, bytes = into, ints = addressInts(sender) };
+        } catch (e: IoError) {
+            return WaitAnswer { n = failureCode(e) };
+        } catch (_: Cancelled) {
+            return closedAnswer();
+        }
+    };
+}
+
+/// The addresses `name` has: each as the count of its parts and the parts.
+pub fn netResolveJob(state: NetState, name: string): fn() -> WaitAnswer {
+    if (name.isEmpty() || name.contains("\u{0}")) {
+        return answered(failureCode(IoError { kind = .InvalidInput, detail = "" }));
+    }
+    return () => {
+        if (!mayResolve(state, name)) {
+            return refused();
+        }
+        try {
+            let found = resolve(name);
+            learn(state, name, found);
+            let out = List<int>.new();
+            for (ip in found) {
+                let parts = List<int>.new();
+                pushParts(parts, ip);
+                out.push(parts.length());
+                for (p in parts) {
+                    out.push(p);
+                }
+            }
+            return WaitAnswer { n = 0, ints = out.toArray() };
+        } catch (e: IoError) {
+            return WaitAnswer { n = failureCode(e) };
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The calls that do not wait.
+// ---------------------------------------------------------------------------------------------
+
+/// Closes what `socket` holds; a task that waits on it wakes and finds it closed. 0, or the
+/// failure.
+pub fn netClose(socket: ScriptSocket): int {
+    socket.closed = true;
+    try {
+        if (let l = socket.listener) {
+            l.close();
+        }
+        if (let s = socket.stream) {
+            s.close();
+        }
+        if (let u = socket.udp) {
+            u.close();
+        }
+    } catch (e: IoError) {
+        return failureCode(e);
+    }
+    return 0;
+}
+
+/// Ends the reading (0), the writing (1) or both of `socket`'s stream.
+pub fn netShutdown(socket: ScriptSocket, how: int): int {
+    let which = if (how == 0) Shutdown.Read else if (how == 1) Shutdown.Write else Shutdown.Both;
+    try {
+        if (let s = socket.stream) {
+            s.shutdown(which);
+        }
+    } catch (e: IoError) {
+        return failureCode(e);
+    }
+    return 0;
+}
+
+/// Turns Nagle's algorithm off or on.
+pub fn netNoDelay(socket: ScriptSocket, on: bool): int {
+    try {
+        if (let s = socket.stream) {
+            s.setNoDelay(on);
+        }
+    } catch (e: IoError) {
+        return failureCode(e);
+    }
+    return 0;
+}
+
+/// Writes the socket's own address, or its peer's where `peer`, into `holder`. 0, or the failure.
+pub fn netAddress(socket: ScriptSocket, peer: bool, holder: ScriptArray): int {
+    try {
+        if (let l = socket.listener) {
+            holdInts(holder, addressInts(l.localAddr()));
+        }
+        if (let u = socket.udp) {
+            holdInts(holder, addressInts(u.localAddr()));
+        }
+        if (let s = socket.stream) {
+            holdInts(holder, addressInts(if (peer) s.peerAddr() else s.localAddr()));
+        }
+    } catch (e: IoError) {
+        return failureCode(e);
+    }
+    return 0;
+}
+
+/// Reads an IP address (`form` 0) or a socket address (1) from `text` as Lyric 5 does: the port,
+/// 0 for none, and the parts into `parts`, and -1. A text that is none answers -2 where it is
+/// empty, else the byte refused, or -3 where none is known, with the detail.
+pub fn netParse(form: int, text: string, parts: ScriptArray): (int, string) {
+    try {
+        if (form == 0) {
+            let out = List<int>.new();
+            out.push(0);
+            pushParts(out, IpAddr.parse(text));
+            holdInts(parts, out.toArray());
+        } else {
+            holdInts(parts, addressInts(SocketAddr.parse(text)));
+        }
+    } catch (e: ParseError) {
+        if (e.kind == .Empty) {
+            return (-2, "");
+        }
+        return (e.offset ?? -3, e.detail);
+    }
+    return (-1, "");
+}

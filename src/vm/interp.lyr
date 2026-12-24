@@ -145,6 +145,7 @@ import lyric_script.vm.heap {
     ScriptBigInt,
     ScriptBytes,
     ScriptChild,
+    ScriptSocket,
     ScriptDir,
     ScriptZone,
     ScriptFile,
@@ -183,6 +184,31 @@ import lyric_script.vm.reload {
     reportOf,
 };
 import lyric_script.rights { scopesOf, splitGrant };
+import lyric_script.vm.net {
+    NetState,
+    WaitAnswer,
+    failureCode,
+    holdInts,
+    intsOf,
+    netAcceptJob,
+    netAddress,
+    netBindJob,
+    netChunk,
+    netClose,
+    netCloseAll,
+    netConnectJob,
+    netNoDelay,
+    netParse,
+    netReadJob,
+    netRecvFromJob,
+    netResolveJob,
+    netSendToJob,
+    netShutdown,
+    netStart,
+    netStateOf,
+    netWriteJob,
+    scopeRefusal,
+};
 import lyric_script.vm.native { NativeFn, nativeCancels, nativeOf };
 
 /// How a run ended.
@@ -385,6 +411,8 @@ class TaskState {
     var nativePending: bool = false,
     var nativeTicket: int = 0,
     var nativeToItsEnd: bool = false,
+    // cancels the Lyric 5 task of a native of the network's (S10f)
+    var nativeStop: ?fn() -> void = null,
     var nativeDone: bool = false,
     var nativeAnswer: ?WaitAnswer = null,
     // what an error that left the task threw, and its record: what `await` throws again
@@ -582,6 +610,8 @@ class RunShared {
     var resources: List<HeapRef> = List<HeapRef>.new(),
     // S8e: the roots of the file scopes the run was given, resolved; `null` for every file
     var scopes: ?string[] = null,
+    // the run's sockets and the scopes of `net` (S10f)
+    var net: NetState = NetState { },
     // the functions of the host's modules with their implementations, as `call.n host` numbers them
     // (S8f2)
     var hosts: HostCall[] = [],
@@ -1048,6 +1078,7 @@ pub class Instance {
         shared.timers = List<TimerEntry>.new();
         shared.pendingNatives = 0;
         closeResources(shared);
+        netCloseAll(shared.net);
         for (f in this.feeds) {
             f.close();
         }
@@ -1058,6 +1089,7 @@ pub class Instance {
     /// Ends the instance: the subscriptions to signals its script left open end (S7h4); it takes
     /// no call after.
     pub mut fn close(): void {
+        netCloseAll(this.shared.net);
         for (f in this.feeds) {
             f.close();
         }
@@ -1512,6 +1544,7 @@ pub class Instance {
             _ => InstancePhase.Ready,
         };
         if (this.at == InstancePhase.Ended) {
+            netCloseAll(this.shared.net);
             for (f in this.feeds) {
                 f.close();
             }
@@ -2147,11 +2180,13 @@ pub fn instanceOf(
     argv: string[] = [],
     scopes: ?string[] = null,
     hosts: HostCall[] = [],
-    seed: ?int = null
+    seed: ?int = null,
+    net: ?string[] = null
 ): Instance {
     let feeds = List<Channel<Signal>>.new();
     let shared = newShared(module, -1, argv, feeds);
     shared.scopes = scopes;
+    shared.net = netStateOf(net);
     shared.hosts = hosts;
     shared.seed = seed;
     shared.serial = serials.addAndFetch(1);
@@ -2190,8 +2225,22 @@ pub fn commandLineScopes(granted: string[], all: bool): ?string[] {
     return null;
 }
 
-/// The code that marks a refusal of the run's scopes among the system's `PermissionDenied` (S8e).
-let scopeRefusal: int = 4242;
+/// The network scopes of grants (01 S1; 17 rule 6): `null` where `net` is given whole, else the
+/// scopes as written.
+pub fn netScopes(granted: string[], all: bool): ?string[] {
+    return scopesOf(granted, all, "net");
+}
+
+/// The network scopes of a run from the command line, as `commandLineScopes` makes the files'.
+pub fn commandLineNetScopes(granted: string[], all: bool): ?string[] {
+    for (g in granted) {
+        let (name, scope) = splitGrant(g);
+        if (name == "net" && scope != null) {
+            return netScopes(granted, all);
+        }
+    }
+    return null;
+}
 
 /// A file native's job, run where every path lies within the run's file scopes (01 S1, S3; S8e):
 /// else it answers as the system's refusal does, `PermissionDenied`, marked as the scopes'. The
@@ -2403,7 +2452,9 @@ fn runOn(
     }
     let shared = newShared(module, fuel, argv, feeds);
     shared.scopes = scopes;
-    return callIn(shared, taskOf(module, fi, args, []), fuel, -1, -1);
+    let out = callIn(shared, taskOf(module, fi, args, []), fuel, -1, -1);
+    netCloseAll(shared.net);
+    return out;
 }
 
 /// The place of the function named `name` in `module`, the last of that name; -1 where none is.
@@ -2791,6 +2842,10 @@ fn unpark(st: TaskState, shared: RunShared): bool {
         st.nativePending = false;
         shared.pendingNatives -= 1;
         parked = true;
+        if (let stop = st.nativeStop) {
+            st.nativeStop = null;
+            stop();
+        }
     }
     // S6d3: and a sleep
     let e = st.sleeping;
@@ -3284,11 +3339,15 @@ fn callNative(
         }
         .ConsoleFlush => s[x] = consoleFlush(s[x] as int) as uint64,
         // the verifier keeps these to `call.w`
-        .ConsoleLine | .ConsoleRead | .FsOpen | .FsRead | .FsWrite | .FsSeek | .FsClose | .FsMetadata | .FsCreateDir | .FsRemove | .FsRemoveDir | .FsRename | .FsCanonicalize | .FsAbsolute | .FsTempDir | .FsTempFile | .FsDirOpen | .FsDirNext | .FsDirClose | .OsCwd | .OsSetCwd | .OsHostname | .ProcessSpawn | .ProcessRead | .ProcessWrite | .ProcessClose | .ProcessWait | .ProcessSignal | .TimeZoneOpen => {
+        .ConsoleLine | .ConsoleRead | .FsOpen | .FsRead | .FsWrite | .FsSeek | .FsClose | .FsMetadata | .FsCreateDir | .FsRemove | .FsRemoveDir | .FsRename | .FsCanonicalize | .FsAbsolute | .FsTempDir | .FsTempFile | .FsDirOpen | .FsDirNext | .FsDirClose | .OsCwd | .OsSetCwd | .OsHostname | .ProcessSpawn | .ProcessRead | .ProcessWrite | .ProcessClose | .ProcessWait | .ProcessSignal | .TimeZoneOpen | .NetBind | .NetConnect | .NetAccept | .NetRead | .NetWrite | .NetSendTo | .NetRecvFrom | .NetResolve => {
             return bytesFault("LYS-RT0007", "a native that waits called as one that does not");
         }
         .FsFile => r[y] = held(shared, ScriptFile { }),
         .ProcessChild => r[y] = held(shared, ScriptChild { }),
+        .NetSocket => r[y] = ScriptSocket { },
+        .NetClose | .NetShutdown | .NetNoDelay | .NetAddress | .NetParse => {
+            return netNative(which, s, r, x, y, shared);
+        }
         .TimeZone => r[y] = ScriptZone { },
         .OsSignals => {
             if (let ch = signalChannel(r[y], r[y + 1], shared)) {
@@ -5443,20 +5502,39 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 let ticket = t.nativeTicket;
                 let st = t;
                 shared.pendingNatives += 1;
-                spawnDetached(
-                    () => {
-                        let answer = job();
-                        // a task cancelled meanwhile waits no more: what came is dropped
-                        if (st.nativePending && st.nativeTicket == ticket) {
-                            st.nativePending = false;
-                            st.nativeDone = true;
-                            st.nativeAnswer = answer;
-                            shared.pendingNatives -= 1;
-                            shared.queue.push(st);
-                            try? shared.wakeups.send(1);
-                        }
+                // a task cancelled meanwhile waits no more: what came is dropped
+                let wanted = () => st.nativePending && st.nativeTicket == ticket;
+                let deliver = (answer: WaitAnswer) => {
+                    if (st.nativePending && st.nativeTicket == ticket) {
+                        st.nativePending = false;
+                        st.nativeStop = null;
+                        st.nativeDone = true;
+                        st.nativeAnswer = answer;
+                        shared.pendingNatives -= 1;
+                        shared.queue.push(st);
+                        try? shared.wakeups.send(1);
                     }
-                );
+                };
+                let network = netSide(waiting);
+                if (network != null) {
+                    // a call of the network's cancelled before its turn takes nothing
+                    st.nativeStop = netStart(
+                        shared.net,
+                        socketOf(r[br + c]),
+                        network == NetSide.Reads,
+                        network == NetSide.Connects,
+                        wanted,
+                        job,
+                        deliver
+                    );
+                } else {
+                    spawnDetached(
+                        () => {
+                            let answer = job();
+                            deliver(answer);
+                        }
+                    );
+                }
                 t.s = s;
                 t.r = r;
                 t.fi = fi;
@@ -6400,13 +6478,6 @@ fn sortCost(n: int): int {
     return 1 + n * log / 32;
 }
 
-/// What a native that waits brought (S7g2): a number, a failure as `-(kind << 32 | code)`; a text; bytes.
-struct WaitAnswer {
-    n: int,
-    text: ?string = null,
-    bytes: ?uint8[] = null,
-}
-
 /// What `call.w` runs on a Lyric 5 task, charged here, before it starts: nothing the task does
 /// touches the script's values. The budget's end is the caller's to read.
 fn waitJob(
@@ -6564,6 +6635,55 @@ fn waitJob(
             charge(shared, 1);
             return () => pathDone(() => try child.signal(signal));
         }
+        // S10f: the network
+        .NetBind => {
+            let socket = socketAt(r[y]);
+            let parts = intsOf(listAt(r[y + 1]));
+            charge(shared, 1);
+            return netBindJob(shared.net, socket, s[x] as int, parts, s[x + 1] as int);
+        }
+        .NetConnect => {
+            let socket = socketAt(r[y]);
+            let parts = intsOf(listAt(r[y + 1]));
+            charge(shared, 1);
+            return netConnectJob(shared.net, socket, parts, s[x] as int);
+        }
+        .NetAccept => {
+            let socket = socketAt(r[y]);
+            let into = socketAt(r[y + 1]);
+            charge(shared, 1);
+            return netAcceptJob(shared.net, socket, into);
+        }
+        .NetRead => {
+            let socket = socketAt(r[y]);
+            let n = bytesAt(r[y + 1]).length();
+            charge(shared, bytesCost(if (n > netChunk) netChunk else n));
+            return netReadJob(shared.net, socket, n);
+        }
+        .NetWrite => {
+            let socket = socketAt(r[y]);
+            // another task may change the bytes meanwhile: these are the ones the call was handed
+            let from = chunkOf(bytesAt(r[y + 1]), s[x] as int);
+            charge(shared, bytesCost(from.length()));
+            return netWriteJob(shared.net, socket, from);
+        }
+        .NetSendTo => {
+            let socket = socketAt(r[y]);
+            let data = bytesAt(r[y + 1]);
+            let parts = intsOf(listAt(r[y + 2]));
+            charge(shared, bytesCost(data.length()));
+            return netSendToJob(shared.net, socket, data.toArray(), parts, s[x] as int);
+        }
+        .NetRecvFrom => {
+            let socket = socketAt(r[y]);
+            let n = bytesAt(r[y + 1]).length();
+            charge(shared, bytesCost(if (n > netChunk) netChunk else n));
+            return netRecvFromJob(shared.net, socket, n);
+        }
+        .NetResolve => {
+            let name = pathCharged(r[y], shared);
+            return netResolveJob(shared.net, name);
+        }
         .FsTempDir => {
             let prefix = pathCharged(r[y + 1], shared);
             charge(shared, 1);
@@ -6643,6 +6763,9 @@ fn waitFault(which: NativeFn, r: HeapRef[], y: int): ?NativeFault {
         && !(r[y + 1] is ScriptBytes)) {
         return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
     }
+    if (let fault = netFault(which, r, y)) {
+        return fault;
+    }
     if (which == NativeFn.TimeZoneOpen && !(r[y + 1] is ScriptZone)) {
         return bytesFault("LYS-RT0007", "a Zone's field holds no zone");
     }
@@ -6653,6 +6776,99 @@ fn waitFault(which: NativeFn, r: HeapRef[], y: int): ?NativeFault {
         }
     }
     return null;
+}
+
+/// What a call of the network's does to its socket's waits: it takes the read side, it makes the
+/// socket, or neither; `null` for another native.
+enum NetSide :: [Equatable] {
+    Reads,
+    Connects,
+    Other,
+}
+
+fn netSide(which: NativeFn): ?NetSide {
+    return match (which) {
+        .NetAccept | .NetRead | .NetRecvFrom => NetSide.Reads,
+        .NetConnect => NetSide.Connects,
+        .NetBind | .NetWrite | .NetSendTo | .NetResolve => NetSide.Other,
+        _ => null,
+    };
+}
+
+/// What stops a call of the network's before it starts: a field of `std.net`'s that holds something
+/// else, since a script can build a `TcpStream` of its own.
+fn netFault(which: NativeFn, r: HeapRef[], y: int): ?NativeFault {
+    let side = netSide(which);
+    if (side == null || which == NativeFn.NetResolve) {
+        return null;
+    }
+    let o = r[y];
+    if (!(o is ScriptSocket)) {
+        return bytesFault("LYS-RT0007", "a socket's field holds no socket");
+    }
+    if (which == NativeFn.NetAccept && o.listener == null) {
+        return bytesFault("LYS-RT0007", "a TcpListener's field holds no listener");
+    }
+    if ((which == NativeFn.NetRead || which == NativeFn.NetWrite) && o.stream == null) {
+        return bytesFault("LYS-RT0007", "a TcpStream's field holds no connection");
+    }
+    if ((which == NativeFn.NetRecvFrom || which == NativeFn.NetSendTo) && o.udp == null) {
+        return bytesFault("LYS-RT0007", "a UdpSocket's field holds no socket of UDP");
+    }
+    if (which == NativeFn.NetBind || which == NativeFn.NetConnect || which == NativeFn.NetAccept) {
+        let parts = r[y + 1];
+        if (which == NativeFn.NetAccept) {
+            if (!(parts is ScriptSocket)) {
+                return bytesFault("LYS-RT0007", "a socket's field holds no socket");
+            }
+        } else if (!(parts is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "an address's parts are no list");
+        }
+    } else if (!(r[y + 1] is ScriptBytes)) {
+        return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
+    }
+    if ((which == NativeFn.NetRecvFrom || which == NativeFn.NetSendTo)
+        && !(r[y + 2] is ScriptArray)) {
+        return bytesFault("LYS-RT0007", "an address's parts are no list");
+    }
+    return null;
+}
+
+fn socketOf(o: HeapRef): ?ScriptSocket {
+    if (o is ScriptSocket) {
+        return o;
+    }
+    return null;
+}
+
+/// The socket `netFault` saw.
+fn socketAt(o: HeapRef): ScriptSocket {
+    if (o is ScriptSocket) {
+        return o;
+    }
+    unreachable("netFault looked");
+}
+
+/// The list `netFault` saw.
+fn listAt(o: HeapRef): ScriptArray {
+    if (o is ScriptArray) {
+        return o;
+    }
+    unreachable("netFault looked");
+}
+
+/// The bytes a write takes from `at` on: at most `netChunk`.
+fn chunkOf(data: List<uint8>, at: int): uint8[] {
+    let n = data.length();
+    let from = if (at < 0 || at > n) n else at;
+    let to = if (n - from > netChunk) from + netChunk else n;
+    let out = List<uint8>.withCapacity(to - from);
+    var k = from;
+    while (k < to) {
+        out.push(data[k]);
+        k += 1;
+    }
+    return out.toArray();
 }
 
 /// The bytes `waitFault` saw.
@@ -6971,6 +7187,15 @@ fn deliverBytes(a: WaitAnswer, o: HeapRef): int {
     return n;
 }
 
+// the numbers a call of the network's brought, into the script's list
+fn holdAddress(a: WaitAnswer, o: HeapRef): void {
+    if (let ints = a.ints) {
+        if (o is ScriptArray) {
+            holdInts(o, ints);
+        }
+    }
+}
+
 /// Puts what a native that waits brought where the script sees it: the number at the scalar base,
 /// and what goes with it into the object at the reference base, which the script's task kept.
 fn takeAnswer(which: NativeFn, a: WaitAnswer, s: uint64[], r: HeapRef[], x: int, y: int): void {
@@ -6979,6 +7204,12 @@ fn takeAnswer(which: NativeFn, a: WaitAnswer, s: uint64[], r: HeapRef[], x: int,
         .ConsoleRead => n = deliverBytes(a, r[y]),
         .FsRead => n = deliverBytes(a, r[y + 1]),
         .ProcessRead => n = deliverBytes(a, r[y + 1]),
+        .NetRead => n = deliverBytes(a, r[y + 1]),
+        .NetRecvFrom => {
+            n = deliverBytes(a, r[y + 1]);
+            holdAddress(a, r[y + 2]);
+        }
+        .NetResolve => holdAddress(a, r[y + 1]),
         _ => {
             let o = r[y];
             let text = a.text;
@@ -7196,33 +7427,6 @@ fn consoleFlush(stream: int): int {
         return failureCode(e);
     };
     return 0;
-}
-
-/// An `IoError` as a number, the way the runtime's calls answer: the kinds counted from 1 in their
-/// order, and what `std.core`'s prelude reads back in `__ioFailure`.
-fn failureCode(e: IoError): int {
-    let kind = match (e.kind) {
-        .NotFound => 1,
-        .PermissionDenied => 2,
-        .AlreadyExists => 3,
-        .IsDirectory => 4,
-        .NotDirectory => 5,
-        .InvalidInput => 6,
-        .InvalidData => 7,
-        .UnexpectedEof => 8,
-        .TimedOut => 9,
-        .ConnectionRefused => 10,
-        .ConnectionReset => 11,
-        .AddrInUse => 12,
-        .BrokenPipe => 13,
-        .Closed => 14,
-        .Unsupported => 15,
-        .Other { code } => {
-            return -((16 << 32) | (code & 0xFFFFFFFF));
-        }
-        _ => 16,
-    };
-    return -(kind << 32);
 }
 
 /// What a failure says more than its kind: what caused it, or else what was being done.
@@ -7675,6 +7879,52 @@ fn componentOf(k: int): Component {
 
 /// The natives of `std.uri` (S10a): Lyric 5's parser, resolution, normalization and
 /// percent-encoding, each charging by the length of the text before it starts.
+/// The calls of `std.net` that do not wait (S10f), each for one unit, a text read by its bytes.
+fn netNative(
+    which: NativeFn,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    if (which == NativeFn.NetParse) {
+        let text = textOf(r[y]);
+        let parts = r[y + 1];
+        let detail = r[y + 2];
+        if (!(parts is ScriptArray) || !(detail is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "an address's parts are no list");
+        }
+        if (charge(shared, bytesCost(text.length()))) {
+            let (at, said) = netParse(s[x] as int, text, parts);
+            holdText(detail, said);
+            s[x] = at as uint64;
+        }
+        return null;
+    }
+    let socket = r[y];
+    if (!(socket is ScriptSocket)) {
+        return bytesFault("LYS-RT0007", "a socket's field holds no socket");
+    }
+    if (!charge(shared, 1)) {
+        return null;
+    }
+    if (which == NativeFn.NetClose) {
+        s[x] = netClose(socket) as uint64;
+    } else if (which == NativeFn.NetShutdown) {
+        s[x] = netShutdown(socket, s[x] as int) as uint64;
+    } else if (which == NativeFn.NetNoDelay) {
+        s[x] = netNoDelay(socket, s[x] != 0 as uint64) as uint64;
+    } else {
+        let holder = r[y + 1];
+        if (!(holder is ScriptArray)) {
+            return bytesFault("LYS-RT0007", "an address's parts are no list");
+        }
+        s[x] = netAddress(socket, s[x] != 0 as uint64, holder) as uint64;
+    }
+    return null;
+}
+
 fn uriNative(
     which: NativeFn,
     s: uint64[],

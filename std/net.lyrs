@@ -1,0 +1,374 @@
+//! The network (12 rule 50; Lyric 5's `std.net`): IP addresses (`IpAddr`) and socket addresses (`SocketAddr`), TCP —
+//! a `TcpListener` that accepts, a `TcpStream` that is a `Reader` and a `Writer` —, UDP (`UdpSocket`) and name
+//! resolution (`resolve`). A module of the right `net` (01 S1); under scopes of `net` a call reaches only what
+//! they name (17 rule 6).
+//!
+//! A call that waits lets the other tasks go on, and a cancel ends its wait, `resolve`'s and `bind`'s apart. A
+//! socket is closed with `close()` — by `using` on every way out —, and the instance's end closes what is left.
+
+import std.io { Reader, Writer }
+
+private fn socketNew(): Any = __net_socket()
+private fn socketBind(kind: int, port: int, socket: Any, ip: int[]): int = __net_bind(kind, port, socket, ip)
+private fn socketConnect(port: int, socket: Any, ip: int[]): int = __net_connect(port, socket, ip)
+private fn socketAccept(listener: Any, socket: Any): int = __net_accept(listener, socket)
+private fn socketRead(socket: Any, into: Any): int = __net_read(socket, into)
+private fn socketWrite(at: int, socket: Any, from: Any): int = __net_write(at, socket, from)
+private fn socketSendTo(port: int, socket: Any, from: Any, ip: int[]): int = __net_sendTo(port, socket, from, ip)
+private fn socketRecvFrom(socket: Any, into: Any, sender: int[]): int = __net_recvFrom(socket, into, sender)
+private fn hostResolve(host: string, found: int[]): int = __net_resolve(host, found)
+private fn socketClose(socket: Any): int = __net_close(socket)
+private fn socketShutdown(how: int, socket: Any): int = __net_shutdown(how, socket)
+private fn socketNoDelay(on: int, socket: Any): int = __net_setNoDelay(on, socket)
+private fn socketAddress(peer: int, socket: Any, address: int[]): int = __net_address(peer, socket, address)
+private fn addressParse(form: int, text: string, parts: int[], detail: string[]): int =
+    __net_parse(form, text, parts, detail)
+
+/// An IP address: version 4's four bytes, 0 to 255 each, or version 6's eight groups, 0 to 65535 each. A part
+/// outside its range is refused where the address is used to bind, connect or send.
+enum IpAddr :: Equatable & Hashable & Debug & Display & Parse {
+    V4(int, int, int, int),
+    V6(int, int, int, int, int, int, int, int),
+
+    /// Version 4 dotted, `192.0.2.1`; version 6 as RFC 5952 writes it: lower case, no leading zero in a group,
+    /// the longest run of two or more zero groups (the first of equals) as `::`, and an IPv4-mapped address with
+    /// its dotted tail, `::ffff:192.0.2.1`.
+    fn show(): string = match (this) {
+        .V4(a, b, c, d) => f"{a}.{b}.{c}.{d}",
+        .V6(a, b, c, d, e, f, g, h) => v6Text([a, b, c, d, e, f, g, h]),
+    }
+
+    /// Version 4 dotted, four decimal bytes without a leading zero, or version 6 in the forms of RFC 4291 §2.2;
+    /// no zone. A `ParseError` of kind `Empty` for the empty text, `Invalid` for what is neither.
+    static fn parse(s: string): IpAddr throws ParseError {
+        let parts: int[] = []
+        parseInto(0, s, parts)
+        return ipOf(parts, 1, parts.length() - 1)
+    }
+}
+
+/// An IP address and a port, 0 to 65535. A port outside that range is refused where the address is used to bind,
+/// connect or send: an `IoError` of kind `InvalidInput`.
+struct SocketAddr :: Equatable & Hashable & Debug & Display & Parse {
+    ip: IpAddr
+    port: int
+
+    /// `192.0.2.1:8080`; a version 6 address in brackets, `[::1]:8080`.
+    fn show(): string = match (this.ip) {
+        .V4(_, _, _, _) => f"{this.ip}:{this.port}",
+        .V6(_, _, _, _, _, _, _, _) => f"[{this.ip}]:{this.port}",
+    }
+
+    /// The address as `IpAddr.parse` takes it, a version 6 one in brackets and a version 4 one without, then `:`
+    /// and a decimal port up to 65535. A `ParseError` of kind `Empty` or `Invalid`.
+    static fn parse(s: string): SocketAddr throws ParseError {
+        let parts: int[] = []
+        parseInto(1, s, parts)
+        return addressFrom(parts)
+    }
+}
+
+/// A listening TCP socket: `bind` makes it, `accept` gives each connection that comes as a `TcpStream`.
+class TcpListener :: Closeable {
+    handle: Any
+
+    /// A listener on `addr`; port 0 asks the system for a free one, which `localAddr` says. An `IoError` with the
+    /// address where it cannot be bound, such as `AddrInUse`, or lies outside the run's scopes.
+    static fn bind(addr: SocketAddr): TcpListener throws IoError {
+        let handle = socketNew()
+        let n = socketBind(0, addr.port, handle, partsOf(addr.ip))
+        if (n < 0) {
+            throw failed(n, addr.show(), "bound")
+        }
+        return TcpListener { handle = handle }
+    }
+
+    /// The next connection, waiting until one comes. `Closed` once the listener is closed, also while it waits;
+    /// `InvalidInput` while another task waits in it.
+    fn accept(): TcpStream throws [IoError, Cancelled] {
+        let socket = socketNew()
+        let n = socketAccept(this.handle, socket)
+        if (n < 0) {
+            throw failed(n, null, "accepted")
+        }
+        return TcpStream { handle = socket }
+    }
+
+    /// The address it listens on, with the port the system chose where `bind` asked for 0.
+    fn localAddr(): SocketAddr throws IoError = addressOf(this.handle, 0)
+
+    /// Closes the listener; a task that waits in `accept` gets `Closed`. A second close does nothing.
+    fn close(): void throws IoError {
+        closeSocket(this.handle)
+    }
+}
+
+/// How much of a stream `TcpStream.shutdown` ends: its reading, its writing, or both.
+enum Shutdown :: Equatable & Debug {
+    Read,
+    Write,
+    Both,
+}
+
+/// A TCP connection: a `Reader` and a `Writer` whose calls wait for the socket — a read until bytes come, a write
+/// until the system takes some.
+class TcpStream :: Reader & Writer & Closeable {
+    handle: Any
+
+    /// A connection to `addr`, waiting until it is made or refused. An `IoError` with the address where it fails,
+    /// such as `ConnectionRefused`, or lies outside the run's scopes.
+    static fn connect(addr: SocketAddr): TcpStream throws [IoError, Cancelled] {
+        let handle = socketNew()
+        let n = socketConnect(addr.port, handle, partsOf(addr.ip))
+        if (n < 0) {
+            throw failed(n, addr.show(), "connected")
+        }
+        return TcpStream { handle = handle }
+    }
+
+    /// Reads bytes into `into`, waiting until some come, and answers how many, at most 65536; 0 once the peer has
+    /// ended its writing, and at once for empty bytes. A cancel that ends the wait takes no bytes from the stream.
+    /// `InvalidInput` while another task waits to read it.
+    fn read(into: Bytes): int throws [IoError, Cancelled] {
+        let n = socketRead(this.handle, into.v)
+        if (n < 0) {
+            throw failed(n, null, "read")
+        }
+        return n
+    }
+
+    /// Writes bytes from the front of `from`, waiting until the system takes some, and answers how many, at most
+    /// 65536. `BrokenPipe` or `ConnectionReset` for a peer that is gone. Where another task writes, it waits its
+    /// turn.
+    fn write(from: Bytes): int throws [IoError, Cancelled] = this.writeFrom(0, from)
+
+    /// Writes all of `from`, as often as it takes. The pieces of two tasks that write one stream may interleave.
+    fn writeAll(from: Bytes): void throws [IoError, Cancelled] {
+        let n = from.length()
+        var at = 0
+        while (at < n) {
+            let k = this.writeFrom(at, from)
+            if (k == 0) {
+                throw IoError {
+                    kind = IoErrorKind.Other { code = 0 },
+                    detail = f"the writer took none of {n - at} bytes",
+                }
+            }
+            at += k
+        }
+    }
+
+    private fn writeFrom(at: int, from: Bytes): int throws [IoError, Cancelled] {
+        let n = socketWrite(at, this.handle, from.v)
+        if (n < 0) {
+            throw failed(n, null, "written")
+        }
+        return n
+    }
+
+    /// Ends the reading, the writing or both: the peer's reads come to their end once the writing is shut.
+    fn shutdown(how: Shutdown): void throws IoError {
+        let which = match (how) {
+            .Read => 0,
+            .Write => 1,
+            .Both => 2,
+        }
+        let n = socketShutdown(which, this.handle)
+        if (n < 0) {
+            throw failed(n, null, "shut down")
+        }
+    }
+
+    /// Turns Nagle's algorithm off where `on` — each small write goes out at once —, or on again.
+    fn setNoDelay(on: bool): void throws IoError {
+        let n = socketNoDelay(if (on) 1 else 0, this.handle)
+        if (n < 0) {
+            throw failed(n, null, "set")
+        }
+    }
+
+    /// The address of the connection's other end.
+    fn peerAddr(): SocketAddr throws IoError = addressOf(this.handle, 1)
+
+    /// The address of this end.
+    fn localAddr(): SocketAddr throws IoError = addressOf(this.handle, 0)
+
+    /// Closes the connection; a task that waits to read or to write it gets `Closed`. A second close does
+    /// nothing.
+    fn close(): void throws IoError {
+        closeSocket(this.handle)
+    }
+}
+
+/// A UDP socket: datagrams sent to an address, and received with their sender's.
+class UdpSocket :: Closeable {
+    handle: Any
+
+    /// A socket bound to `addr`; port 0 asks the system for a free one, which `localAddr` says.
+    static fn bind(addr: SocketAddr): UdpSocket throws IoError {
+        let handle = socketNew()
+        let n = socketBind(1, addr.port, handle, partsOf(addr.ip))
+        if (n < 0) {
+            throw failed(n, addr.show(), "bound")
+        }
+        return UdpSocket { handle = handle }
+    }
+
+    /// Sends `from` as one datagram to `addr` and answers how many bytes went: all of them, since a datagram goes
+    /// whole or not at all.
+    fn sendTo(from: Bytes, addr: SocketAddr): int throws [IoError, Cancelled] {
+        let n = socketSendTo(addr.port, this.handle, from.v, partsOf(addr.ip))
+        if (n < 0) {
+            throw failed(n, addr.show(), "sent")
+        }
+        return n
+    }
+
+    /// The next datagram, waiting until one comes: how many of its bytes went into `into`, at most 65536 — the
+    /// rest of a longer one is lost —, and who sent it. `InvalidInput` while another task waits to receive.
+    fn recvFrom(into: Bytes): (int, SocketAddr) throws [IoError, Cancelled] {
+        let sender: int[] = []
+        let n = socketRecvFrom(this.handle, into.v, sender)
+        if (n < 0) {
+            throw failed(n, null, "received")
+        }
+        return (n, addressFrom(sender))
+    }
+
+    /// The address it is bound to, with the port the system chose where `bind` asked for 0.
+    fn localAddr(): SocketAddr throws IoError = addressOf(this.handle, 0)
+
+    /// Closes the socket; a task that waits in one of its calls gets `Closed`. A second close does nothing.
+    fn close(): void throws IoError {
+        closeSocket(this.handle)
+    }
+}
+
+/// The addresses `host` names, each once, in the resolver's order: a name the system knows, such as `localhost`,
+/// or an address's own text. A cancel does not end it: it shows at the task's next wait. `NotFound` for a name
+/// nobody knows, `InvalidInput` for the empty name, with the name as the path.
+fn resolve(host: string): IpAddr[] throws IoError {
+    let found: int[] = []
+    let n = hostResolve(host, found)
+    if (n < 0) {
+        throw failed(n, host, "resolved")
+    }
+    let out: IpAddr[] = []
+    var at = 0
+    while (at < found.length()) {
+        let count = found[at]
+        out.push(ipOf(found, at + 1, count))
+        at += 1 + count
+    }
+    return out
+}
+
+// the failures the VM marks: a second task in a wait only one may make, and an address out of its range
+private fn failed(n: int, path: ?string, doing: string): IoError {
+    let error = __ioFailure(n, path, doing)
+    let code = -n
+    if (code >> 32 == 6 && (code & 0xFFFFFFFF) == 4243) {
+        return IoError { kind = error.kind, path = path, detail = "another task is waiting on this socket" }
+    }
+    if (code >> 32 == 6 && (code & 0xFFFFFFFF) == 4244) {
+        return IoError {
+            kind = error.kind,
+            path = path,
+            detail = "a part of the address or the port is outside its range",
+        }
+    }
+    return error
+}
+
+private fn closeSocket(handle: Any): void throws IoError {
+    let n = socketClose(handle)
+    if (n < 0) {
+        throw failed(n, null, "closed")
+    }
+}
+
+private fn addressOf(handle: Any, peer: int): SocketAddr throws IoError {
+    let address: int[] = []
+    let n = socketAddress(peer, handle, address)
+    if (n < 0) {
+        throw failed(n, null, "asked its address")
+    }
+    return addressFrom(address)
+}
+
+// an address as the VM writes one: the port, then the four or eight parts of the IP address
+private fn addressFrom(parts: int[]): SocketAddr = SocketAddr { ip = ipOf(parts, 1, parts.length() - 1), port = parts[0] }
+
+private fn ipOf(parts: int[], at: int, count: int): IpAddr {
+    if (count == 4) {
+        return IpAddr.V4(parts[at], parts[at + 1], parts[at + 2], parts[at + 3])
+    }
+    return IpAddr.V6(
+        parts[at],
+        parts[at + 1],
+        parts[at + 2],
+        parts[at + 3],
+        parts[at + 4],
+        parts[at + 5],
+        parts[at + 6],
+        parts[at + 7],
+    )
+}
+
+private fn partsOf(ip: IpAddr): int[] = match (ip) {
+    .V4(a, b, c, d) => [a, b, c, d],
+    .V6(a, b, c, d, e, f, g, h) => [a, b, c, d, e, f, g, h],
+}
+
+// 0 an IP address, 1 a socket address: the port first, then the parts
+private fn parseInto(form: int, text: string, parts: int[]): void throws ParseError {
+    let detail = [""]
+    let at = addressParse(form, text, parts, detail)
+    if (at == -1) {
+        return
+    }
+    if (at == -2) {
+        throw ParseError { kind = ParseErrorKind.Empty }
+    }
+    var offset: ?int = null
+    if (at >= 0) {
+        offset = at
+    }
+    throw ParseError { kind = ParseErrorKind.Invalid, detail = detail[0], offset = offset }
+}
+
+private fn v6Text(g: int[]): string {
+    if (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 65535) {
+        return f"::ffff:{g[6] >> 8}.{g[6] & 255}.{g[7] >> 8}.{g[7] & 255}"
+    }
+    // the longest run of zero groups, two at least, the first of equals
+    var best = -1
+    var bestLength = 1
+    var at = 0
+    while (at < 8) {
+        var end = at
+        while (end < 8 && g[end] == 0) {
+            end += 1
+        }
+        if (end - at > bestLength) {
+            best = at
+            bestLength = end - at
+        }
+        at = if (end > at) end else at + 1
+    }
+    var out = ""
+    var k = 0
+    while (k < 8) {
+        if (k == best) {
+            out = out + "::"
+            k += bestLength
+            continue
+        }
+        if (k > 0 && !out.endsWith(":")) {
+            out = out + ":"
+        }
+        out = out + f"{g[k]:x}"
+        k += 1
+    }
+    return out
+}

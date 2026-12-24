@@ -1,0 +1,702 @@
+
+// ------------------------------------------------------------------ values of a script's own types (12 rule 54)
+// This part is std.json's where a program uses std.codec too: a script that decodes and encodes nothing does not
+// pay for it.
+
+import std.codec { Codable, Encode, Decode, Encoder, Decoder, DecodeError, DecodeErrorKind, EncodeError }
+import std.encoding { Base64, EncodingError }
+
+/// What `decode` reads a value out of: the text of a JSON value, or a `Json` read already.
+interface JsonSource {
+    fn __jsonTree(): Json throws JsonError
+}
+
+extend string :: JsonSource {
+    fn __jsonTree(): Json throws JsonError = parse(this)
+}
+
+extend Json :: JsonSource {
+    fn __jsonTree(): Json throws JsonError = this
+}
+
+/// The value of type `T` that `from` holds: a struct or a class from an object, a list, a set and a tuple from an
+/// array, a map from an object, `Bytes` from a Base64 string, a variant from its name or an object of one member.
+/// A text that is no JSON throws `JsonError`, a value that is no `T` a `DecodeError` with its place.
+fn decode<T :: [Decode]>(from: JsonSource): T throws [JsonError, DecodeError] {
+    let decoder = JsonDecoder { root = from.__jsonTree() }
+    return T.decode(decoder)
+}
+
+/// `v` as a JSON text, laid out as `format` lays one out. An `EncodeError` for what JSON cannot hold — NaN, an
+/// infinity, a map key that is no string and no int — and for a value that nests deeper than `parse` reads, as
+/// one that holds itself does.
+fn encode<T :: [Encode]>(v: T, indent: int = 0): string throws EncodeError {
+    let encoder = JsonEncoder { indent = if (indent < 0) 0 else indent }
+    v.encode(encoder)
+    return encoder.out.toString()
+}
+
+/// `v` as a `Json`: what `parse` reads out of `encode`'s text.
+fn toJson<T :: [Encode]>(v: T): Json throws EncodeError {
+    let text = encode(v)
+    try {
+        return parse(text)
+    } catch (e: JsonError) {
+        throw EncodeError { path = "", detail = e.message(), inner = e }
+    }
+}
+
+// a tree is written as it stands; read out of another format's decoder, its form is asked for one by one — a
+// question that is answered `TypeMismatch` leaves the value where it was
+extend Json :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        match (this) {
+            .Null => e.encodeNull(),
+            .Bool(b) => e.encodeBool(b),
+            .Int(n) => e.encodeInt(n),
+            .Float(x) => e.encodeFloat(x),
+            .String(s) => e.encodeString(s),
+            .Array(items) => e.element<Json[]>(items),
+            .Object(members) => {
+                e.beginMap(members.length())
+                for ((k, v) in members) {
+                    e.entry<string, Json>(k, v)
+                }
+                e.endMap()
+            },
+        }
+    }
+
+    static fn decode(d: Decoder): Json throws DecodeError {
+        // std.json's own decoder has the tree
+        if (d is JsonDecoder) {
+            return d.__jsonValue()
+        }
+        return jsonFrom(d, 0)
+    }
+}
+
+private fn jsonFrom(d: Decoder, depth: int): Json throws DecodeError {
+    if (depth > maxDepth) {
+        throw DecodeError { kind = .Invalid, path = d.path(), detail = f"nesting deeper than {maxDepth}" }
+    }
+    if (d.isNull()) {
+        d.decodeNull()
+        return Json.Null
+    }
+    try {
+        return Json.Bool(d.decodeBool())
+    } catch (e: DecodeError) {
+        if (e.kind != .TypeMismatch) {
+            throw e
+        }
+    }
+    try {
+        return Json.Int(d.decodeInt())
+    } catch (e: DecodeError) {
+        if (e.kind != .TypeMismatch && e.kind != .Invalid) {
+            throw e
+        }
+    }
+    try {
+        return Json.Float(d.decodeFloat())
+    } catch (e: DecodeError) {
+        if (e.kind != .TypeMismatch) {
+            throw e
+        }
+    }
+    try {
+        return Json.String(d.decodeString())
+    } catch (e: DecodeError) {
+        if (e.kind != .TypeMismatch) {
+            throw e
+        }
+    }
+    var isSeq = true
+    try {
+        d.beginSeq()
+    } catch (e: DecodeError) {
+        if (e.kind != .TypeMismatch) {
+            throw e
+        }
+        isSeq = false
+    }
+    if (isSeq) {
+        let items: Json[] = []
+        while (d.seqHasNext()) {
+            items.push(jsonFrom(d, depth + 1))
+        }
+        d.endSeq()
+        return Json.Array(items)
+    }
+    d.beginMap()
+    let members: Map<string, Json> = Map { }
+    while (d.mapHasNext()) {
+        let key = d.decodeString()
+        members.insert(key, jsonFrom(d, depth + 1))
+    }
+    d.endMap()
+    return Json.Object(members)
+}
+
+/// Writes the text as the calls come.
+private class JsonEncoder :: Encoder {
+    indent: int
+    out: StringBuilder = StringBuilder.new()
+    // the containers begun, the innermost last
+    open: JsonWriting[] = []
+
+    fn level(): int = this.open.length()
+
+    /// What stands before a value: a comma, a line, or the colon after a key.
+    fn before() throws EncodeError {
+        let n = this.open.length()
+        if (n == 0) {
+            return
+        }
+        let top = this.open[n - 1]
+        if (top.isObject && !top.keyDue) {
+            return
+        }
+        if (top.count > 0) {
+            this.out.appendChar(',')
+        }
+        lineBreak(this.out, this.indent, n)
+    }
+
+    fn after() {
+        let n = this.open.length()
+        if (n == 0) {
+            return
+        }
+        let top = this.open[n - 1]
+        if (top.isObject && top.keyDue) {
+            this.out.appendChar(':')
+            if (this.indent > 0) {
+                this.out.appendChar(' ')
+            }
+            top.keyDue = false
+        } else {
+            top.count += 1
+            top.keyDue = top.isObject
+        }
+    }
+
+    fn inKey(): bool {
+        let n = this.open.length()
+        return n > 0 && this.open[n - 1].isObject && this.open[n - 1].keyDue
+    }
+
+    fn refuseKey(what: string) throws EncodeError {
+        if (this.inKey()) {
+            throw EncodeError { path = this.path(), detail = f"a JSON key is a string, not {what}" }
+        }
+    }
+
+    fn scalar(text: string) throws EncodeError {
+        this.before()
+        this.out.appendStr(text)
+        this.after()
+    }
+
+    fn encodeNull() throws EncodeError {
+        this.refuseKey("null")
+        this.scalar("null")
+    }
+
+    fn encodeBool(v: bool) throws EncodeError {
+        this.refuseKey("a bool")
+        this.scalar(if (v) "true" else "false")
+    }
+
+    fn encodeInt(v: int) throws EncodeError {
+        if (this.inKey()) {
+            // a number as a key: its digits
+            this.encodeString(v.show())
+            return
+        }
+        this.scalar(v.show())
+    }
+
+    fn encodeFloat(v: float) throws EncodeError {
+        if (v.isNan() || v.isInfinite()) {
+            throw EncodeError { path = this.path(), detail = f"{v} has no JSON text: JSON has no NaN and no infinity" }
+        }
+        this.refuseKey("a float")
+        this.scalar(floatText(v))
+    }
+
+    fn encodeString(v: string) throws EncodeError {
+        this.before()
+        if (this.inKey()) {
+            this.open[this.open.length() - 1].key = v
+        }
+        writeString(this.out, v)
+        this.after()
+    }
+
+    fn encodeBytes(v: Bytes) throws EncodeError {
+        this.encodeString(Base64.encode(v))
+    }
+
+    fn begin(isObject: bool) throws EncodeError {
+        this.refuseKey("a container")
+        if (this.open.length() >= maxDepth) {
+            throw EncodeError {
+                path = "",
+                detail = f"nesting deeper than {maxDepth}: a value that holds itself has no end",
+            }
+        }
+        this.before()
+        this.out.appendChar(if (isObject) '{' else '[')
+        this.open.push(JsonWriting { isObject = isObject, keyDue = isObject })
+    }
+
+    fn end() {
+        let top = this.open.pop()
+        if (let done = top) {
+            if (done.count > 0) {
+                lineBreak(this.out, this.indent, this.open.length())
+            }
+            this.out.appendChar(if (done.isObject) '}' else ']')
+        }
+        this.after()
+    }
+
+    fn beginSeq(count: int) throws EncodeError {
+        this.begin(false)
+    }
+
+    fn endSeq() throws EncodeError {
+        this.end()
+    }
+
+    fn beginMap(count: int) throws EncodeError {
+        this.begin(true)
+    }
+
+    fn beginKey() throws EncodeError { }
+
+    fn endMap() throws EncodeError {
+        this.end()
+    }
+
+    fn beginStruct(name: string, count: int) throws EncodeError {
+        this.begin(true)
+    }
+
+    fn beginField(name: string) throws EncodeError {
+        this.encodeString(name)
+    }
+
+    fn endStruct() throws EncodeError {
+        this.end()
+    }
+
+    fn beginVariant(enumName: string, variant: string, index: int, hasPayload: bool) throws EncodeError {
+        if (!hasPayload) {
+            this.encodeString(variant)
+            return
+        }
+        this.begin(true)
+        this.encodeString(variant)
+        this.open[this.open.length() - 1].isVariant = true
+    }
+
+    fn endVariant() throws EncodeError {
+        // a variant without a payload began nothing
+        let n = this.open.length()
+        if (n > 0 && this.open[n - 1].isVariant) {
+            this.end()
+        }
+    }
+
+    fn path(): string {
+        let out = StringBuilder.new()
+        for (w in this.open) {
+            if (w.isObject) {
+                if (!w.keyDue) {
+                    if (out.length() > 0) {
+                        out.appendChar('.')
+                    }
+                    out.appendStr(w.key)
+                }
+            } else {
+                out.appendStr(f"[{w.count}]")
+            }
+        }
+        return out.toString()
+    }
+}
+
+private class JsonWriting {
+    isObject: bool
+    var keyDue: bool
+    var count: int = 0
+    var key: string = ""
+    var isVariant: bool = false
+}
+
+/// A container a `JsonDecoder` stands in: an array, a map, a struct or a variant.
+private class JsonReading {
+    // 0 an array, 1 a map, 2 a struct, 3 a variant
+    kind: int
+    items: Json[] = []
+    keys: string[] = []
+    members: ?Map<string, Json> = null
+    seen: ?Set<string> = null
+    var at: int = 0
+    var current: int = -1
+    // a struct's field or a variant's name, `null` where none stands
+    var name: ?string = null
+    var keyRead: bool = false
+}
+
+/// Reads values out of a tree. A read that does not fit leaves the value where it was.
+private class JsonDecoder :: Decoder {
+    root: Json
+    var taken: bool = false
+    open: JsonReading[] = []
+
+    fn peek(): Json throws DecodeError {
+        let n = this.open.length()
+        if (n == 0) {
+            if (this.taken) {
+                this.fail(.Missing, "the value was read already")
+            }
+            return this.root
+        }
+        let top = this.open[n - 1]
+        if (top.kind == 0) {
+            if (top.at >= top.items.length()) {
+                this.fail(.Missing, "the array has no more elements")
+            }
+            top.current = top.at
+            return top.items[top.at]
+        }
+        if (top.kind == 1) {
+            if (top.at >= top.keys.length()) {
+                this.fail(.Missing, "the object has no more members")
+            }
+            top.current = top.at
+            return if (top.keyRead) top.items[top.at] else Json.String(top.keys[top.at])
+        }
+        if (top.kind == 2) {
+            if (let name = top.name) {
+                if (let members = top.members) {
+                    return members.get(name) ?? Json.Null
+                }
+            }
+            this.fail(.Missing, "a member's value without its name")
+        }
+        if (top.items.length() == 0) {
+            this.fail(.Missing, "the variant has no payload")
+        }
+        return top.items[0]
+    }
+
+    fn advance() {
+        let n = this.open.length()
+        if (n == 0) {
+            this.taken = true
+            return
+        }
+        let top = this.open[n - 1]
+        if (top.kind == 0) {
+            top.at += 1
+        } else if (top.kind == 1) {
+            if (top.keyRead) {
+                top.at += 1
+            }
+            top.keyRead = !top.keyRead
+        }
+    }
+
+    /// The whole value that stands here, for `Json.decode`.
+    fn __jsonValue(): Json throws DecodeError {
+        let v = this.peek()
+        this.advance()
+        return v
+    }
+
+    fn fail(kind: DecodeErrorKind, detail: string) throws DecodeError {
+        throw DecodeError { kind = kind, path = this.path(), detail = detail }
+    }
+
+    fn mismatch(expected: string, got: Json) throws DecodeError {
+        this.fail(.TypeMismatch, f"expected {expected}, got {formOf(got)}")
+    }
+
+    fn inKey(): bool {
+        let n = this.open.length()
+        return n > 0 && this.open[n - 1].kind == 1 && !this.open[n - 1].keyRead
+    }
+
+    fn isNull(): bool throws DecodeError = match (this.peek()) {
+        .Null => true,
+        _ => false,
+    }
+
+    fn decodeNull() throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Null => this.advance(),
+            _ => this.mismatch("null", v),
+        }
+    }
+
+    fn decodeBool(): bool throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Bool(b) => {
+                this.advance()
+                return b
+            },
+            _ => this.mismatch("a bool", v),
+        }
+        return false
+    }
+
+    fn decodeInt(): int throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Int(n) => {
+                this.advance()
+                return n
+            },
+            .Float(x) => this.fail(.Invalid, f"{x} is no int"),
+            .String(s) => {
+                // a map's key is a string: a number's digits
+                if (this.inKey()) {
+                    try {
+                        let n = int.parse(s)
+                        this.advance()
+                        return n
+                    } catch (e: ParseError) {
+                        this.fail(.Invalid, f"the key '{s}' is no int")
+                    }
+                }
+                this.mismatch("an int", v)
+            },
+            _ => this.mismatch("an int", v),
+        }
+        return 0
+    }
+
+    fn decodeFloat(): float throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Float(x) => {
+                this.advance()
+                return x
+            },
+            .Int(n) => {
+                this.advance()
+                return n as float
+            },
+            _ => this.mismatch("a number", v),
+        }
+        return 0.0
+    }
+
+    fn decodeString(): string throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .String(s) => {
+                this.advance()
+                return s
+            },
+            _ => this.mismatch("a string", v),
+        }
+        return ""
+    }
+
+    fn decodeBytes(): Bytes throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .String(s) => {
+                try {
+                    let bytes = Base64.decode(s)
+                    this.advance()
+                    return bytes
+                } catch (e: EncodingError) {
+                    this.fail(.Invalid, f"no Base64: {e.message()}")
+                }
+            },
+            _ => this.mismatch("a Base64 string", v),
+        }
+        return Bytes.new()
+    }
+
+    /// A container stood in: the values read out of a `Json` a script built may nest without end.
+    fn enter(reading: JsonReading) throws DecodeError {
+        if (this.open.length() >= maxDepth) {
+            this.fail(.Invalid, f"nesting deeper than {maxDepth}")
+        }
+        this.advance()
+        this.open.push(reading)
+    }
+
+    fn beginSeq(): ?int throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Array(items) => {
+                this.enter(JsonReading { kind = 0, items = items })
+                return items.length()
+            },
+            _ => this.mismatch("an array", v),
+        }
+        return null
+    }
+
+    fn seqHasNext(): bool throws DecodeError {
+        let top = this.open[this.open.length() - 1]
+        // a missing element is reported at its own index
+        top.current = top.at
+        return top.at < top.items.length()
+    }
+
+    fn endSeq() throws DecodeError {
+        this.open.pop()
+    }
+
+    fn beginMap(): ?int throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Object(members) => {
+                let keys: string[] = []
+                let values: Json[] = []
+                for ((k, m) in members) {
+                    keys.push(k)
+                    values.push(m)
+                }
+                this.enter(JsonReading { kind = 1, keys = keys, items = values })
+                return keys.length()
+            },
+            _ => this.mismatch("an object", v),
+        }
+        return null
+    }
+
+    fn mapHasNext(): bool throws DecodeError {
+        let top = this.open[this.open.length() - 1]
+        return top.at < top.keys.length()
+    }
+
+    fn endMap() throws DecodeError {
+        this.open.pop()
+    }
+
+    fn beginStruct(name: string, fields: string[]) throws DecodeError {
+        let v = this.peek()
+        match (v) {
+            .Object(members) => this.enter(
+                JsonReading { kind = 2, members = members, seen = Set<string>.new() }
+            ),
+            _ => this.mismatch("an object", v),
+        }
+    }
+
+    fn structField(name: string): bool throws DecodeError {
+        let top = this.open[this.open.length() - 1]
+        if (let members = top.members) {
+            if (!members.containsKey(name)) {
+                // a missing member is reported at its struct, not at the one read before
+                top.name = null
+                return false
+            }
+            if (let seen = top.seen) {
+                seen.insert(name)
+            }
+            top.name = name
+            return true
+        }
+        this.fail(.TypeMismatch, "not in an object")
+        return false
+    }
+
+    fn endStruct(denyUnknown: bool) throws DecodeError {
+        let top = this.open[this.open.length() - 1]
+        if (denyUnknown) {
+            top.name = null
+            if (let members = top.members) {
+                if (let seen = top.seen) {
+                    for ((k, v) in members) {
+                        if (!seen.contains(k)) {
+                            this.fail(.UnknownField, f"member '{k}'")
+                        }
+                    }
+                }
+            }
+        }
+        this.open.pop()
+    }
+
+    fn beginVariant(enumName: string, variants: string[]): int throws DecodeError {
+        let v = this.peek()
+        var name = ""
+        let payload: Json[] = []
+        match (v) {
+            .String(s) => {
+                name = s
+            },
+            .Object(members) => {
+                if (members.length() != 1) {
+                    this.mismatch(f"a variant of {enumName}: a string, or an object of one member", v)
+                }
+                for ((k, m) in members) {
+                    name = k
+                    payload.push(m)
+                }
+            },
+            _ => this.mismatch(f"a variant of {enumName}", v),
+        }
+        var i = 0
+        while (i < variants.length()) {
+            if (variants[i] == name) {
+                this.enter(JsonReading { kind = 3, items = payload, name = name })
+                return i
+            }
+            i += 1
+        }
+        this.fail(.UnknownVariant, f"'{name}' of {enumName}")
+        return 0
+    }
+
+    fn variantHasPayload(): bool throws DecodeError = this.open[this.open.length() - 1].items.length() > 0
+
+    fn endVariant() throws DecodeError {
+        this.open.pop()
+    }
+
+    fn path(): string {
+        let out = StringBuilder.new()
+        for (r in this.open) {
+            if (r.kind == 0) {
+                out.appendStr(f"[{r.current}]")
+                continue
+            }
+            var name = r.name
+            if (r.kind == 1) {
+                name = if (r.current >= 0) r.keys[r.current] else null
+            }
+            if (let part = name) {
+                if (out.length() > 0) {
+                    out.appendChar('.')
+                }
+                out.appendStr(part)
+            }
+        }
+        return out.toString()
+    }
+}
+
+private fn formOf(v: Json): string = match (v) {
+    .Null => "null",
+    .Bool(_) => "a bool",
+    .Int(_) => "a number",
+    .Float(_) => "a number",
+    .String(_) => "a string",
+    .Array(_) => "an array",
+    .Object(_) => "an object",
+}

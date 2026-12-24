@@ -1,0 +1,455 @@
+//! A value written in any format and read out of one (12 rule 53): `Encode` writes a value into an `Encoder`,
+//! `Decode` reads one out of a `Decoder`, `Codable` is both. A format — `std.json`, `std.toml` — is an encoder and
+//! a decoder of its own; a struct, a class or an enum that lists `Codable` gets its members from the compiler, and
+//! `Codable` alone needs no import.
+//!
+//! The model has these forms: null, bool, int, float, string, bytes, a sequence, a map, a struct of named fields,
+//! and a variant of an enum with or without a payload. A format implements `Encoder` and `Decoder` — the scalars,
+//! and a begin and an end around each container —; over them lies the layer a conformance writes with:
+//! `e.field("id", this.id)` encodes a field, `d.field<int>("id")` decodes one, `e.element(x)` and `d.next<T>()`
+//! an element. A module of no right.
+
+import std.reflect { OnField, OnType }
+
+/// How a field's name is written: as it is, `camelCase`, or `snake_case`.
+enum Case :: Equatable {
+    Same,
+    CamelCase,
+    SnakeCase,
+}
+
+/// Steers the synthesized `encode` and `decode`; the compiler reads it. On a field, `@Codec { name = "user_id" }`
+/// writes the field under that name and `@Codec { skip = true }` leaves it out (it reads as a field the data
+/// lacks); on an enum, `@Codec { tag = "kind" }` writes a variant as a struct holding the tag beside the
+/// payload's fields; on a struct or a class, `@Codec { rename = .SnakeCase }` rewrites every field's name and
+/// `@Codec { denyUnknown = true }` refuses a field the data has and the type has not.
+struct Codec :: OnField & OnType {
+    name: string = ""
+    skip: bool = false
+    tag: string = ""
+    rename: Case = .Same
+    denyUnknown: bool = false
+}
+
+/// A value that writes itself into any encoder. The compiler writes `encode` for a struct, a class or an enum
+/// that lists the interface and has no member of the name: a struct's fields in the order they are declared under
+/// their wire names, a skipped one left out; an enum's variant — one without a payload as its name, a payload
+/// with names as a struct of its fields, one unnamed value as that value, several as a sequence — or, under the
+/// enum's `@Codec { tag }`, a struct of the tag and the payload's fields.
+interface Encode {
+    fn encode(e: Encoder) throws EncodeError
+}
+
+/// A value that reads itself out of any decoder, the compiler's `decode` the mirror of `encode`: a field the data
+/// lacks takes its default where one is declared, else what `decodeAbsent` gives — `null` for an optional,
+/// `Missing` for any other type.
+interface Decode {
+    static fn decode(d: Decoder): Self throws DecodeError
+
+    /// What a field the data lacks reads as.
+    static fn decodeAbsent(d: Decoder, name: string): Self throws DecodeError {
+        throw DecodeError { kind = .Missing, path = d.path(), detail = f"field '{name}'" }
+    }
+}
+
+/// A value that is both `Encode` and `Decode`: what `json.encode` takes and `json.decode<T>` gives.
+interface Codable :: Encode & Decode { }
+
+/// Why a value could not be read.
+enum DecodeErrorKind :: Equatable & Hashable {
+    /// A field the type needs is not in the data.
+    Missing,
+    /// The data holds another form than the type reads: a string where an int stands.
+    TypeMismatch,
+    /// The form is right, the value is not: a string that is no instant.
+    Invalid,
+    /// A field the type has not, where the type denies unknown fields.
+    UnknownField,
+    /// A variant the enum has not.
+    UnknownVariant,
+}
+
+/// The error a decoder throws: what was wrong, where in the data — `users[0].mail`, `""` at the root — and the
+/// detail. `message()` joins the three.
+struct DecodeError :: Error {
+    kind: DecodeErrorKind
+    path: string
+    detail: string = ""
+
+    fn message(): string {
+        var text = match (this.kind) {
+            .Missing => "missing",
+            .TypeMismatch => "type mismatch",
+            .Invalid => "invalid",
+            .UnknownField => "unknown field",
+            .UnknownVariant => "unknown variant",
+        }
+        if (!this.detail.isEmpty()) {
+            text = f"{text}: {this.detail}"
+        }
+        if (!this.path.isEmpty()) {
+            text = f"{text} (at {this.path})"
+        }
+        return text
+    }
+}
+
+/// The error an encoder throws: a format that cannot hold the form, at a path in the value.
+struct EncodeError :: Error {
+    path: string
+    detail: string = ""
+    inner: ?Error = null
+
+    fn message(): string {
+        if (this.path.isEmpty()) {
+            return this.detail
+        }
+        return f"{this.detail} (at {this.path})"
+    }
+
+    fn cause(): ?Error = this.inner
+}
+
+/// The writing side of a format. The order of the calls is the contract: `beginSeq(n)`, `n` values, `endSeq()`;
+/// `beginMap(n)`, then `n` times `beginKey()`, a key and a value, then `endMap()`; `beginStruct(name, n)`, then
+/// `n` times `beginField(name)` and a value, then `endStruct()`; `beginVariant(…, hasPayload)`, the payload where
+/// there is one, `endVariant()`. A format that cannot hold a form throws `EncodeError`, with `path()` as its
+/// place.
+interface Encoder {
+    fn encodeNull() throws EncodeError
+    fn encodeBool(v: bool) throws EncodeError
+    fn encodeInt(v: int) throws EncodeError
+    fn encodeFloat(v: float) throws EncodeError
+    fn encodeString(v: string) throws EncodeError
+    fn encodeBytes(v: Bytes) throws EncodeError
+
+    fn beginSeq(count: int) throws EncodeError
+    fn endSeq() throws EncodeError
+
+    fn beginMap(count: int) throws EncodeError
+    fn beginKey() throws EncodeError
+    fn endMap() throws EncodeError
+
+    fn beginStruct(name: string, count: int) throws EncodeError
+    fn beginField(name: string) throws EncodeError
+    fn endStruct() throws EncodeError
+
+    fn beginVariant(enumName: string, variant: string, index: int, hasPayload: bool) throws EncodeError
+    fn endVariant() throws EncodeError
+
+    /// Where the encoder stands, for an error: `""` at the root.
+    fn path(): string
+}
+
+/// The reading side of a format: a conformance asks for the form it expects, and the format gives it or throws
+/// `TypeMismatch`. `beginSeq()` answers the count where the format knows it, `seqHasNext()` whether an element
+/// follows; `beginMap()` and `mapHasNext()` the same, a key and a value read in turn; `beginStruct(name, fields)`
+/// stands on a struct, `structField(name)` on one of its fields — `false` where the data has none —,
+/// `endStruct(denyUnknown)` leaves it and, where asked, refuses a field the data has and the type has not;
+/// `beginVariant(enum, variants)` answers the index of the variant the data holds or throws `UnknownVariant`,
+/// `variantHasPayload()` whether one follows.
+interface Decoder {
+    /// Whether the next value is null, without taking it.
+    fn isNull(): bool throws DecodeError
+    fn decodeNull() throws DecodeError
+    fn decodeBool(): bool throws DecodeError
+    fn decodeInt(): int throws DecodeError
+    fn decodeFloat(): float throws DecodeError
+    fn decodeString(): string throws DecodeError
+    fn decodeBytes(): Bytes throws DecodeError
+
+    fn beginSeq(): ?int throws DecodeError
+    fn seqHasNext(): bool throws DecodeError
+    fn endSeq() throws DecodeError
+
+    fn beginMap(): ?int throws DecodeError
+    fn mapHasNext(): bool throws DecodeError
+    fn endMap() throws DecodeError
+
+    fn beginStruct(name: string, fields: string[]) throws DecodeError
+    fn structField(name: string): bool throws DecodeError
+    fn endStruct(denyUnknown: bool) throws DecodeError
+
+    fn beginVariant(enumName: string, variants: string[]): int throws DecodeError
+    fn variantHasPayload(): bool throws DecodeError
+    fn endVariant() throws DecodeError
+
+    /// Where the decoder stands, for an error: `""` at the root, `users[0].mail` below.
+    fn path(): string
+}
+
+extend<E :: [Encoder]> E {
+    /// `v` as the next element of the sequence begun.
+    fn element<T :: [Encode]>(v: T) throws EncodeError {
+        v.encode(this)
+    }
+
+    /// The key `k` and the value `v` as the next entry of the map begun.
+    fn entry<K :: [Encode], V :: [Encode]>(k: K, v: V) throws EncodeError {
+        this.beginKey()
+        k.encode(this)
+        v.encode(this)
+    }
+
+    /// `v` as the field `name` of the struct begun.
+    fn field<T :: [Encode]>(name: string, v: T) throws EncodeError {
+        this.beginField(name)
+        v.encode(this)
+    }
+
+    /// A variant without a payload, whole.
+    fn encodeUnitVariant(enumName: string, variant: string, index: int) throws EncodeError {
+        this.beginVariant(enumName, variant, index, false)
+        this.endVariant()
+    }
+
+    /// A variant of one value, whole.
+    fn encodeVariant<T :: [Encode]>(enumName: string, variant: string, index: int, payload: T) throws EncodeError {
+        this.beginVariant(enumName, variant, index, true)
+        payload.encode(this)
+        this.endVariant()
+    }
+}
+
+extend<D :: [Decoder]> D {
+    /// The next element of the sequence begun, `null` at its end.
+    fn next<T :: [Decode]>(): ?T throws DecodeError {
+        if (!this.seqHasNext()) {
+            return null
+        }
+        return T.decode(this)
+    }
+
+    /// The next key of the map begun, `null` at its end; `value<V>()` reads its value.
+    fn nextKey<K :: [Decode]>(): ?K throws DecodeError {
+        if (!this.mapHasNext()) {
+            return null
+        }
+        return K.decode(this)
+    }
+
+    /// The value of the key read last.
+    fn value<V :: [Decode]>(): V throws DecodeError {
+        return V.decode(this)
+    }
+
+    /// The field `name` of the struct begun, which the data must have.
+    fn field<T :: [Decode]>(name: string): T throws DecodeError {
+        if (!this.structField(name)) {
+            throw DecodeError { kind = .Missing, path = this.path(), detail = f"field '{name}'" }
+        }
+        return T.decode(this)
+    }
+
+    /// The field `name` of the struct begun, which the data may lack: `null` for a missing field as for a
+    /// `null` in the data.
+    fn optional<T :: [Decode]>(name: string): ?T throws DecodeError {
+        if (!this.structField(name)) {
+            return null
+        }
+        return this.decodeNullable<T>()
+    }
+
+    /// A value that may be null: `null` for a null, else the decoded value.
+    fn decodeNullable<T :: [Decode]>(): ?T throws DecodeError {
+        if (this.isNull()) {
+            this.decodeNull()
+            return null
+        }
+        return T.decode(this)
+    }
+
+    /// The next element of the sequence begun, which must be there.
+    fn element<T :: [Decode]>(): T throws DecodeError {
+        if (!this.seqHasNext()) {
+            throw DecodeError { kind = .Missing, path = this.path(), detail = "an element" }
+        }
+        return T.decode(this)
+    }
+
+    /// The payload of the variant begun.
+    fn payload<T :: [Decode]>(): T throws DecodeError {
+        return T.decode(this)
+    }
+
+    /// The end of an enum's `decode` that found no variant of the name `which`.
+    fn noVariant<T>(which: string, enumName: string): T throws DecodeError {
+        throw DecodeError { kind = .UnknownVariant, path = this.path(), detail = f"'{which}' of {enumName}" }
+    }
+
+    /// A field as the synthesized `decode` reads it: the value where the data has it, else what `decodeAbsent`
+    /// gives. A skipped field is never read.
+    fn fieldOrAbsent<T :: [Decode]>(name: string, skipped: bool = false): T throws DecodeError {
+        if (skipped || !this.structField(name)) {
+            return T.decodeAbsent(this, name)
+        }
+        return T.decode(this)
+    }
+}
+
+extend bool :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        e.encodeBool(this)
+    }
+
+    static fn decode(d: Decoder): bool throws DecodeError {
+        return d.decodeBool()
+    }
+}
+
+extend int :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        e.encodeInt(this)
+    }
+
+    static fn decode(d: Decoder): int throws DecodeError {
+        return d.decodeInt()
+    }
+}
+
+extend float :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        e.encodeFloat(this)
+    }
+
+    static fn decode(d: Decoder): float throws DecodeError {
+        return d.decodeFloat()
+    }
+}
+
+extend string :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        e.encodeString(this)
+    }
+
+    static fn decode(d: Decoder): string throws DecodeError {
+        return d.decodeString()
+    }
+}
+
+// a character as a string of one character
+extend char :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        e.encodeString(f"{this}")
+    }
+
+    static fn decode(d: Decoder): char throws DecodeError {
+        let s = d.decodeString()
+        var found: ?char = null
+        var n = 0
+        for (c in s.chars()) {
+            found = c
+            n += 1
+            if (n > 1) {
+                break
+            }
+        }
+        if (n != 1) {
+            throw DecodeError { kind = .Invalid, path = d.path(), detail = f"'{s}' is no single character" }
+        }
+        return found ?? ' '
+    }
+}
+
+// `Bytes` in the format's own byte form: Base64 in JSON
+extend Bytes :: Codable {
+    fn encode(e: Encoder) throws EncodeError {
+        e.encodeBytes(this)
+    }
+
+    static fn decode(d: Decoder): Bytes throws DecodeError {
+        return d.decodeBytes()
+    }
+}
+
+extend<T :: [Encode]> ?T :: [Encode] {
+    fn encode(e: Encoder) throws EncodeError {
+        if (let v = this) {
+            v.encode(e)
+        } else {
+            e.encodeNull()
+        }
+    }
+}
+
+extend<T :: [Decode]> ?T :: [Decode] {
+    static fn decode(d: Decoder): ?T throws DecodeError {
+        return d.decodeNullable<T>()
+    }
+
+    static fn decodeAbsent(d: Decoder, name: string): ?T throws DecodeError {
+        return null
+    }
+}
+
+extend<T :: [Encode]> T[] :: [Encode] {
+    fn encode(e: Encoder) throws EncodeError {
+        e.beginSeq(this.length())
+        for (x in this) {
+            e.element(x)
+        }
+        e.endSeq()
+    }
+}
+
+extend<T :: [Decode]> T[] :: [Decode] {
+    static fn decode(d: Decoder): T[] throws DecodeError {
+        d.beginSeq()
+        let out: T[] = []
+        while (d.seqHasNext()) {
+            out.push(T.decode(d))
+        }
+        d.endSeq()
+        return out
+    }
+}
+
+// a tuple as a sequence of its length
+extend<A :: [Encode], B :: [Encode]> (A, B) :: [Encode] {
+    fn encode(e: Encoder) throws EncodeError {
+        let (a, b) = this
+        e.beginSeq(2)
+        e.element(a)
+        e.element(b)
+        e.endSeq()
+    }
+}
+
+extend<A :: [Decode], B :: [Decode]> (A, B) :: [Decode] {
+    static fn decode(d: Decoder): (A, B) throws DecodeError {
+        d.beginSeq()
+        let a: A = tupleElement(d, 0)
+        let b: B = tupleElement(d, 1)
+        d.endSeq()
+        return (a, b)
+    }
+}
+
+extend<A :: [Encode], B :: [Encode], C :: [Encode]> (A, B, C) :: [Encode] {
+    fn encode(e: Encoder) throws EncodeError {
+        let (a, b, c) = this
+        e.beginSeq(3)
+        e.element(a)
+        e.element(b)
+        e.element(c)
+        e.endSeq()
+    }
+}
+
+extend<A :: [Decode], B :: [Decode], C :: [Decode]> (A, B, C) :: [Decode] {
+    static fn decode(d: Decoder): (A, B, C) throws DecodeError {
+        d.beginSeq()
+        let a: A = tupleElement(d, 0)
+        let b: B = tupleElement(d, 1)
+        let c: C = tupleElement(d, 2)
+        d.endSeq()
+        return (a, b, c)
+    }
+}
+
+private fn tupleElement<T :: [Decode]>(d: Decoder, index: int): T throws DecodeError {
+    if (!d.seqHasNext()) {
+        throw DecodeError { kind = .Missing, path = d.path(), detail = f"element {index} of the tuple" }
+    }
+    return T.decode(d)
+}

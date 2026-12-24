@@ -23,6 +23,23 @@ import lyric_script.vm.module {
     kindStruct,
     kindTuple,
 };
+import lyric_script.compiler.codec {
+    CodecField,
+    CodecTask,
+    CodecVariant,
+    codecPrefix,
+    decodeSignature,
+    encodeSignature,
+    enumDecode,
+    enumEncode,
+    memberSpan,
+    methodsOf,
+    prepare,
+    renamedTo,
+    structDecode,
+    structEncode,
+    fillDefaults,
+};
 import lyric_script.compiler.ast {
     AliasDecl,
     Attribute,
@@ -37,6 +54,7 @@ import lyric_script.compiler.ast {
     FieldDecl,
     FieldInit,
     FieldPattern,
+    FnBody,
     FnDecl,
     InterfaceDecl,
     ImportDecl,
@@ -223,6 +241,12 @@ fn checkModule(
     for (item in parsed.items) {
         items.push(item);
     }
+    // the members the compiler writes for `Codable`, empty until the attributes are known (S10e)
+    for (u in imported) {
+        if (u.name == "std.codec") {
+            c.codecTasks = prepare(items);
+        }
+    }
     let module = Module {
         frontmatter = parsed.frontmatter,
         items = items.toArray(),
@@ -239,6 +263,7 @@ fn checkModule(
     }
     c.checkMain(module);
     c.checkDataAttributes(module);
+    c.writeCodecs();
     c.checkImports();
     c.checkBodies();
     c.checkMigrates();
@@ -286,6 +311,23 @@ enum AttrSite {
     Method,
     Field,
     Variant,
+}
+
+/// What a `@Codec` says, its defaults where none stands.
+struct CodecSaid {
+    var name: string = "",
+    var skip: bool = false,
+    var tag: string = "",
+    var rename: int = 0,
+    var denyUnknown: bool = false,
+}
+
+fn isTimeType(name: string): bool {
+    return name == "Duration"
+        || name == "Instant"
+        || name == "Date"
+        || name == "Time"
+        || name == "DateTime";
 }
 
 /// A declaration and its attributes: the key its data attributes are kept by.
@@ -775,6 +817,7 @@ class Checker {
     // what `std.reflect` asks for (S10d d2)
     var reflect: Reflection = Reflection { },
     var constants: Map<string, ConstDecl> = Map<string, ConstDecl>.new(),
+    var codecTasks: CodecTask[] = [],
     // the functions by where they stand, and the parts of the attribute under way
     var fnAt: Map<string, int> = Map<string, int>.new(),
     var constantParts: int = 0,
@@ -1701,6 +1744,10 @@ class Checker {
     /// imports, the name itself for the prelude's and the builtins'. An imported module does not
     /// see the entry's names unimported.
     mut fn q(name: string): string {
+        // a name the members the compiler writes use: std.codec's, wherever they stand (S10e)
+        if (name.startsWith(codecPrefix)) {
+            return this.codecKey(name[codecPrefix.length()..name.length()].toString()) ?? name;
+        }
         if (this.blockImportScopes > 0) {
             let imported = this.blockName(name);
             if (imported != null) {
@@ -1718,7 +1765,325 @@ class Checker {
                 return key;
             }
         }
+        // `Codable` needs no import: std.codec's, where the module has no name of its own (S10e)
+        if (name == "Codable") {
+            return this.codecKey(name) ?? name;
+        }
         return name;
+    }
+
+    /// The key of std.codec's declaration `name`, `null` where the program has no std.codec.
+    mut fn codecKey(name: string): ?string {
+        if (let m = this.modByName.get("std.codec")) {
+            return keyIn("std.codec", m, name);
+        }
+        return null;
+    }
+
+    /// Writes the bodies of the members `prepare` put in: the attributes and the parts' types are known
+    /// (S10e).
+    mut fn writeCodecs(): void {
+        let saved = this.mod;
+        for (task in this.codecTasks) {
+            this.mod = fileModule(task.decl.file);
+            if (let index = this.typeIndex.get(this.q(task.name))) {
+                this.writeCodec(index, task);
+            }
+        }
+        this.mod = saved;
+    }
+
+    mut fn writeCodec(index: int, task: CodecTask): void {
+        let whole = this.codecOf(f"type:{index}");
+        let defaults = List<Expr>.new();
+        var faults = false;
+        var encode = "";
+        var decode = "";
+        let target = if (task.params.length() == 0) task.name
+            else f"{task.name}<{task.params.join(", ")}>";
+        if (let e = task.variants) {
+            let variants = List<CodecVariant>.new();
+            let info = this.types[index];
+            var v = 0;
+            let noFields: FieldInfo[] = [];
+            for (variant in e.variants) {
+                let infos = if (v < info.variantFields.length()) info.variantFields[v] else noFields;
+                let written = List<FieldDecl>.new();
+                for (f in variant.fields) {
+                    written.push(f);
+                }
+                let fields = List<CodecField>.new();
+                var k = 0;
+                for (f in infos) {
+                    let decl = if (variant.named && k < written.length()) written[k] else null;
+                    let part = f"a payload of '{variant.name}'";
+                    let key = f"payload:{index}:{v}:{k}";
+                    let field = this.codecField(
+                        task,
+                        if (variant.named) f.name else f"{k}",
+                        f.ty,
+                        decl,
+                        key,
+                        whole,
+                        part
+                    );
+                    if (let ok = field) {
+                        fields.push(ok);
+                    } else {
+                        faults = true;
+                    }
+                    k += 1;
+                }
+                if (whole.tag != "") {
+                    if (!variant.named && infos.length() > 0) {
+                        this.refuseCodec(
+                            task,
+                            f"'{variant.name}' holds a value without a name, which stands beside no tag"
+                        );
+                        faults = true;
+                    }
+                    for (f in fields) {
+                        if (f.wire == whole.tag && !f.skip) {
+                            this.refuseCodec(
+                                task,
+                                f"'{variant.name}' has a field written as the tag, '{whole.tag}'"
+                            );
+                            faults = true;
+                        }
+                    }
+                }
+                if (variant.named && this.twiceWritten(task, fields.toArray())) {
+                    faults = true;
+                }
+                variants.push(
+                    CodecVariant {
+                        name = variant.name,
+                        named = variant.named,
+                        fields = fields.toArray(),
+                    }
+                );
+                v += 1;
+            }
+            encode = enumEncode(task.name, variants.toArray(), whole.tag);
+            decode = enumDecode(
+                task.name,
+                variants.toArray(),
+                whole.tag,
+                whole.denyUnknown,
+                defaults
+            );
+        } else {
+            let fields = List<CodecField>.new();
+            let info = this.types[index];
+            var k = 0;
+            for (f in info.fields) {
+                var decl: ?FieldDecl = null;
+                for (d in task.fields) {
+                    if (d.name == f.name && decl == null) {
+                        decl = d;
+                    }
+                }
+                let field = this.codecField(
+                    task,
+                    f.name,
+                    f.ty,
+                    decl,
+                    f"field:{index}:{k}",
+                    whole,
+                    f"its field '{f.name}'"
+                );
+                if (let ok = field) {
+                    fields.push(ok);
+                } else {
+                    faults = true;
+                }
+                k += 1;
+            }
+            if (this.twiceWritten(task, fields.toArray())) {
+                faults = true;
+            }
+            encode = structEncode(task.name, fields.toArray());
+            decode = structDecode(
+                task.name,
+                target,
+                fields.toArray(),
+                whole.denyUnknown,
+                defaults
+            );
+        }
+        if (faults) {
+            encode = "";
+            decode = "return codec__d.noVariant(\"\", \"\")";
+        }
+        var k = 0;
+        for (wanted in [task.encodes, task.decodes]) {
+            if (wanted) {
+                let span = memberSpan(task.decl, k);
+                if (let at = this.fnAt.get(f"{span.file}:{span.start}")) {
+                    let signature = if (k == 0) encodeSignature() else decodeSignature();
+                    let body = if (k == 0) encode else decode;
+                    this.writeBody(at, f"{signature} {{ {body} }}", task.decl, defaults);
+                }
+            }
+            k += 1;
+        }
+    }
+
+    /// The body of function `k` as `text` writes it.
+    mut fn writeBody(k: int, text: string, at: Span, defaults: List<Expr>): void {
+        for (m in methodsOf(text, at)) {
+            if (let placed = this.fnDecls[k]) {
+                let body = match (m.body) {
+                    .Block(b) => FnBody.Block(b with { stmts = fillDefaults(b.stmts, defaults) }),
+                    _ => m.body,
+                };
+                this.fnDecls[k] = placed with { body = body };
+            }
+        }
+    }
+
+    /// The part `name` of type `ty` as the written members see it, `null` where they cannot: said at the list.
+    mut fn codecField(
+        task: CodecTask,
+        name: string,
+        ty: Ty,
+        decl: ?FieldDecl,
+        key: string,
+        whole: CodecSaid,
+        part: string
+    ): ?CodecField {
+        let own = this.codecOf(key);
+        let wire = if (own.name != "") own.name else renamedTo(name, whole.rename);
+        var default: ?Expr = null;
+        if (let d = decl) {
+            default = d.default;
+        }
+        // a part left out is read as one the data lacks, and written nowhere
+        if (own.skip) {
+            let optional = match (ty) {
+                .Optional(_) | .Param(_) => true,
+                _ => false,
+            };
+            if (default == null && !optional) {
+                this.refuseCodec(
+                    task,
+                    f"{part} is left out and has no default: a skipped field reads as one the data lacks"
+                );
+                return null;
+            }
+        } else {
+            for ((wanted, iface) in [(task.encodes, "Encode"), (task.decodes, "Decode")]) {
+                if (!wanted) {
+                    continue;
+                }
+                if (let index = this.typeIndex.get(this.codecKey(iface) ?? iface)) {
+                    if (let why = this.notCoded(ty, index)) {
+                        this.refuseCodec(task, f"{part}: {why}");
+                        return null;
+                    }
+                }
+            }
+        }
+        return CodecField { name = name, wire = wire, skip = own.skip, default = default };
+    }
+
+    mut fn refuseCodec(task: CodecTask, why: string): void {
+        let iface = if (task.encodes) "Encode.encode" else "Decode.decode";
+        this.error("LYS-SEM0020", f"'{task.name}' does not implement '{iface}': {why}", task.at);
+    }
+
+    /// Two fields written under one name.
+    mut fn twiceWritten(task: CodecTask, fields: CodecField[]): bool {
+        let seen = Set<string>.new();
+        for (f in fields) {
+            if (f.skip) {
+                continue;
+            }
+            if (seen.contains(f.wire)) {
+                this.refuseCodec(task, f"two fields are written as '{f.wire}'");
+                return true;
+            }
+            seen.insert(f.wire);
+        }
+        return false;
+    }
+
+    /// What keeps a value of `t` from conforming to std.codec's interface `ix`, `null` where nothing does: a
+    /// type parameter, which the block or the declaration bounds, is one.
+    mut fn notCoded(t: Ty, ix: int): ?string {
+        let no = f"{this.tyName(t)} is no {this.types[ix].name}";
+        return match (t) {
+            .Param(_) | .Assoc(_, _, _) | .Unknown => null,
+            .Optional(inner) => this.notCoded(inner.value, ix),
+            .List(e) => this.notCoded(e.value, ix),
+            .Map(k, v) => this.notCoded(k.value, ix) ?? this.notCoded(v.value, ix),
+            .Tuple(tt) => {
+                if (tt.elements.length() > 3) {
+                    return f"{this.tyName(t)} is no {this.types[ix].name}: a tuple is one with two or three parts";
+                }
+                var why: ?string = null;
+                for (x in tt.elements) {
+                    why = why ?? this.notCoded(x, ix);
+                }
+                why
+            }
+            .Named(i) => {
+                let info = this.types[i];
+                if (info.template >= 0 && this.anyParamIn(t)) {
+                    for (x in info.args) {
+                        if (let why = this.notCoded(x, ix)) {
+                            return why;
+                        }
+                    }
+                    var listed = this.saysItself(i, ix);
+                    for (task in this.codecTasks) {
+                        listed = listed || this.types[info.template].name == task.name;
+                    }
+                    return if (listed) null else no;
+                }
+                if (this.conformsTo(t, ix)) {
+                    return null;
+                }
+                if (isTimeType(info.name) && !this.modByName.containsKey("std.time")) {
+                    return f"{no}: the time types are with `import std.time`";
+                }
+                no
+            }
+            .Int | .Float | .Bool | .Char | .Str => null,
+            _ => no,
+        };
+    }
+
+    /// The `@Codec` of the declaration `key` stands for, its defaults where it has none.
+    mut fn codecOf(key: string): CodecSaid {
+        var said = CodecSaid { };
+        let iface = this.typeIndex.get(this.codecKey("Codec") ?? "Codec") ?? -1;
+        for (a in this.attributes.get(key) ?? []) {
+            if (a.type != iface) {
+                continue;
+            }
+            if (let .New(_, values) = a.value) {
+                if (values.length() < 5) {
+                    continue;
+                }
+                if (let .Str(s) = values[0]) {
+                    said.name = s;
+                }
+                if (let .Bool(b) = values[1]) {
+                    said.skip = b;
+                }
+                if (let .Str(s) = values[2]) {
+                    said.tag = s;
+                }
+                if (let .Variant(_, k) = values[3]) {
+                    said.rename = k;
+                }
+                if (let .Bool(b) = values[4]) {
+                    said.denyUnknown = b;
+                }
+            }
+        }
+        return said;
     }
 
     /// `Error`'s type: the prelude's interface.

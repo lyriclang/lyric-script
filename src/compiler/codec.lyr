@@ -1,0 +1,726 @@
+//! The synthesized `encode` and `decode` of a struct, a class or an enum that lists `Codable`, `Encode` or
+//! `Decode` and writes no member of the name (S10e; 05 Syn). The members are written as Script text and parsed
+//! like any other: `prepare` puts them into the declarations with no body before the types are declared, and the
+//! checker writes each body once it knows the `@Codec` attributes and the types of the parts.
+//!
+//! A generic type gets its members in a block of its own, `extend<T :: Encode & Decode> Page<T> :: Codable`: an
+//! instance is one where its arguments are. The names the text uses begin with `codec__`, which the checker reads
+//! as std.codec's own: a script that lists `Codable` imports none of them.
+import std.collections { List, Map, Set };
+import std.core { StringBuilder };
+import lyric_script.compiler.ast {
+    Conformance,
+    Decl,
+    EnumDecl,
+    Expr,
+    ExtendDecl,
+    FieldDecl,
+    FieldInit,
+    FnDecl,
+    Item,
+    importsOf,
+    Span,
+    Stmt,
+    TypeDecl,
+    TypeExpr,
+    TypeParam,
+};
+import lyric_script.compiler.parser { parse };
+
+/// The prefix of a name the synthesized members use: std.codec's, wherever they stand.
+let codecPrefix: string = "codec__";
+
+/// The name that stands for the `n`th default in a body being written: `codec__default0`.
+let defaultName: string = "codec__default";
+
+/// A field as the synthesized members see it: its own name, the one it is written under, whether it is left out,
+/// and its default.
+struct CodecField {
+    name: string,
+    wire: string,
+    skip: bool,
+    default: ?Expr,
+}
+
+/// A variant: its name and its payload, `named` where the payload has names; a positional one's fields are `x0`,
+/// `x1`, …
+struct CodecVariant {
+    name: string,
+    named: bool,
+    fields: CodecField[],
+}
+
+/// A declaration whose members the compiler writes: its name and type parameters, the members it lists and does
+/// not write, and where they stand.
+struct CodecTask {
+    name: string,
+    params: string[],
+    encodes: bool,
+    decodes: bool,
+    /// The list's entry that asks for them, the place of a refusal.
+    at: Span,
+    fields: FieldDecl[],
+    decl: Span,
+    variants: ?EnumDecl,
+}
+
+/// What a name in a list of conformances stands for where it is std.codec's: "Codable", "Encode", "Decode" or "".
+/// `shadowed` holds the names the declaration's own file declares or imports from elsewhere, `renamed` what it
+/// imports from std.codec under another name.
+fn codecName(c: Conformance, shadowed: Set<string>, renamed: Map<string, string>): string {
+    var name = c.name;
+    if (let other = renamed.get(name)) {
+        name = other;
+    } else {
+        if (name.startsWith("codec.")) {
+            name = name[6..name.length()].toString();
+        } else if (shadowed.contains(name)) {
+            return "";
+        }
+    }
+    return if (name == "Codable" || name == "Encode" || name == "Decode") name else "";
+}
+
+/// Puts the empty members into the declarations of a program that has std.codec: what a file's own names stand for
+/// is read off its declarations and imports.
+fn prepare(items: List<Item>): CodecTask[] {
+    let shadowed = Map<int, Set<string>>.new();
+    let renamed = Map<int, Map<string, string>>.new();
+    for (item in items) {
+        match (item) {
+            .Decl(.Type(t)) => shadow(shadowed, t.span.file, t.name),
+            .Decl(.Enum(e)) => shadow(shadowed, e.span.file, e.name),
+            .Decl(.Interface(i)) => shadow(shadowed, i.span.file, i.name),
+            .Decl(.Alias(a)) => shadow(shadowed, a.span.file, a.name),
+            .Decl(.Import(im)) => {
+                for (leaf in importsOf(im)) {
+                    let fromCodec = leaf.path.length() == 2
+                        && leaf.path[0] == "std"
+                        && leaf.path[1] == "codec";
+                    for (it in leaf.items) {
+                        let local = it.alias ?? it.name;
+                        if (!fromCodec) {
+                            shadow(shadowed, leaf.span.file, local);
+                        } else if (local != it.name) {
+                            var names = renamed.get(leaf.span.file);
+                            if (names == null) {
+                                let fresh = Map<string, string>.new();
+                                renamed.insert(leaf.span.file, fresh);
+                                names = fresh;
+                            }
+                            if (let n = names) {
+                                n.insert(local, it.name);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+    return prepareCodec(items, shadowed, renamed);
+}
+
+fn shadow(shadowed: Map<int, Set<string>>, file: int, name: string): void {
+    if (let names = shadowed.get(file)) {
+        names.insert(name);
+        return;
+    }
+    let names = Set<string>.new();
+    names.insert(name);
+    shadowed.insert(file, names);
+}
+
+/// A field's name under a type's `rename`: 1 camel case, 2 snake case, else as written.
+fn renamedTo(name: string, rename: int): string {
+    let out = StringBuilder.new();
+    if (rename == 2) {
+        for (c in name.chars()) {
+            if (c.isUpper()) {
+                out.appendChar('_');
+                out.appendChar(c.toLower());
+            } else {
+                out.appendChar(c);
+            }
+        }
+    } else if (rename == 1) {
+        var up = false;
+        for (c in name.chars()) {
+            if (c == '_') {
+                up = true;
+            } else if (up) {
+                out.appendChar(c.toUpper());
+                up = false;
+            } else {
+                out.appendChar(c);
+            }
+        }
+    } else {
+        return name;
+    }
+    return out.toString();
+}
+
+/// The span the `k`th member written for the declaration at `decl` is known by: inside its keyword, where no
+/// member of the source starts.
+fn memberSpan(decl: Span, k: int): Span {
+    return decl with { start = decl.start + 1 + k };
+}
+
+/// The methods `text` declares, their lines `decl`'s.
+fn methodsOf(text: string, decl: Span): FnDecl[] {
+    let source = StringBuilder.new();
+    var line = 1;
+    while (line < decl.line) {
+        source.appendChar('\n');
+        line += 1;
+    }
+    source.appendStr("struct codec__Members { ");
+    source.appendStr(text);
+    source.appendStr(" }");
+    let parsed = parse(source.toString(), decl.file);
+    if (parsed.errors.length() > 0) {
+        panic(f"the members written for a declaration do not parse: {parsed.errors[0].message}: {text}");
+    }
+    for (item in parsed.module.items) {
+        if (let .Decl(.Type(t)) = item) {
+            return t.methods;
+        }
+    }
+    return [];
+}
+
+fn encodeSignature(): string {
+    return "fn encode(codec__e: codec__Encoder) throws codec__EncodeError";
+}
+
+fn decodeSignature(): string {
+    return "static fn decode(codec__d: codec__Decoder): Self throws codec__DecodeError";
+}
+
+/// The empty members of `task`, in the order they are declared.
+fn placeholders(task: CodecTask): FnDecl[] {
+    let out = List<FnDecl>.new();
+    if (task.encodes) {
+        for (m in methodsOf(encodeSignature() + " { }", task.decl)) {
+            out.push(m with { span = memberSpan(task.decl, 0) });
+        }
+    }
+    if (task.decodes) {
+        for (m in methodsOf(decodeSignature() + " { }", task.decl)) {
+            out.push(m with { span = memberSpan(task.decl, 1) });
+        }
+    }
+    return out.toArray();
+}
+
+/// Puts the empty members into `items`: each declaration that lists one of std.codec's interfaces and writes no
+/// member of it. A generic one gives its list to a block over its type parameters.
+fn prepareCodec(
+    items: List<Item>,
+    shadowed: Map<int, Set<string>>,
+    renamed: Map<int, Map<string, string>>
+): CodecTask[] {
+    let tasks = List<CodecTask>.new();
+    let blocks = List<Item>.new();
+    var k = 0;
+    while (k < items.length()) {
+        match (items[k]) {
+            .Decl(.Type(t)) => {
+                let file = t.span.file;
+                let found = asked(t.conforms, t.methods, shadowed.get(file), renamed.get(file));
+                if (let (encodes, decodes, at) = found) {
+                    let task = CodecTask {
+                        name = t.name,
+                        params = paramNames(t.typeParams),
+                        encodes = encodes,
+                        decodes = decodes,
+                        at = at,
+                        fields = t.fields,
+                        decl = t.span,
+                        variants = null,
+                    };
+                    tasks.push(task);
+                    if (t.typeParams.length() == 0) {
+                        items[k] = Item.Decl(
+                            Decl.Type(t with { methods = joined(t.methods, placeholders(task)) })
+                        );
+                    } else {
+                        blocks.push(blockOf(task, t.typeParams));
+                        items[k] = Item.Decl(
+                            Decl.Type(
+                                t with {
+                                    conforms = kept(
+                                        t.conforms,
+                                        shadowed.get(file),
+                                        renamed.get(file)
+                                    ),
+                                }
+                            )
+                        );
+                    }
+                }
+            }
+            .Decl(.Enum(e)) => {
+                let file = e.span.file;
+                let found = asked(e.conforms, e.methods, shadowed.get(file), renamed.get(file));
+                if (let (encodes, decodes, at) = found) {
+                    let task = CodecTask {
+                        name = e.name,
+                        params = paramNames(e.typeParams),
+                        encodes = encodes,
+                        decodes = decodes,
+                        at = at,
+                        fields = [],
+                        decl = e.span,
+                        variants = e,
+                    };
+                    tasks.push(task);
+                    if (e.typeParams.length() == 0) {
+                        items[k] = Item.Decl(
+                            Decl.Enum(e with { methods = joined(e.methods, placeholders(task)) })
+                        );
+                    } else {
+                        blocks.push(blockOf(task, e.typeParams));
+                        items[k] = Item.Decl(
+                            Decl.Enum(
+                                e with {
+                                    conforms = kept(
+                                        e.conforms,
+                                        shadowed.get(file),
+                                        renamed.get(file)
+                                    ),
+                                }
+                            )
+                        );
+                    }
+                }
+            }
+            _ => { }
+        }
+        k += 1;
+    }
+    for (b in blocks) {
+        items.push(b);
+    }
+    return tasks.toArray();
+}
+
+/// What a declaration asks to have written: whether `encode`, whether `decode`, and where it asks.
+fn asked(
+    conforms: Conformance[],
+    methods: FnDecl[],
+    shadowed: ?Set<string>,
+    renamed: ?Map<string, string>
+): ?(bool, bool, Span) {
+    var encodes = false;
+    var decodes = false;
+    var at: ?Span = null;
+    for (c in conforms) {
+        let name = codecName(
+            c,
+            shadowed ?? Set<string>.new(),
+            renamed ?? Map<string, string>.new()
+        );
+        if (name != "") {
+            encodes = encodes || name != "Decode";
+            decodes = decodes || name != "Encode";
+            at = c.span;
+        }
+    }
+    for (m in methods) {
+        if (m.name == "encode") {
+            encodes = false;
+        }
+        if (m.name == "decode") {
+            decodes = false;
+        }
+    }
+    if (let place = at) {
+        if (encodes || decodes) {
+            return (encodes, decodes, place);
+        }
+    }
+    return null;
+}
+
+fn paramNames(params: TypeParam[]): string[] {
+    let out = List<string>.new();
+    for (p in params) {
+        out.push(p.name);
+    }
+    return out.toArray();
+}
+
+fn joined(a: FnDecl[], b: FnDecl[]): FnDecl[] {
+    let out = List<FnDecl>.new();
+    for (x in a) {
+        out.push(x);
+    }
+    for (x in b) {
+        out.push(x);
+    }
+    return out.toArray();
+}
+
+/// A generic declaration's list without std.codec's interfaces.
+fn kept(
+    conforms: Conformance[],
+    shadowed: ?Set<string>,
+    renamed: ?Map<string, string>
+): Conformance[] {
+    let out = List<Conformance>.new();
+    for (c in conforms) {
+        let name = codecName(
+            c,
+            shadowed ?? Set<string>.new(),
+            renamed ?? Map<string, string>.new()
+        );
+        if (name == "") {
+            out.push(c);
+        }
+    }
+    return out.toArray();
+}
+
+/// `extend<T :: Encode & Decode> Page<T> :: Codable` with `task`'s empty members, each type parameter bound as
+/// declared and by what the members ask.
+fn blockOf(task: CodecTask, params: TypeParam[]): Item {
+    let bound = List<TypeParam>.new();
+    let args = List<TypeExpr>.new();
+    for (p in params) {
+        let constraints = List<Conformance>.new();
+        for (c in p.constraints) {
+            constraints.push(c);
+        }
+        if (task.encodes) {
+            constraints.push(Conformance { name = "codec__Encode", by = null, span = task.at });
+        }
+        if (task.decodes) {
+            constraints.push(Conformance { name = "codec__Decode", by = null, span = task.at });
+        }
+        bound.push(p with { constraints = constraints.toArray() });
+        args.push(TypeExpr.Named(p.name, [], p.span));
+    }
+    let iface = if (task.encodes && task.decodes) "codec__Codable"
+        else if (task.encodes) "codec__Encode" else "codec__Decode";
+    return Item.Decl(
+        Decl.Extend(
+            ExtendDecl {
+                target = TypeExpr.Named(task.name, args.toArray(), task.decl),
+                conforms = [Conformance { name = iface, by = null, span = task.at }],
+                methods = placeholders(task),
+                span = task.decl,
+                typeParams = bound.toArray(),
+            }
+        )
+    );
+}
+
+/// `s` as a string literal of Script.
+fn quoted(s: string): string {
+    let out = StringBuilder.new();
+    out.appendChar('"');
+    for (c in s.chars()) {
+        if (c == '"' || c == '\\') {
+            out.appendChar('\\');
+            out.appendChar(c);
+        } else if ((c as uint32) < 32 as uint32) {
+            out.appendStr(f"\\u{{{(c as uint32) as int:x}}}");
+        } else {
+            out.appendChar(c);
+        }
+    }
+    out.appendChar('"');
+    return out.toString();
+}
+
+fn quotedList(names: string[]): string {
+    let out = List<string>.new();
+    for (n in names) {
+        out.push(quoted(n));
+    }
+    return f"[{out.toArray().join(", ")}]";
+}
+
+/// The calls that write `fields`, each read by `value(field)`, into the struct begun.
+fn written(fields: CodecField[], prefix: string): string {
+    let out = StringBuilder.new();
+    for (f in fields) {
+        if (!f.skip) {
+            out.appendStr(f"codec__e.field({quoted(f.wire)}, {prefix}{f.name}); ");
+        }
+    }
+    return out.toString();
+}
+
+fn present(fields: CodecField[]): CodecField[] {
+    let out = List<CodecField>.new();
+    for (f in fields) {
+        if (!f.skip) {
+            out.push(f);
+        }
+    }
+    return out.toArray();
+}
+
+fn structEncode(name: string, fields: CodecField[]): string {
+    return f"codec__e.beginStruct({quoted(name)}, {present(fields).length()}); {written(fields, "this.")}codec__e.endStruct()";
+}
+
+/// `name = …` for each field of an initializer: a field with a default takes it where the data lacks the field —
+/// a skipped one by being left out —, another what its type reads of nothing.
+fn initializers(fields: CodecField[], defaults: List<Expr>): string {
+    let out = List<string>.new();
+    for (f in fields) {
+        let wire = quoted(f.wire);
+        if (let d = f.default) {
+            if (!f.skip) {
+                out.push(
+                    f"{f.name} = if (codec__d.structField({wire})) codec__d.payload() else {defaultName}{defaults.length()}"
+                );
+                defaults.push(d);
+            }
+        } else {
+            let skipped = if (f.skip) ", true" else "";
+            out.push(f"{f.name} = codec__d.fieldOrAbsent({wire}{skipped})");
+        }
+    }
+    return out.toArray().join(", ");
+}
+
+fn wireNames(fields: CodecField[]): string {
+    let out = List<string>.new();
+    for (f in fields) {
+        if (!f.skip) {
+            out.push(f.wire);
+        }
+    }
+    return quotedList(out.toArray());
+}
+
+/// `target` is the type as an initializer names it, `Page<T>`.
+fn structDecode(
+    name: string,
+    target: string,
+    fields: CodecField[],
+    deny: bool,
+    defaults: List<Expr>
+): string {
+    let inits = initializers(fields, defaults);
+    let head = f"codec__d.beginStruct({quoted(name)}, {wireNames(fields)}); ";
+    return head + f"let codec__r = {target} {{ {inits} }}; codec__d.endStruct({deny}); return codec__r";
+}
+
+fn patternOf(v: CodecVariant): string {
+    if (v.fields.length() == 0) {
+        return f".{v.name}";
+    }
+    let parts = List<string>.new();
+    var k = 0;
+    for (f in v.fields) {
+        parts.push(if (v.named) f"{f.name} = codec__x{k}" else f"codec__x{k}");
+        k += 1;
+    }
+    return if (v.named) f".{v.name} {{ {parts.toArray().join(", ")} }}"
+        else f".{v.name}({parts.toArray().join(", ")})";
+}
+
+/// The `match` that writes an enum's variant: tagged where `tag` names a field.
+fn enumEncode(name: string, variants: CodecVariant[], tag: string): string {
+    if (variants.length() == 0) {
+        return "";
+    }
+    let arms = List<string>.new();
+    var index = 0;
+    for (v in variants) {
+        let out = StringBuilder.new();
+        let count = v.fields.length();
+        let whole = f"{quoted(name)}, {quoted(v.name)}, {index}";
+        if (tag != "") {
+            out.appendStr(f"codec__e.beginStruct({quoted(name)}, {1 + present(v.fields).length()}); ");
+            out.appendStr(f"codec__e.field({quoted(tag)}, {quoted(v.name)}); ");
+            var k = 0;
+            for (f in v.fields) {
+                if (!f.skip) {
+                    out.appendStr(f"codec__e.field({quoted(f.wire)}, codec__x{k}); ");
+                }
+                k += 1;
+            }
+            out.appendStr("codec__e.endStruct()");
+        } else if (count == 0) {
+            out.appendStr(f"codec__e.encodeUnitVariant({whole})");
+        } else if (!v.named && count == 1) {
+            out.appendStr(f"codec__e.encodeVariant({whole}, codec__x0)");
+        } else if (!v.named) {
+            out.appendStr(f"codec__e.beginVariant({whole}, true); codec__e.beginSeq({count}); ");
+            var k = 0;
+            while (k < count) {
+                out.appendStr(f"codec__e.element(codec__x{k}); ");
+                k += 1;
+            }
+            out.appendStr("codec__e.endSeq(); codec__e.endVariant()");
+        } else {
+            out.appendStr(f"codec__e.beginVariant({whole}, true); ");
+            out.appendStr(f"codec__e.beginStruct({quoted(v.name)}, {present(v.fields).length()}); ");
+            var k = 0;
+            for (f in v.fields) {
+                if (!f.skip) {
+                    out.appendStr(f"codec__e.field({quoted(f.wire)}, codec__x{k}); ");
+                }
+                k += 1;
+            }
+            out.appendStr("codec__e.endStruct(); codec__e.endVariant()");
+        }
+        // a part left out is bound and not read
+        arms.push(f"{patternOf(v)} => {{ {out.toString()} }}");
+        index += 1;
+    }
+    return f"match (this) {{ {arms.toArray().join(", ")} }}";
+}
+
+fn namedDecode(v: CodecVariant, defaults: List<Expr>): string {
+    return if (v.fields.length() == 0) f".{v.name}"
+        else f".{v.name} {{ {initializers(v.fields, defaults)} }}";
+}
+
+fn enumDecode(
+    name: string,
+    variants: CodecVariant[],
+    tag: string,
+    deny: bool,
+    defaults: List<Expr>
+): string {
+    let out = StringBuilder.new();
+    let names = List<string>.new();
+    for (v in variants) {
+        names.push(v.name);
+    }
+    if (tag != "") {
+        out.appendStr(f"codec__d.beginStruct({quoted(name)}, {quotedList([tag])}); ");
+        out.appendStr(f"let codec__w: string = codec__d.field({quoted(tag)}); ");
+        for (v in variants) {
+            out.appendStr(f"if (codec__w == {quoted(v.name)}) {{ ");
+            if (v.fields.length() == 0) {
+                out.appendStr(f"codec__d.endStruct({deny}); return .{v.name} }}; ");
+            } else {
+                out.appendStr(f"let codec__r: Self = {namedDecode(v, defaults)}; ");
+                out.appendStr(f"codec__d.endStruct({deny}); return codec__r }}; ");
+            }
+        }
+        out.appendStr(f"return codec__d.noVariant(codec__w, {quoted(name)})");
+        return out.toString();
+    }
+    if (variants.length() == 0) {
+        out.appendStr(f"codec__d.beginVariant({quoted(name)}, []); ");
+    } else {
+        out.appendStr(
+            f"let codec__k = codec__d.beginVariant({quoted(name)}, {quotedList(names.toArray())}); "
+        );
+    }
+    var index = 0;
+    for (v in variants) {
+        out.appendStr(f"if (codec__k == {index}) {{ ");
+        let count = v.fields.length();
+        if (count == 0) {
+            out.appendStr(f"codec__d.endVariant(); return .{v.name} }}; ");
+        } else if (!v.named) {
+            let parts = List<string>.new();
+            var k = 0;
+            while (k < count) {
+                parts.push(if (count == 1) "codec__d.payload()" else "codec__d.element()");
+                k += 1;
+            }
+            if (count > 1) {
+                out.appendStr("codec__d.beginSeq(); ");
+            }
+            out.appendStr(f"let codec__r: Self = .{v.name}({parts.toArray().join(", ")}); ");
+            if (count > 1) {
+                out.appendStr("codec__d.endSeq(); ");
+            }
+            out.appendStr("codec__d.endVariant(); return codec__r }; ");
+        } else {
+            out.appendStr(f"codec__d.beginStruct({quoted(v.name)}, {wireNames(v.fields)}); ");
+            out.appendStr(f"let codec__r: Self = {namedDecode(v, defaults)}; ");
+            out.appendStr(f"codec__d.endStruct({deny}); codec__d.endVariant(); return codec__r }}; ");
+        }
+        index += 1;
+    }
+    out.appendStr(f"return codec__d.noVariant(\"\", {quoted(name)})");
+    return out.toString();
+}
+
+/// `stmts` with each placeholder of a default replaced by the default: a text's `let`s of an initializer, in its
+/// `if`s too, are all that hold one.
+fn fillDefaults(stmts: Stmt[], defaults: List<Expr>): Stmt[] {
+    let out = List<Stmt>.new();
+    for (s in stmts) {
+        out.push(
+            match (s) {
+                .Let(isVar, name, ty, value, at) => Stmt.Let(
+                    isVar,
+                    name,
+                    ty,
+                    defaulted(value, defaults),
+                    at
+                ),
+                .If(c, then, other, at) => Stmt.If(
+                    c,
+                    then with { stmts = fillDefaults(then.stmts, defaults) },
+                    other,
+                    at
+                ),
+                _ => s,
+            }
+        );
+    }
+    return out.toArray();
+}
+
+fn defaulted(value: ?Expr, defaults: List<Expr>): ?Expr {
+    if (let v = value) {
+        return match (v) {
+            .StructInit(name, args, inits, at) => Expr.StructInit(
+                name,
+                args,
+                filled(inits, defaults),
+                at
+            ),
+            .VariantInit(of, name, inits, at) => Expr.VariantInit(
+                of,
+                name,
+                filled(inits, defaults),
+                at
+            ),
+            _ => v,
+        };
+    }
+    return null;
+}
+
+fn filled(inits: FieldInit[], defaults: List<Expr>): FieldInit[] {
+    let out = List<FieldInit>.new();
+    for (i in inits) {
+        match (i.value) {
+            .If(c, then, other, at) => {
+                var chosen = other.value;
+                if (let .Name(name, _) = other.value) {
+                    var k = 0;
+                    while (k < defaults.length()) {
+                        if (name == f"{defaultName}{k}") {
+                            chosen = defaults[k];
+                        }
+                        k += 1;
+                    }
+                }
+                out.push(i with { value = Expr.If(c, then, boxExpr(chosen), at) });
+            }
+            _ => out.push(i),
+        }
+    }
+    return out.toArray();
+}
+
+fn boxExpr(e: Expr): Box<Expr> {
+    return Box<Expr> { value = e };
+}

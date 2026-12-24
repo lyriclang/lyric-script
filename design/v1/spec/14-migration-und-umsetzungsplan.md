@@ -4024,6 +4024,17 @@ hat keines, `https` ist ein Fehler, der auf die Option `transport` verweist; wie
 `Style`, die Steuerfolgen, `TermDecoder` und `TermSession` wie Lyric 5; die Folgen und der Dekoder in Script, Natives nur für
 Terminal-Frage, Größe, rohen Modus und Eingabe. Jedes Ende des Laufs stellt das Terminal wieder her.
 
+**S10g ✔ (2026-12-24).** `std/net/http.lyrs`, Regel 51, 13 Fälle, 21 Tests; gegen Pythons `http.server` und `http.client` und gegen
+`curl` in beide Richtungen geprüft. Offen: Ein Handler, der den Rumpf der Anfrage zurückströmt, verklemmt sich ab rund 1 MB
+mit einem Client, der erst ganz sendet und dann liest (auch dem eigenen), bis die Fristen greifen; der Server begrenzt die
+Zahl der Verbindungen nicht. `json()` gibt ein `Json`; typisiert liest S10e daraus mit `json.decode<T>(r.json())`.
+
+**Zuschnitt S10i (2026-12-24): Der Compiler auf eigenem Stack (P4).** Gefunden bei S10g: Ein Struct mit neun Feldern, eine
+Summe von 60 Gliedern in einer generischen Funktion oder 60 Klammern bringen einen Host zum Absturz, der aus einem Task
+lädt; 200 Glieder oder 200 verkettete Aufrufe auch die Kommandozeile. Der Compiler läuft künftig auf einem Task mit
+eigenem, großem Stack, und jede Form, die ohne Schachtelung in die Tiefe wächst, hat eine Grenze mit Diagnose. Dazu
+nennt eine Verklemmung die gescheiterten Tasks, auf die niemand wartete.
+
 **Noch in S10 zu entscheiden:** was P63 (Systemangaben wie `uname`, Last, CPU-Zeit eines Kindes), P64 (Kurzformen von
 `Command`) und P67 (`Result<T, E>`) auf S10 gelegt haben und kein Slice nennt.
 

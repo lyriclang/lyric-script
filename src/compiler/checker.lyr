@@ -455,6 +455,9 @@ enum FnState :: [Equatable] {
     Done,
 }
 
+/// The most generic types one inside another a copy's type argument may be (`LYS-SEM0197`).
+let maxCopyNesting: int = 16;
+
 /// The interfaces the compiler synthesizes beside `Equatable` — `Clone`, `Default` — and the
 /// functions it made for them, by "clone:" or "default:" and the type (S7c6c1): one field of the
 /// checker, whose Debug form Lyric 5 nests a level deeper for each field it has.
@@ -505,6 +508,8 @@ class Checker {
     var showAt: int = -1,
     // the interface methods' slots given so far
     var slotCount: int = 0,
+    // the slots of the members generic of their own: no table answers a call of one (P72)
+    var genericSlots: Set<int> = Set<int>.new(),
     // `Any`'s entry, and `Identity`'s
     var anyIndex: int = -1,
     var identityIndex: int = -1,
@@ -641,6 +646,8 @@ class Checker {
     // while a copy is made: where each type parameter's descriptor comes from at run time, null
     // where the copy knows its argument (S3i)
     var specDescs: (?TExpr)[] = [],
+    // whether the compiler has refused a copy (`LYS-SEM0197`)
+    var copiesRefused: bool = false,
     // the slot of every type's Debug form, once something prints through a table (S3i); while
     // the tables are filled, a type without a form gets a placeholder, not an error
     var debugSlot: int = -1,
@@ -728,6 +735,7 @@ class Checker {
             globals = this.globals.toArray(),
             main = this.mainIndex,
             slots = this.slotCount,
+            genericSlots = this.genericSlots,
             debugSlot = this.debugSlot,
             fnDebug = this.fnDebug,
             textSlot = this.synth.textSlot,
@@ -2393,6 +2401,8 @@ class Checker {
                 .Stmt(_) => { }
             }
         }
+        // those with a generic member, their own or a parent's (P72)
+        let generic = Set<int>.new();
         var di = 0;
         for (i in decls) {
             this.mod = files[di];
@@ -2458,10 +2468,38 @@ class Checker {
                     info.onlyWhy = if (m.isStatic) f"its member '{m.name}' is static"
                         else f"its member '{m.name}' names 'Self' beyond the receiver";
                 }
+                // a default body calls a generic member on `this`, which only a copy for the
+                // conformer can resolve: the interface is generic over `Self` (P72)
+                if (m.typeParams.length() > 0) {
+                    info.selfParam = true;
+                    generic.insert(index);
+                }
                 if (m.typeParams.length() > 0 && !info.hardOnly) {
                     info.hardOnly = true;
                     info.constraintOnly = true;
                     info.onlyWhy = f"its member '{m.name}' is generic";
+                }
+            }
+        }
+        // a child's default body reaches a parent's generic member too (P72)
+        var grown = true;
+        while (grown) {
+            grown = false;
+            var gk = 0;
+            for (i in decls) {
+                this.mod = files[gk];
+                gk += 1;
+                let index = this.typeIndex.get(this.q(i.name));
+                if (index == null || generic.contains(index)) {
+                    continue;
+                }
+                for (p in i.parents) {
+                    let pi = this.typeIndex.get(this.q(p.name));
+                    if (pi != null && generic.contains(pi)) {
+                        generic.insert(index);
+                        this.types[index].selfParam = true;
+                        grown = true;
+                    }
                 }
             }
         }
@@ -3133,6 +3171,9 @@ class Checker {
             }
             info.methods.insert(m.name, fi);
             info.slotOf.insert(m.name, this.slotCount);
+            if (m.typeParams.length() > 0) {
+                this.genericSlots.insert(this.slotCount);
+            }
             this.slotCount += 1;
             names.push(m.name);
         }
@@ -3269,15 +3310,27 @@ class Checker {
         let out = List<TypeParamInfo>.new();
         // its parents over `Self` too, and what they fix (S7f1a)
         let cs = List<int>.new();
-        cs.push(index);
-        for (x in this.impliedAt([index], Ty.Param(0))) {
+        // a generic interface at its parameters as they stand after `Self`, one further on: the
+        // template itself would read them as the ones before them (P72)
+        var own = index;
+        if (params.length() > 0) {
+            let args = List<Ty>.new();
+            var j = 0;
+            while (j < params.length()) {
+                args.push(Ty.Param(j + 1));
+                j += 1;
+            }
+            own = this.typeInstance(index, args.toArray());
+        }
+        cs.push(own);
+        for (x in this.impliedAt([own], Ty.Param(0))) {
             cs.push(x);
         }
         out.push(
             TypeParamInfo {
                 name = "Self",
                 constraints = cs.toArray(),
-                fixed = this.impliedFixedAt([index], Ty.Param(0)),
+                fixed = this.impliedFixedAt([own], Ty.Param(0)),
             }
         );
         for (p in params) {
@@ -4598,6 +4651,7 @@ class Checker {
                 this.synth.hashableIx,
                 "hash",
                 this.slotIn(this.synth.hashableIx, "hash"),
+                [],
                 [receiver, h],
                 Ty.Void
             );
@@ -4762,6 +4816,7 @@ class Checker {
                 this.synth.cloneIx,
                 "clone",
                 this.slotIn(this.synth.cloneIx, "clone"),
+                [],
                 [receiver],
                 t
             );
@@ -6269,6 +6324,9 @@ class Checker {
         let s = this.slotCount;
         this.slotCount += 1;
         info.slotOf.insert(name, s);
+        if (this.genericSlots.contains(template.slotOf.get(name) ?? -1)) {
+            this.genericSlots.insert(s);
+        }
         return s;
     }
 
@@ -8508,6 +8566,7 @@ class Checker {
             globals = [],
             main = -1,
             slots = 0,
+            genericSlots = Set<int>.new(),
             modPaths = this.modNames,
         };
         return sigOf(Ty.Named(i), p, []);
@@ -8581,6 +8640,50 @@ class Checker {
         };
     }
 
+    /// Whether `t` holds more than `room` generic types, lists and the like one inside another.
+    mut fn nestsBeyond(t: Ty, room: int): bool {
+        let parts = List<Ty>.new();
+        match (t) {
+            .Named(i) => {
+                if (this.types[i].template >= 0) {
+                    for (x in this.types[i].args) {
+                        parts.push(x);
+                    }
+                }
+            }
+            .Optional(inner) => parts.push(inner.value),
+            .List(inner) => parts.push(inner.value),
+            .Map(k, v) => {
+                parts.push(k.value);
+                parts.push(v.value);
+            }
+            .Tuple(tt) => {
+                for (x in tt.elements) {
+                    parts.push(x);
+                }
+            }
+            .Fn(ft) => {
+                for (x in ft.params) {
+                    parts.push(x);
+                }
+                parts.push(ft.result.value);
+            }
+            _ => { }
+        }
+        if (parts.length() == 0) {
+            return false;
+        }
+        if (room == 0) {
+            return true;
+        }
+        for (x in parts) {
+            if (this.nestsBeyond(x, room - 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The copy of generic (or lambda template) `fi` for type arguments `args`.
     mut fn instanceOf(fi: int, args: Ty[]): int {
         let shaped = List<Ty>.new();
@@ -8605,16 +8708,25 @@ class Checker {
         if (known != null) {
             return known;
         }
-        if (this.instances.length() > 20000) {
-            this.error(
-                "LYS-SEM0197",
-                f"the program asks for more copies of generics than there may be",
-                Span { start = 0, end = 0, line = this.functions[fi].line, column = 1 }
-            );
+        let generic = this.functions[fi];
+        // a chain of copies each asking for the next grows its type arguments without end, and
+        // the compiler's own stack with them (P72): once one is refused, no further copy is made
+        var grown = false;
+        for (x in shaped) {
+            grown = grown || this.nestsBeyond(x, maxCopyNesting);
+        }
+        if (this.copiesRefused || grown || this.instances.length() > 20000) {
+            if (!this.copiesRefused) {
+                this.copiesRefused = true;
+                this.error(
+                    "LYS-SEM0197",
+                    f"the program asks for more copies of generics than there may be",
+                    Span { start = 0, end = 0, line = generic.line, column = 1 }
+                );
+            }
             return fi;
         }
         let a = shaped.toArray();
-        let generic = this.functions[fi];
         let index = this.functions.length();
         this.functions.push(
             FnInfo {
@@ -9197,6 +9309,7 @@ class Checker {
                 }
             }
             .CallIface(slot, xs, t) => {
+                this.tableCall(slot);
                 let all = this.specAll(xs, a);
                 let receiver = if (all.length() > 0) typeOf(all[0]) else Ty.Unknown;
                 TExpr.CallIface(this.slotOfValue(receiver, slot), all, this.subst(t, a))
@@ -9261,7 +9374,9 @@ class Checker {
                 if (src != null) {
                     // a shared copy: the function in the slot of the argument's descriptor — the
                     // slot of the instance the copy's arguments make (S7c5d1)
-                    return TExpr.CallStaticD(this.slotAt(ii, member, a, slot), boxE(src), all, rt);
+                    let at = this.slotAt(ii, member, a, slot);
+                    this.tableCall(at);
+                    return TExpr.CallStaticD(at, boxE(src), all, rt);
                 }
                 let concrete = if (k < a.length()) a[k] else Ty.Unknown;
                 let entry = this.entryOf(concrete);
@@ -9373,8 +9488,19 @@ class Checker {
                 }
                 TExpr.Closure(this.descThunk(inst, hidden.length(), ft), caps.toArray(), ft)
             }
-            .CallBound(bt, ii, member, slot, xs, t) => {
+            .CallBound(bt, ii, member, slot, own, xs, t) => {
                 let concrete = this.subst(bt, a);
+                if (own.length() > 0) {
+                    return this.genericMemberCall(
+                        concrete,
+                        this.constraintAt(ii, a),
+                        member,
+                        own,
+                        a,
+                        this.specAll(xs, a),
+                        this.subst(t, a)
+                    );
+                }
                 this.memberCallOn(
                     concrete,
                     this.constraintAt(ii, a),
@@ -9384,21 +9510,144 @@ class Checker {
                     this.subst(t, a)
                 )
             }
-            .CallConstraint(k, ii, member, slot, xs, t) => {
+            .CallConstraint(k, ii, member, slot, own, xs, t) => {
                 let all = this.specAll(xs, a);
                 let rt = this.subst(t, a);
                 let concrete = if (k < a.length()) a[k] else Ty.Unknown;
+                // a generic member has no slot a table could answer: always the type's own copy
+                if (own.length() > 0) {
+                    let at = this.constraintAt(ii, a);
+                    return this.genericMemberCall(concrete, at, member, own, a, all, rt);
+                }
                 // the slot of the instance the copy's arguments make (S7c5d1)
                 let at = this.slotAt(ii, member, a, slot);
                 // a shared copy: through the receiver's own table — not a member the compiler
                 // synthesizes, which no table holds, its copies exact (S7c6c1: `a.equals(b)` of
                 // `T :: [Equatable]` over a class was LYS-ICE0001 since S7c5a)
                 if (this.sharedShape(concrete) && !this.synthesizedMember(ii, member)) {
+                    this.tableCall(at);
                     return TExpr.CallIface(at, all, rt);
                 }
                 this.memberCallOn(concrete, this.constraintAt(ii, a), member, at, all, rt)
             }
         };
+    }
+
+    /// A call that goes through the table slot `slot`: of a member generic of its own the slot
+    /// holds no function, so one left here is the compiler's fault, said at compile time (P72).
+    mut fn tableCall(slot: int): void {
+        if (this.genericSlots.contains(slot)) {
+            let at = this.synth.copying;
+            this.error("LYS-ICE0001", "a generic member is left to a call through a table", at);
+        }
+    }
+
+    /// The arguments of the type parameters member `fi` declares itself, the last of `targs`:
+    /// those before them are the receiver's and the interface's (P72).
+    mut fn ownArgs(fi: int, targs: Ty[]): Ty[] {
+        let n = this.ownTypeParams(fi);
+        return sliceOf(targs, targs.length() - n, targs.length());
+    }
+
+    /// Member `member` of interface `ii`, generic of its own, called on a value of the concrete
+    /// type (P72): a copy of the type's own method, a blanket block's or the interface's
+    /// default, its own type parameters at `own`, written in the terms of the copy for `a`.
+    /// No table holds such a member, so a type still open here is the compiler's fault.
+    mut fn genericMemberCall(
+        concrete: Ty,
+        ii: int,
+        member: string,
+        own: Ty[],
+        a: Ty[],
+        all: TExpr[],
+        rt: Ty
+    ): TExpr {
+        let open = match (concrete) {
+            .Assoc(_, _, _) | .Param(_) | .Unknown => true,
+            .Named(i) => this.types[i].kind == .Interface,
+            _ => false,
+        };
+        if (!open) {
+            // the block a parameter of its conformance names, as `memberCallOn` asks first
+            let given = this.blanketGives(concrete, ii);
+            if (given >= 0 && this.types[given].openAt.length() > 0) {
+                if (let bfi = this.types[given].methods.get(member)) {
+                    if (let b = this.openBinds(given, concrete, ii)) {
+                        return this.genericCopyCall(bfi, b, own, a, all, rt);
+                    }
+                }
+            }
+            let entry = this.entryOf(concrete);
+            let mine = if (entry >= 0) this.memberFor(entry, ii, member) else null;
+            if (mine != null) {
+                // what stands before the method's own parameters: a list's element, or the
+                // arguments of a generic type's instance
+                var prefix: Ty[] = [];
+                if (this.functions[mine].typeParams.length() > this.ownTypeParams(mine)) {
+                    prefix = match (concrete) {
+                        .List(e) => [e.value],
+                        _ => this.types[entry].args,
+                    };
+                }
+                return this.genericCopyCall(mine, prefix, own, a, all, rt);
+            }
+            let e = this.blanketGives(concrete, ii);
+            if (e >= 0) {
+                let bfi = this.types[e].methods.get(member) ?? -1;
+                if (bfi >= 0) {
+                    if (let b = this.blanketBindsAt(e, concrete)) {
+                        return this.genericCopyCall(bfi, b, own, a, all, rt);
+                    }
+                }
+            }
+            if (let found = this.ifaceMember(ii, member)) {
+                let (fi, _) = found;
+                if (!this.functions[fi].abstract) {
+                    let prefix = this.bindsOf(fi, ii, concrete);
+                    return this.genericCopyCall(fi, prefix, own, a, all, rt);
+                }
+            }
+        }
+        let at = this.synth.copying;
+        this.error(
+            "LYS-ICE0001",
+            f"the generic member '{member}' is left to a call through a table",
+            at
+        );
+        return TExpr.Unknown;
+    }
+
+    /// The call of the copy of generic method `fi` whose type parameters are `prefix`, known,
+    /// and then `own`, in the terms of the copy for `a`; the descriptors the copy takes hidden
+    /// after the arguments, as `CallGeneric` passes them.
+    mut fn genericCopyCall(
+        fi: int,
+        prefix: Ty[],
+        own: Ty[],
+        a: Ty[],
+        all: TExpr[],
+        rt: Ty
+    ): TExpr {
+        let bound = List<Ty>.new();
+        for (x in prefix) {
+            bound.push(x);
+        }
+        for (x in own) {
+            bound.push(this.subst(x, a));
+        }
+        let b = bound.toArray();
+        let inst = this.instanceOf(fi, b);
+        let xs = List<TExpr>.new();
+        for (x in all) {
+            xs.push(x);
+        }
+        for (k in this.hiddenOf(fi, b)) {
+            xs.push(
+                if (k < prefix.length()) this.descExpr(prefix[k], [])
+                    else this.descExpr(own[k - prefix.length()], a)
+            );
+        }
+        return TExpr.Call(inst, xs.toArray(), rt);
     }
 
     /// Member `member` of interface `ii` called on a value of the concrete type: the type's own
@@ -9414,10 +9663,12 @@ class Checker {
     ): TExpr {
         match (concrete) {
             .Assoc(_, _, _) | .Param(_) => {
+                this.tableCall(slot);
                 return TExpr.CallIface(slot, all, rt);
             }
             .Named(i) => {
                 if (this.types[i].kind == .Interface) {
+                    this.tableCall(slot);
                     return TExpr.CallIface(slot, all, rt);
                 }
             }
@@ -13974,8 +14225,8 @@ class Checker {
             k += 1;
         }
         return match (ta) {
-            .Param(p) => TExpr.CallConstraint(p, ii, member, slot, all.toArray(), rt),
-            .Assoc(_, _, _) => TExpr.CallBound(ta, ii, member, slot, all.toArray(), rt),
+            .Param(p) => TExpr.CallConstraint(p, ii, member, slot, [], all.toArray(), rt),
+            .Assoc(_, _, _) => TExpr.CallBound(ta, ii, member, slot, [], all.toArray(), rt),
             _ => {
                 let entry = this.entryOf(ta);
                 let own = if (entry >= 0) this.memberFor(entry, ii, member) else null;
@@ -18200,7 +18451,7 @@ class Checker {
                     for (c in this.functions[g].typeParams[k].constraints) {
                         for (a in this.ancestry(c)) {
                             if (a == di) {
-                                return TExpr.CallConstraint(k, di, "show", slot, [v], Ty.Str);
+                                return TExpr.CallConstraint(k, di, "show", slot, [], [v], Ty.Str);
                             }
                         }
                     }
@@ -18210,7 +18461,7 @@ class Checker {
                 for (b in this.boundsOf(ai, an)) {
                     for (a in this.ancestry(b)) {
                         if (a == di) {
-                            return TExpr.CallBound(t, di, "show", slot, [v], Ty.Str);
+                            return TExpr.CallBound(t, di, "show", slot, [], [v], Ty.Str);
                         }
                     }
                 }
@@ -20246,12 +20497,13 @@ class Checker {
                         );
                         this.presetBinds = [];
                         return match (call) {
-                            .Call(_, all, rt) => TExpr.CallBound(t, b, method, slot, all, rt),
-                            .CallGeneric(_, _, all, rt) => TExpr.CallBound(
+                            .Call(_, all, rt) => TExpr.CallBound(t, b, method, slot, [], all, rt),
+                            .CallGeneric(_, targs, all, rt) => TExpr.CallBound(
                                 t,
                                 b,
                                 method,
                                 slot,
+                                this.ownArgs(fi, targs),
                                 all,
                                 rt
                             ),
@@ -20312,14 +20564,16 @@ class Checker {
                                     ii,
                                     method,
                                     slot,
+                                    [],
                                     all,
                                     rt
                                 ),
-                                .CallGeneric(_, _, all, rt) => TExpr.CallConstraint(
+                                .CallGeneric(_, targs, all, rt) => TExpr.CallConstraint(
                                     k,
                                     ii,
                                     method,
                                     slot,
+                                    this.ownArgs(fi, targs),
                                     all,
                                     rt
                                 ),
@@ -20889,19 +21143,19 @@ class Checker {
         let call = this.callAmong(method, [fi], recv, rest.toArray(), at);
         this.presetBinds = [];
         let parts = match (call) {
-            .Call(_, all, rt) => (all, rt),
-            .CallGeneric(_, _, all, rt) => (all, rt),
+            .Call(_, all, rt) => (all, rt, List<Ty>.new().toArray()),
+            .CallGeneric(_, targs, all, rt) => (all, rt, this.ownArgs(fi, targs)),
             _ => {
                 return call;
             }
         };
-        let (all, rt) = parts;
+        let (all, rt, own) = parts;
         return match (t) {
             // a type parameter: through the constraint, in each copy the argument's own
-            .Param(pk) => TExpr.CallConstraint(pk, ii, method, slot, all, rt),
+            .Param(pk) => TExpr.CallConstraint(pk, ii, method, slot, own, all, rt),
             .Named(i) => if (this.types[i].kind == .Interface) TExpr.CallIface(slot, all, rt)
-                else TExpr.CallBound(t, ii, method, slot, all, rt),
-            _ => TExpr.CallBound(t, ii, method, slot, all, rt),
+                else TExpr.CallBound(t, ii, method, slot, own, all, rt),
+            _ => TExpr.CallBound(t, ii, method, slot, own, all, rt),
         };
     }
 

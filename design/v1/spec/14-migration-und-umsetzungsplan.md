@@ -4045,6 +4045,16 @@ lädt; 200 Glieder oder 200 verkettete Aufrufe auch die Kommandozeile. Der Compi
 eigenem, großem Stack, und jede Form, die ohne Schachtelung in die Tiefe wächst, hat eine Grenze mit Diagnose. Dazu
 nennt eine Verklemmung die gescheiterten Tasks, auf die niemand wartete.
 
+**S10i ✔ (2026-12-24).** `src/stack.lyr`: Einlesen, Prüfen und Absenken laufen auf einem Task mit 512 MiB reserviertem Stack; belegt
+wird nur, was ein Programm berührt. Grenzen: 128 Ebenen Schachtelung (Lyric 5s Untergrenze) und 2000 Glieder je Kette,
+beide `LYS-PAR0045` mit Stelle; die Spec verlangt mindestens 128 und 1000. Zwei flache Formen, die später tief wurden
+(f-Strings mit vielen Löchern, Muster mit vielen `|`), werden in Hälften verbunden. Eine Verklemmung zeigt höchstens drei
+gescheiterte Tasks, auf die niemand wartete. Offen: einige sehr lange Programme übersetzen langsam (P74).
+
+**S10h, geändert (2026-12-24).** Der Dekoder entsteht in Script, weil der von Lyric 5 bei einer Folge mit zu vielen Ziffern
+panisch endet; Bytes, roher Modus und Größe kommen über die Symbole der Laufzeit. Wartezeiten sind `Duration`, ein
+Abbruch wirft `Cancelled`, und eine abgelaufene Wartezeit verliert kein Byte.
+
 **Noch in S10 zu entscheiden:** was P63 (Systemangaben wie `uname`, Last, CPU-Zeit eines Kindes), P64 (Kurzformen von
 `Command`) und P67 (`Result<T, E>`) auf S10 gelegt haben und kein Slice nennt.
 

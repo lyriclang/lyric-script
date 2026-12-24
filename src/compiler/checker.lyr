@@ -9396,6 +9396,22 @@ class Checker {
         };
     }
 
+    /// Whether a copy takes the descriptor of its type argument `t`: one it shares, and one built
+    /// of `Any` — `T[]`, `?T`, `(T, int)`, `fn(T) -> T` of a shared copy's `T` are `Any[]`,
+    /// `?Any` and so on to the copy, and only the descriptor says what they were written as.
+    mut fn takesDesc(t: Ty): bool {
+        return this.sharedShape(t) || this.mentionsAny(t);
+    }
+
+    /// Whether the copy being made reads the value of type parameter `k`, for `a`, through the
+    /// table of its own descriptor: it shares it. (A `T` that is `Any[]` has a descriptor of its
+    /// own type only, and its values no table.)
+    mut fn throughTable(k: int, a: Ty[]): bool {
+        return k < this.specDescs.length()
+            && this.specDescs[k] != null
+            && (k >= a.length() || this.sharedShape(a[k]));
+    }
+
     /// Whether `t` holds more than `room` generic types, lists and the like one inside another.
     mut fn nestsBeyond(t: Ty, room: int): bool {
         let parts = List<Ty>.new();
@@ -9532,13 +9548,13 @@ class Checker {
         for (x in args) {
             if (generic.templateOf >= 0) {
                 // a lambda's copy: the descriptor among its captures, after its own
-                if (x == anyTy) {
+                if (this.mentionsAny(x)) {
                     sources.push(TExpr.Captured(caps.length(), anyTy));
                     caps.push(CaptureInfo { ty = anyTy, isCell = false });
                 } else {
                     sources.push(null);
                 }
-            } else if (!this.sharedShape(x) || this.copyExact || this.assocConstrained(fi, k)) {
+            } else if (!this.takesDesc(x) || this.copyExact || this.assocConstrained(fi, k)) {
                 sources.push(null);
             } else if (fromThis && this.fromThisAt(fi, k)) {
                 let own = TExpr.DescOfValue(boxE(TExpr.Local(0, anyTy)), anyTy);
@@ -9600,7 +9616,7 @@ class Checker {
         let fromThis = this.descsFromThis(fi);
         var k = 0;
         for (x in bound) {
-            if (this.sharedShape(x)
+            if (this.takesDesc(x)
                 && !this.assocConstrained(fi, k)
                 && !(fromThis && this.fromThisAt(fi, k))) {
                 out.push(k);
@@ -9737,7 +9753,9 @@ class Checker {
     mut fn descExpr(t: Ty, a: Ty[]): TExpr {
         let anyTy = Ty.Named(this.anyIndex);
         if (!this.dynamic(t)) {
-            return TExpr.DescOfType(this.subst(t, a), anyTy);
+            let at = this.subst(t, a);
+            this.listEntries(at);
+            return TExpr.DescOfType(at, anyTy);
         }
         let parts = List<TExpr>.new();
         match (t) {
@@ -9753,10 +9771,12 @@ class Checker {
                 }
             }
             .Optional(inner) => parts.push(this.descExpr(inner.value, a)),
-            // a list's: its entry's box at the element's descriptor (S7c4c3b)
+            // a list's: its entry's box at the element's descriptor (S7c4c3b) — `List<Any>`'s,
+            // however deep the lists go
             .List(inner) => {
-                this.entryOf(Ty.List(boxTy(Ty.Named(this.anyIndex))));
-                parts.push(this.descExpr(inner.value, a));
+                let any = Ty.List(boxTy(Ty.Named(this.anyIndex)));
+                this.entryOf(any);
+                return TExpr.InstDesc(any, [this.descExpr(inner.value, a)], anyTy);
             }
             .Tuple(tt) => {
                 for (x in tt.elements) {
@@ -9772,6 +9792,37 @@ class Checker {
             _ => { }
         }
         return TExpr.InstDesc(this.subst(t, a), parts.toArray(), anyTy);
+    }
+
+    /// The entry of each list type in `t`: a list's descriptor is its box's, which a type named
+    /// only by a descriptor has not yet.
+    mut fn listEntries(t: Ty): void {
+        match (t) {
+            .List(inner) => {
+                this.listEntries(inner.value);
+                if (!hasParam(t)) {
+                    this.entryOf(t);
+                }
+            }
+            .Optional(inner) => this.listEntries(inner.value),
+            .Tuple(tt) => {
+                for (x in tt.elements) {
+                    this.listEntries(x);
+                }
+            }
+            .Fn(ft) => {
+                for (x in ft.params) {
+                    this.listEntries(x);
+                }
+                this.listEntries(ft.result.value);
+            }
+            .Named(i) => {
+                for (x in this.types[i].args) {
+                    this.listEntries(x);
+                }
+            }
+            _ => { }
+        }
     }
 
     /// Type `ti` with the arguments in place: an instance's.
@@ -10039,9 +10090,9 @@ class Checker {
                     let anyTy = Ty.Named(this.anyIndex);
                     var k = 0;
                     for (x in a) {
-                        if (x == anyTy) {
+                        if (this.mentionsAny(x)) {
                             let src = if (k < this.specDescs.length()) this.specDescs[k] else null;
-                            caps.push(src ?? TExpr.DescOfType(anyTy, anyTy));
+                            caps.push(src ?? TExpr.DescOfType(x, anyTy));
                         }
                         k += 1;
                     }
@@ -10135,7 +10186,7 @@ class Checker {
                 let all = this.specAll(xs, a);
                 let rt = this.subst(t, a);
                 let src = if (k < this.specDescs.length()) this.specDescs[k] else null;
-                if (src != null) {
+                if (src != null && this.throughTable(k, a)) {
                     // a shared copy: the function in the slot of the argument's descriptor — the
                     // slot of the instance the copy's arguments make (S7c5d1)
                     let at = this.slotAt(ii, member, a, slot);
@@ -10189,8 +10240,7 @@ class Checker {
                     else this.textInCopy(v, t, debug)
             }
             .TextParam(x, k, t) => {
-                let src = if (k < this.specDescs.length()) this.specDescs[k] else null;
-                if (src != null || k >= a.length()) {
+                if (this.throughTable(k, a) || k >= a.length()) {
                     // a shared copy: the value's text through its table (S7e3; its Debug form
                     // before, a `Display` printed as no `Display`)
                     TExpr.CallIface(this.textSlotOf(), [this.specExpr(x.value, a)], t)
@@ -10199,14 +10249,13 @@ class Checker {
                 }
             }
             .DebugParam(x, k, t) => {
-                let src = if (k < this.specDescs.length()) this.specDescs[k] else null;
                 // an argument still open — an associated type of an instance only a signature
                 // names, `FlatMapIter<I, B, B.Iter>` (S7c6b) — has no form of its own here
                 let open = k < a.length() && match (a[k]) {
                     .Assoc(_, _, _) => true,
                     _ => false,
                 };
-                if (src != null || k >= a.length() || open) {
+                if (this.throughTable(k, a) || k >= a.length() || open) {
                     // a shared copy: the value's own form, through its table
                     TExpr.CallIface(this.debugSlotOf(), [this.specExpr(x.value, a)], t)
                 } else {

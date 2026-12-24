@@ -1,0 +1,692 @@
+// std.toml (S10c; 12 rule 49): TOML 1.0.0 read and written by a module of the standard library that
+// is
+// itself written in Script, each case run as a script.
+import std.string { StringBuilder };
+import std.test { assertEq, assertTrue };
+import std.time { Monotonic };
+import lyric_script.embed { vmOf };
+import lyric_script.loader { loadProgram };
+import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.value { Value };
+
+/// Runs the statements of `source` and its function `f`: what `f` gives, or what the panic says.
+fn outcomeOf(source: string): string {
+    let inst = ready(source);
+    return match (try! inst.call("f", [], Budget { })) {
+        .Ok(v) => if (v == Value.Int(0)) "0" else "another value",
+        .Panic(p) => f"{p.code}: {p.message}",
+        _ => "no value",
+    };
+}
+
+/// The helpers every script of this module has: `read` gives a document's `format`, `refused` the
+/// message of the error a document gives.
+let helpers: string = r"""
+    import std.test { assertEq }
+    import std.toml
+    import std.toml { Toml, TomlDate, TomlTime, TomlDatetime, TomlError, TomlFormatError }
+    fn read(text: string): Toml {
+        try {
+            return toml.parse(text)
+        } catch (e: TomlError) {
+            panic(f"{e.message()} in {text}")
+        }
+    }
+    fn refused(text: string): string {
+        try {
+            toml.parse(text)
+        } catch (e: TomlError) {
+            return e.message()
+        }
+        return "accepted"
+    }
+    fn written(t: Toml): string {
+        try {
+            return toml.format(t)
+        } catch (e: TomlFormatError) {
+            return e.message()
+        }
+    }
+    fn same(text: string) {
+        let t = read(text)
+        assertEq(read(written(t)), t, text)
+    }
+    """;
+
+/// Runs the body of `fn f` after the helpers; every assertion in it holds.
+fn holds(body: string) {
+    assertEq(outcomeOf(helpers + "\nfn f(): int {\n" + body + "\nreturn 0\n}\n"), "0");
+}
+
+/// Each document is refused with its message.
+fn refuses(cases: (string, string)[]) {
+    let body = StringBuilder.new();
+    for ((document, message) in cases) {
+        body.appendStr("assertEq(refused(\"");
+        body.appendStr(document);
+        body.appendStr("\"), \"");
+        body.appendStr(message);
+        body.appendStr("\")\n");
+    }
+    holds(body.toString());
+}
+
+@Test
+fn everyFormOfAStringIsRead(): void {
+    holds(
+        r"""
+        let basic = "a = \"q\\\" b\\\\ \\b\\t\\n\\f\\r\""
+        assertEq(read(basic)["a"].string(), "q\" b\\ \u{8}\t\n\u{C}\r")
+        assertEq(read("a = \"\\u00e9\\U0001F600\"")["a"].string(), "é😀")
+        assertEq(read("a = 'C:\\x\\n'")["a"].string(), "C:\\x\\n")
+        assertEq(read("a = \"\"\"\none\ntwo\"\"\"")["a"].string(), "one\ntwo")
+        assertEq(read("a = \"\"\"\r\nx\r\ny\"\"\"")["a"].string(), "x\ny")
+        assertEq(read("a = \"\"\"\none \\\n\n    two\"\"\"")["a"].string(), "one two")
+        assertEq(read("a = \"\"\"x\\ \t\n  y\"\"\"")["a"].string(), "xy")
+        assertEq(read("a = \"\"\"a\"\"b\"\"\"")["a"].string(), "a\"\"b")
+        assertEq(read("a = \"\"\"\"\"two\"\"\"\"\"")["a"].string(), "\"\"two\"\"")
+        assertEq(read("a = '''\nraw\\n\n'''")["a"].string(), "raw\\n\n")
+        assertEq(read("a = '''''y'''''")["a"].string(), "''y''")
+        assertEq(read("a = \"\"\"\"\"\"")["a"].string(), "")
+        assertEq(read("a = \"tab\there\" # é \t comment")["a"].string(), "tab\there")
+        """
+    );
+}
+
+@Test
+fn integersInFourBasesAndTheLimitsOf64Bits(): void {
+    holds(
+        r"""
+        let bases = "a=+99\nb=1_000\nc=0xDEAD_beef\nd=0o755\ne=0b1101\n"
+        let t = read(bases + "f=0x00ff\ng=-17\nh=-0\ni=+0")
+        assertEq(t["a"].int(), 99)
+        assertEq(t["b"].int(), 1000)
+        assertEq(t["c"].int(), 3735928559)
+        assertEq(t["d"].int(), 493)
+        assertEq(t["e"].int(), 13)
+        assertEq(t["f"].int(), 255)
+        assertEq(t["g"].int(), -17)
+        assertEq(t["h"].int(), 0)
+        assertEq(t["i"].int(), 0)
+        let l = read("a=9223372036854775807\nb=-9223372036854775808\nc=0x7fffffffffffffff")
+        assertEq(l["a"].int(), 9223372036854775807)
+        assertEq(l["b"].int(), -9223372036854775807 - 1)
+        assertEq(l["c"].int(), 9223372036854775807)
+        """
+    );
+    refuses(
+        [
+            ("a=9223372036854775808", "an integer beyond the range of an int at 1:3"),
+            ("a=-9223372036854775809", "an integer beyond the range of an int at 1:3"),
+            ("a=0x8000000000000000", "an integer beyond the range of an int at 1:3"),
+        ]
+    );
+}
+
+@Test
+fn floatsAreReadAsWritten(): void {
+    holds(
+        r"""
+        let floats = "a=+1.0\nb=3.1415\nc=-0.01\nd=5e+22\ne=1e06\nf=-2E-2\n"
+        let t = read(floats + "g=6.626e-34\nh=224_617.445_991_228")
+        assertEq(t["a"].float(), 1.0)
+        assertEq(t["b"].float(), 3.1415)
+        assertEq(t["c"].float(), -0.01)
+        assertEq(t["d"].float(), 5e22)
+        assertEq(t["e"].float(), 1000000.0)
+        assertEq(t["f"].float(), -0.02)
+        assertEq(t["g"].float(), 6.626e-34)
+        assertEq(t["h"].float(), 224617.445991228)
+        assertEq(t["a"].int(), null)
+        let s = read("a=inf\nb=+inf\nc=-inf\nd=nan\ne=-nan\nf=+nan\ng=1e400\nh=-0.0")
+        assertEq(s["a"].float(), 1.0 / 0.0)
+        assertEq(s["b"].float(), 1.0 / 0.0)
+        assertEq(s["c"].float(), -1.0 / 0.0)
+        assertEq((s["d"].float() ?? 0.0).isNan(), true)
+        assertEq((s["e"].float() ?? 0.0).isNan(), true)
+        assertEq((s["f"].float() ?? 0.0).isNan(), true)
+        assertEq(s["g"].float(), 1.0 / 0.0)
+        assertEq((s["h"].float() ?? 1.0).show(), (-0.0).show())
+        assertEq(read("a=true\nb=false")["a"].bool(), true)
+        assertEq(read("a=true\nb=false")["b"].bool(), false)
+        """
+    );
+}
+
+@Test
+fn theFourFormsOfADateAndATime(): void {
+    holds(
+        r"""
+        fn text(v: string): string {
+            if (let d = read(f"a={v}")["a"].datetime()) {
+                return d.show()
+            }
+            return "no date-time"
+        }
+        assertEq(text("1979-05-27T07:32:00Z"), "1979-05-27T07:32:00Z")
+        assertEq(text("1979-05-27t00:32:00-07:00"), "1979-05-27T00:32:00-07:00")
+        assertEq(text("1979-05-27 00:32:00.999999+05:30"), "1979-05-27T00:32:00.999999+05:30")
+        assertEq(text("1979-05-27 07:32:00z"), "1979-05-27T07:32:00Z")
+        assertEq(text("1979-05-27T07:32:00-00:00"), "1979-05-27T07:32:00Z")
+        assertEq(text("1979-05-27T07:32:00+23:59"), "1979-05-27T07:32:00+23:59")
+        assertEq(text("1979-05-27T00:32:00.500"), "1979-05-27T00:32:00.5")
+        assertEq(text("1979-05-27T07:32:00.1234567899"), "1979-05-27T07:32:00.123456789")
+        assertEq(text("1979-05-27"), "1979-05-27")
+        assertEq(text("0000-01-01"), "0000-01-01")
+        assertEq(text("2000-02-29"), "2000-02-29")
+        assertEq(text("07:32:00"), "07:32:00")
+        assertEq(text("00:32:00.000001 # c"), "00:32:00.000001")
+        let t = read("a=1979-05-27T07:32:00.5-01:30")["a"].datetime()
+        let date = TomlDate { year = 1979, month = 5, day = 27 }
+        let time = TomlTime { hour = 7, minute = 32, second = 0, nano = 500000000 }
+        assertEq(t, TomlDatetime.Offset(date, time, -90))
+        assertEq(t == TomlDatetime.Local(date, time), false)
+        """
+    );
+    refuses(
+        [
+            ("a=1979-02-29", "there is no such date at 1:3"),
+            ("a=1900-02-29", "there is no such date at 1:3"),
+            ("a=1979-04-31", "there is no such date at 1:3"),
+            ("a=1979-13-01", "there is no such date at 1:3"),
+            ("a=1979-00-01", "there is no such date at 1:3"),
+            ("a=24:00:00", "there is no such time of day at 1:3"),
+            ("a=07:60:00", "there is no such time of day at 1:3"),
+            ("a=1979-05-27T23:59:60Z", "there is no such time of day at 1:14"),
+            ("a=1979-05-27T07:32:00+24:00", "there is no such offset at 1:22"),
+            ("a=1979-05-27T07:32:00+00:99", "there is no such offset at 1:22"),
+            ("a=07:32", "expected ':' at 1:8"),
+            ("a=07:32:00.", "expected a digit at 1:12"),
+            ("a=1979-5-27", "expected a digit at 1:9"),
+            ("a=1979-05-27T", "expected the end of the line at 1:13"),
+            ("a=07:32:00Z", "expected the end of the line at 1:11"),
+        ]
+    );
+}
+
+@Test
+fn arraysAndInlineTablesAreRead(): void {
+    holds(
+        r"""
+        let t = read("a=[ 1,\n 2, # c\n ]\nb=[[1,2],[\"a\"]]\nc=[1,\"a\",1.5,[],{}]\ne=[\n]")
+        assertEq(t["a"], [1, 2])
+        assertEq(t["b"], [[1, 2], ["a"]])
+        assertEq(t["c"], [1, "a", 1.5, [], [:]])
+        assertEq(t["e"], [])
+        let i = read("a={x=1,y.z=2,\"q r\"=3}\nb={}\nc={ d = { e = [ {f=1} ] } }\nd={a=[\n1,\n]}")
+        assertEq(i["a"], ["x": 1, "y": ["z": 2], "q r": 3])
+        assertEq(i["b"], [:])
+        assertEq(i["c"]["d"]["e"][0]["f"].int(), 1)
+        assertEq(i["d"]["a"], [1])
+        """
+    );
+}
+
+@Test
+fn keysHeadersAndArraysOfTables(): void {
+    holds(
+        r"""
+        let d = read("a.b.c=1\na.b.d=2\n a . \"e f\" = 3\n3.14=\"pi\"\n-=1\n_=2\n\"\"=3\n'q\"'=4")
+        assertEq(d["a"], ["b": ["c": 1, "d": 2], "e f": 3])
+        assertEq(d["3"]["14"].string(), "pi")
+        assertEq(d["-"].int(), 1)
+        assertEq(d["_"].int(), 2)
+        assertEq(d[""].int(), 3)
+        assertEq(d["q\""].int(), 4)
+        let t = read("[a]\nx=1\n[a.b]\n[ c . \"d.e\" ]\ny=2\n[c]\nz=3")
+        assertEq(t["a"], ["x": 1, "b": [:]])
+        assertEq(t["c"], ["d.e": ["y": 2], "z": 3])
+        let f = read("[[f]]\nn=1\n[f.g]\nh=1\n[[f.i]]\n[[f]]\nn=2\n[f.g]\n[[f.i]]\nz=1\n[[ f.i ]]")
+        let one: Toml = ["n": 1, "g": ["h": 1], "i": [[:]]]
+        let two: Toml = ["n": 2, "g": [:], "i": [["z": 1], [:]]]
+        assertEq(f["f"], [one, two])
+        assertEq(read("[x.y.z.w]\n[x]\nv=1")["x"], ["y": ["z": ["w": [:]]], "v": 1])
+        assertEq(read("a.b.x=1\n[a.c]\n[a.b.d]")["a"], ["b": ["x": 1, "d": [:]], "c": [:]])
+        assertEq(read("[a.b.c]\n[a]\nb.x=1")["a"], ["b": ["c": [:], "x": 1]])
+        var order = ""
+        for ((k, _) in read("z=1\na=2\nm=3").table() ?? Map<string, Toml>.new()) {
+            order += k
+        }
+        assertEq(order, "zam")
+        assertEq(read(""), [:])
+        assertEq(read("\n # only a comment\r\n\t\n"), [:])
+        """
+    );
+}
+
+@Test
+fn aTableIsNotExtendedOnceItIsWrittenInline(): void {
+    refuses(
+        [
+            ("a = {}\\n[a.b]", "the key a holds a value, not a table at 2:1"),
+            ("a = { b = {} }\\n[a.b.c]", "the key a holds a value, not a table at 2:1"),
+            ("a = { b = 1 }\\n[[a.c]]", "the key a holds a value, not a table at 2:1"),
+            (
+                "[p]\\ntype = { name = \\\"Nail\\\" }\\n[p.type.x]\\ny = 1",
+                "the key type holds a value, not a table at 3:1"
+            ),
+            ("[[p]]\\nq = {}\\n[p.q.r]", "the key q holds a value, not a table at 3:1"),
+            ("a = {}\\na.b = 1", "a dotted key cannot add to the value of a at 2:1"),
+            ("a={b={c=1},b.d=2}", "a dotted key cannot add to the value of b at 1:12"),
+            (
+                "[product]\\ntype = { name = \\\"Nail\\\" }\\ntype.edible = false",
+                "a dotted key cannot add to the value of type at 3:1"
+            ),
+            (
+                "[product]\\ntype.name = \\\"Nail\\\"\\ntype = { edible = false }",
+                "the key type is defined twice at 3:1"
+            ),
+        ]
+    );
+}
+
+@Test
+fn aTableIsDefinedOnce(): void {
+    refuses(
+        [
+            (
+                "[\\\"a.b\\\"]\\n[a.b.c]\\n[\\\"a.b\\\"]",
+                "the table \\\"a.b\\\" is defined twice at 3:1"
+            ),
+            (
+                "\\\"a.b\\\" = {}\\n[a.b]\\n[\\\"a.b\\\".c]",
+                "the key \\\"a.b\\\" holds a value, not a table at 3:1"
+            ),
+            ("[a.b.c]\\n[a]\\nb.x = 1\\n[a.b]", "the table b is defined twice at 4:1"),
+            ("a=1\\na=2", "the key a is defined twice at 2:1"),
+            ("a=1\\n\\\"a\\\"=2", "the key a is defined twice at 2:1"),
+            ("a={x=1,x=2}", "the key x is defined twice at 1:8"),
+            ("[a]\\n[a]", "the table a is defined twice at 2:1"),
+            ("a=1\\n[a]", "the key a holds a value, not a table at 2:1"),
+            ("[a.b]\\n[a]\\nb=1", "the key b is defined twice at 3:1"),
+            ("a.b.c = 1\\n[a.b]", "the table b is defined twice at 2:1"),
+            (
+                "[a.b.c]\\nx=1\\n[a]\\nb.c.t = 2",
+                "a dotted key cannot add to the table c of a header at 4:1"
+            ),
+            ("[a]\\n[[a]]", "a is a table, not an array of tables at 2:1"),
+            ("[[a]]\\n[a]", "a is an array of tables, not a table at 2:1"),
+            ("a = []\\n[[a]]", "the key a holds a value, not a table at 2:1"),
+            ("a = [{}]\\n[a.b]", "the key a holds a value, not a table at 2:1"),
+            ("[[a]]\\n[a.b]\\n[a.b]", "the table b is defined twice at 3:1"),
+            ("[[a.b]]\\n[a]\\nb.c=1", "a dotted key cannot add to the array of tables b at 3:1"),
+            ("a=[{}]\\na.b=1", "a dotted key cannot add to the value of a at 2:1"),
+        ]
+    );
+}
+
+@Test
+fn controlCharactersAndBadEscapesAreRefused(): void {
+    holds(
+        r"""
+        for (c in ['\u{0}', '\u{1}', '\u{8}', '\u{B}', '\u{C}', '\u{1F}', '\u{7F}', '\r']) {
+            assertEq(refused(f"a = \"x{c}y\""), "a control character in a string at 1:7")
+            assertEq(refused(f"a = 'x{c}y'"), "a control character in a string at 1:7")
+            assertEq(refused(f"a = \"\"\"x{c}y\"\"\""), "a control character in a string at 1:9")
+            assertEq(refused(f"a = '''x{c}y'''"), "a control character in a string at 1:9")
+            assertEq(refused(f"# x{c}y"), "a control character in a comment at 1:4")
+        }
+        """
+    );
+    refuses(
+        [
+            ("a=\\\"x\\ny\\\"", "an unterminated string at 1:3"),
+            ("a='x\\r\\ny'", "an unterminated string at 1:3"),
+            ("a=\\\"x", "an unterminated string at 1:3"),
+            ("a=\\\"\\\"\\\"x", "an unterminated string at 1:3"),
+            ("a=\\\"\\\\x41\\\"", "an unknown escape at 1:5"),
+            ("a=\\\"\\\\e\\\"", "an unknown escape at 1:5"),
+            ("a=\\\"\\\\u12g4\\\"", "an incomplete unicode escape at 1:8"),
+            ("a=\\\"\\\\ud800\\\"", "an escape that is no character at 1:10"),
+            ("a=\\\"\\\\U00110000\\\"", "an escape that is no character at 1:14"),
+            (
+                "a=\\\"\\\"\\\"x\\\\ y\\\"\\\"\\\"",
+                "a backslash before white space must end its line at 1:9"
+            ),
+            (
+                "a=\\\"\\\"\\\"x\\\"\\\"\\\"\\\"\\\"\\\"",
+                "too many quotes at the end of a string at 1:13"
+            ),
+            ("\\\"\\\"\\\"a\\\"\\\"\\\" = 1", "expected '=' at 1:3"),
+        ]
+    );
+}
+
+@Test
+fn whatIsNoNumberOrNoLineIsRefused(): void {
+    refuses(
+        [
+            ("a=01", "a number with a leading zero at 1:3"),
+            ("a=03.14", "a number with a leading zero at 1:3"),
+            ("a=-0_1", "a number with a leading zero at 1:3"),
+            ("a=1.", "expected a digit at 1:5"),
+            ("a=.5", "expected a value at 1:3"),
+            ("a=1__0", "expected a digit at 1:5"),
+            ("a=1_", "expected a digit at 1:5"),
+            ("a=_1", "expected a value at 1:3"),
+            ("a=1e", "expected a digit at 1:5"),
+            ("a=0x", "expected a digit at 1:5"),
+            ("a=-0x1", "an integer with a prefix takes no sign at 1:3"),
+            ("a=0X1", "expected the end of the line at 1:4"),
+            ("a=Inf", "expected a value at 1:3"),
+            ("a=True", "expected a value at 1:3"),
+            ("a=truex", "expected the end of the line at 1:7"),
+            ("a=", "expected a value at 1:3"),
+            ("=1", "expected a key at 1:1"),
+            ("a b", "expected '=' at 1:3"),
+            ("é=1", "expected a key at 1:1"),
+            ("a=1 b=2", "expected the end of the line at 1:5"),
+            ("a=1\\rb=2", "expected the end of the line at 1:4"),
+            ("a=[1 2]", "expected ',' or ']' at 1:6"),
+            ("a=[1,,2]", "expected a value at 1:6"),
+            ("a=[1", "expected ',' or ']' at 1:5"),
+            ("a={x=1,}", "expected a key at 1:8"),
+            ("a={x=1,\\ny=2}", "expected a key at 1:8"),
+            ("a={x=1\\n}", "expected ',' or '}' at 1:7"),
+            ("[a", "expected ']' at 1:3"),
+            ("[]", "expected a key at 1:2"),
+            ("[[a] ]", "expected ']]' at 1:5"),
+            ("[ [a]]", "expected a key at 1:3"),
+            ("[a] b=1", "expected the end of the line at 1:5"),
+            ("\u{FEFF}a=1", "expected a key at 1:1"),
+            ("a=1\\n  é", "expected a key at 2:3"),
+            ("é='é' x", "expected a key at 1:1"),
+            ("a='é😀' x", "expected the end of the line at 1:8"),
+        ]
+    );
+}
+
+@Test
+fn aMissingKeyGivesNull(): void {
+    holds(
+        r"""
+        let data = read("[a]\nb = \"x\"\nl = [1]")
+        assertEq(data["a"]["b"].string(), "x")
+        assertEq(data["no"]["b"].string(), null)
+        assertEq(data["no"]["b"]["c"][3]["d"].int(), null)
+        assertEq(data["a"]["l"][1], Toml.Null)
+        assertEq(data["a"]["l"][-1], Toml.Null)
+        assertEq(data["a"]["b"]["c"], Toml.Null)
+        assertEq(data["a"][0], Toml.Null)
+        assertEq(data["a"]["l"][0].float(), 1.0)
+        assertEq(data["a"]["l"].array(), [1])
+        assertEq(data["a"].table() == null, false)
+        assertEq(data["a"]["l"].table(), null)
+        assertEq(data["a"]["b"].datetime(), null)
+        let n: Toml = null
+        assertEq(n, data["no"])
+        """
+    );
+}
+
+@Test
+fn valuesBecomeTomlByLiteralFromAndInto(): void {
+    holds(
+        r"""
+        let t: Toml = ["i": 1, "f": 2.5, "s": "x", "b": true, "a": [1, "two"], "t": ["k": false]]
+        let head = "i = 1\nf = 2.5\ns = \"x\"\nb = true\na = [1, \"two\"]\n"
+        assertEq(written(t), head + "\n[t]\nk = false\n")
+        let date = TomlDatetime.LocalDate(TomlDate { year = 2024, month = 2, day = 29 })
+        assertEq(Toml.from(1), Toml.Int(1))
+        assertEq(Toml.from(1.5), Toml.Float(1.5))
+        assertEq(Toml.from("s"), Toml.String("s"))
+        assertEq(Toml.from(false), Toml.Bool(false))
+        assertEq(Toml.from(date), Toml.Datetime(date))
+        assertEq(toml.of([1, 2]), [1, 2])
+        assertEq(toml.of(["b": [date], "a": []]), ["b": [Toml.Datetime(date)], "a": []])
+        let none: ?int = null
+        assertEq(toml.of(none), Toml.Null)
+        """
+    );
+}
+
+@Test
+fn formatWritesHeadersAndInlineValues(): void {
+    holds(
+        r"""
+        assertEq(written([:]), "")
+        assertEq(written(["b": ["c": ["d": 1]], "a": 2]), "a = 2\n\n[b.c]\nd = 1\n")
+        assertEq(written(["e": [:]]), "[e]\n")
+        assertEq(written(["p": [["n": 1], [:]], "q": 1]), "q = 1\n\n[[p]]\nn = 1\n\n[[p]]\n")
+        assertEq(written(["p": [["s": ["x": 1]]]]), "[[p]]\n\n[p.s]\nx = 1\n")
+        let mixed: Toml = ["m": [["n": 1], 2], "n": [[["x": 1]]], "o": []]
+        assertEq(written(mixed), "m = [{ n = 1 }, 2]\nn = [[{ x = 1 }]]\no = []\n")
+        assertEq(written(["m": [[:], 2]]), "m = [{}, 2]\n")
+        let odd: Toml = ["a b": ["é": 1, "": 2, "x.y": 3]]
+        assertEq(written(odd), "[\"a b\"]\n\"é\" = 1\n\"\" = 2\n\"x.y\" = 3\n")
+        let escapes: Toml = ["s": "q\" \\ \n\r\t\u{8}\u{C}\u{1}\u{7F}é"]
+        let text = "s = \"q\\\" \\\\ \\n\\r\\t\\b\\f\\u0001\\u007Fé\"\n"
+        assertEq(written(escapes), text)
+        let floats: Toml = [
+            "a": 1.0,
+            "b": Toml.Float(-0.0),
+            "c": Toml.Float(1.0 / 0.0),
+            "d": Toml.Float(-1.0 / 0.0),
+            "e": Toml.Float(0.0 / 0.0),
+        ]
+        assertEq(written(floats), "a = 1.0\nb = -0.0\nc = inf\nd = -inf\ne = nan\n")
+        """
+    );
+}
+
+@Test
+fn whatFormatWritesReadsBackAsItIs(): void {
+    holds(
+        r"""
+        same("a=[1,[2.5,\"x\",{}],[]]\nb={c={d=[{e=1}]}}")
+        let start = "[a.b]\nx=1\n[[a.c]]\n[a.c.d]\ny=\"\\u0000\\u001f\""
+        same(start + "\n[[a.c]]\nz=[[{q=1}]]\n[a]\nk=1979-05-27T07:32:00.000001-07:00")
+        same("\"a.b\".\"c d\"=1\n''=2\n[h]\n[[\"x]\".\"[y\"]]")
+        same("d=1979-05-27\nt=07:32:00\nl=1979-05-27T07:32:00\nz=1979-05-27T07:32:00Z")
+        var i = 0
+        var x = 1.0
+        while (i < 200) {
+            let t: Toml = ["x": Toml.Float(x), "y": Toml.Float(-1.0 / x)]
+            assertEq(read(written(t)), t)
+            x = x * 37.0 / 3.0
+            i += 1
+        }
+        for (v in [5e-324, 1.7976931348623157e308, 0.1, 1e16, 1e22, 123456789012345678.0]) {
+            let t: Toml = ["x": Toml.Float(v)]
+            assertEq(read(written(t)), t)
+        }
+        """
+    );
+}
+
+@Test
+fn formatRefusesWhatTomlCannotSay(): void {
+    holds(
+        r"""
+        assertEq(written(1), "a TOML document is a table")
+        assertEq(written([1]), "a TOML document is a table")
+        assertEq(written(null), "a TOML document is a table")
+        assertEq(written(["a": null]), "TOML has no null at a")
+        assertEq(written(["a": ["b c": [1, null]]]), "TOML has no null at a.\"b c\"[1]")
+        assertEq(written(["a": [["x": 1], null]]), "TOML has no null at a[1]")
+        assertEq(written(["a": [["x": null]]]), "TOML has no null at a[0].x")
+        let nothing = "a date or time that does not exist at d"
+        let date = TomlDatetime.LocalDate(TomlDate { year = 2023, month = 2, day = 29 })
+        assertEq(written(["d": Toml.Datetime(date)]), "a date or time that does not exist at d")
+        let noon = TomlTime { hour = 12, minute = 0, second = 0 }
+        let day = TomlDate { year = 2023, month = 1, day = 1 }
+        let offset = Toml.Datetime(TomlDatetime.Offset(day, noon, 1440))
+        assertEq(written(["d": offset]), nothing)
+        let leap = TomlTime { hour = 0, minute = 0, second = 60 }
+        let second = Toml.Datetime(TomlDatetime.LocalTime(leap))
+        assertEq(written(["d": second]), nothing)
+        let late = TomlDate { year = 10000, month = 1, day = 1 }
+        let far = Toml.Datetime(TomlDatetime.LocalDate(late))
+        assertEq(written(["d": far]), nothing)
+        """
+    );
+}
+
+@Test
+fn aValueThatHoldsItselfIsRefused(): void {
+    holds(
+        r"""
+        let list: Toml[] = []
+        list.push(Toml.Array(list))
+        let way = "nesting deeper than 256 at a[0][0][0][0][0][0][0]..."
+        assertEq(written(["a": Toml.Array(list)]), way)
+        list.push(Toml.Array(list))
+        assertEq(written(["a": Toml.Array(list)]).startsWith("nesting deeper than 256"), true)
+        let members = Map<string, Toml>.new()
+        members.insert("me", Toml.Table(members))
+        let own = "nesting deeper than 256 at me.me.me.me.me.me.me.me..."
+        assertEq(written(Toml.Table(members)), own)
+        let tables: Toml[] = []
+        let t = Map<string, Toml>.new()
+        t.insert("x", Toml.Array(tables))
+        tables.push(Toml.Table(t))
+        assertEq(written(Toml.Table(t)).startsWith("nesting deeper than 256"), true)
+        """
+    );
+}
+
+@Test
+fn nestingIsBoundedAt256AndWhatIsReadCanBeWritten(): void {
+    holds(
+        r"""
+        let brackets = "[" * 100000
+        assertEq(refused(f"a={brackets}"), "nesting deeper than 256 at 1:258")
+        let tables = "{a=" * 100000
+        assertEq(refused(f"a={tables}"), "nesting deeper than 256 at 1:768")
+        let dotted = "a." * 100000
+        assertEq(refused(f"{dotted}a=1"), "nesting deeper than 256 at 1:1")
+        assertEq(refused(f"[{dotted}a]"), "nesting deeper than 256 at 1:1")
+        assertEq(refused(f"[[{dotted}a]]"), "nesting deeper than 256 at 1:1")
+        assertEq(refused(f"a={{{dotted}a=1}}"), "nesting deeper than 256 at 1:4")
+        // the document's table is the first level: 255 more are read, 256 are not
+        same("a=" + "[" * 255 + "]" * 255)
+        assertEq(refused("a=" + "[" * 256 + "]" * 256) == "accepted", false)
+        same("a=" + "{a=" * 255 + "1" + "}" * 255)
+        assertEq(refused("a=" + "{a=" * 256 + "1" + "}" * 256) == "accepted", false)
+        same("a." * 255 + "a=1")
+        assertEq(refused("a." * 256 + "a=1") == "accepted", false)
+        same("[" + "a." * 254 + "a]")
+        assertEq(refused("[" + "a." * 255 + "a]") == "accepted", false)
+        same("[[" + "a." * 253 + "a]]")
+        assertEq(refused("[[" + "a." * 254 + "a]]") == "accepted", false)
+        // an array of tables is two levels on the way of a later header
+        same("[[a]]\n[a." + "b." * 251 + "b]")
+        assertEq(refused("[[a]]\n[a." + "b." * 253 + "b]") == "accepted", false)
+        """
+    );
+}
+
+/// An instance of `source`, its statements run without a limit.
+fn ready(source: string): Instance {
+    let inst = try! vmOf().load("t.lyrs", source);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn halted(r: CallResult): bool {
+    return match (r) {
+        .Suspended => true,
+        _ => false,
+    };
+}
+
+@Test
+fn aReadAndAWriteOutOfFuelHaltAndAResumeEndsThem(): void {
+    let inst = ready(
+        r"""
+        import std.toml
+        let text = "[[p]]\nname = \"x\"\nn = [1, 2, 3]\n" * 100
+        fn reads(): int = toml.parse(text)["p"][99]["n"][2].int() ?? 0
+        let tree = toml.parse(text)
+        fn writes(): int = toml.format(tree).length()
+        """
+    );
+    for ((name, expected) in [("reads", 3), ("writes", 3199)]) {
+        assertTrue(halted(try! inst.call(name, [], Budget { fuel = 500 })), name);
+        match (try! inst.resume(Budget { fuel = 10000000 })) {
+            .Ok(v) => assertEq(v, Value.Int(expected), name),
+            _ => assertTrue(false, name),
+        }
+    }
+}
+
+/// The less of two runs of `name`, in nanoseconds.
+fn timeOf(inst: Instance, name: string): int {
+    var best = -1;
+    var i = 0;
+    while (i < 2) {
+        let clock = Monotonic.now();
+        match (try! inst.call(name, [], Budget { })) {
+            .Ok(v) => assertTrue(v != Value.Int(0), name),
+            _ => assertTrue(false, name),
+        }
+        let took = clock.elapsed().nanos();
+        if (best < 0 || took < best) {
+            best = took;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+/// Twice the lines take at most two and a half times as long: the reader is linear in its text.
+@Test
+fn theReaderTakesNoMoreThanLinearTime(): void {
+    let inst = ready(
+        r"""
+        import std.toml
+        import std.toml { Toml }
+        fn lines(n: int, make: fn(int) -> string): string {
+            let out = StringBuilder.new()
+            var i = 0
+            while (i < n) {
+                out.appendStr(make(i))
+                i += 1
+            }
+            return out.toString()
+        }
+        let keys = lines(10000, (i) => f"k{i} = 1\n")
+        let keys2 = lines(20000, (i) => f"k{i} = 1\n")
+        let heads = lines(10000, (i) => f"[k{i}]\n")
+        let heads2 = lines(20000, (i) => f"[k{i}]\n")
+        fn size(text: string): int = (toml.parse(text).table() ?? Map<string, Toml>.new()).length()
+        fn a(): int = size(keys)
+        fn b(): int = size(keys2)
+        fn c(): int = size(heads)
+        fn d(): int = size(heads2)
+        """
+    );
+    for ((small, large) in [("a", "b"), ("c", "d")]) {
+        let one = timeOf(inst, small);
+        let two = timeOf(inst, large);
+        assertTrue(two * 2 <= one * 5, f"{large}: {two} ns after {one} ns");
+    }
+}
+
+@Test
+fn tomlNeedsNoImportOfTheClock(): void {
+    let l = loadProgram("nowhere/t.lyrs", "import std.toml\nprintln(toml.parse(\"a=07:32:00\"))\n");
+    assertEq(l.errors.length(), 0);
+    assertEq(l.names.contains("std.time"), false);
+}
+
+@Test
+fn jsonAndTomlStandInOneProgram(): void {
+    assertEq(
+        outcomeOf(
+            r"""
+            import std.test { assertEq }
+            import std.json
+            import std.toml
+            fn f(): int {
+                let j: json.Json = json.of([1, 2])
+                let t: toml.Toml = toml.of([1, 2])
+                assertEq(json.format(j), "[1,2]")
+                assertEq(toml.format(["a": t]), "a = [1, 2]\n")
+                return 0
+            }
+            """
+        ),
+        "0"
+    );
+}

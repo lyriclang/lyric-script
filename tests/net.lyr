@@ -1,0 +1,899 @@
+// std.net (S10f; 12 rule 50, 17 rule 6): TCP, UDP and names over the loopback address alone, port 0
+// and `localAddr()`; every call of the host has a deadline, so that a fault fails instead of hanging.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import std.time { Duration };
+import lyric_script.embed { LoadError, vmOf };
+import lyric_script.rights { allowed, netScopeOf };
+import lyric_script.vm.interp { Budget, CallResult, Instance, Step };
+import lyric_script.vm.value { Value };
+
+let head: string = "import std.net { IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket, resolve }\n";
+
+let local: string = "fn any(): SocketAddr = SocketAddr.parse(\"127.0.0.1:0\")\n";
+
+fn loaded(body: string, allow: string[] = ["net"]): Instance {
+    let inst = try! vmOf().load("t.lyrs", head + local + body, allow);
+    try! inst.init(Budget { deadline = Duration.ofSecs(60) });
+    return inst;
+}
+
+fn limit(): Budget {
+    return Budget { deadline = Duration.ofSecs(60) };
+}
+
+fn said(r: CallResult): string {
+    return match (r) {
+        .Ok(.Str(t)) => t,
+        .Ok(.Int(n)) => f"{n}",
+        .Ok(_) => "ok",
+        .Suspended => "suspended",
+        .Error(e) => f"error {e.typeName}: {e.message}",
+        .Panic(p) => f"panic {p.code}: {p.message}",
+        _ => "not ok",
+    };
+}
+
+fn run(inst: Instance, name: string, args: Value[] = []): string {
+    return said(try! inst.call(name, args, limit()));
+}
+
+// what the script `body`'s function `go` gives, run once
+fn went(body: string, allow: string[] = ["net"]): string {
+    let inst = loaded(body, allow);
+    let out = run(inst, "go");
+    inst.close();
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// TCP.
+// ---------------------------------------------------------------------------------------------
+
+let pair: string = """
+    fn pair(): (TcpStream, TcpStream) {
+        using let l = TcpListener.bind(any())
+        let c = TcpStream.connect(l.localAddr())
+        return (c, l.accept())
+    }
+    """;
+
+@Test
+fn aServerEchoesToAClientUntilItsEnd(): void {
+    let body = """
+        fn go(): string {
+            using let l = TcpListener.bind(any())
+            let server = spawn((): int => {
+                using let s = l.accept()
+                let got = s.readToString()
+                s.writeString("echo " + got)
+                return got.length()
+            })
+            using let c = TcpStream.connect(l.localAddr())
+            c.setNoDelay(true)
+            let ends = c.peerAddr() == l.localAddr()
+            c.writeString("hello")
+            c.shutdown(Shutdown.Write)
+            let back = c.readToString()
+            let after = c.read(Bytes.zeroed(4))
+            return f"{back}|{server.await()}|{after}|{ends}"
+        }
+        """;
+    assertEq(went(body), "echo hello|5|0|true");
+}
+
+@Test
+fn aLargeTransferReachesASlowReaderWhole(): void {
+    let body = """
+        fn go(): string {
+            using let l = TcpListener.bind(any())
+            let big = Bytes.zeroed(3000000)
+            for (k in 0..3000000) {
+                big[k] = k % 251
+            }
+            let sink = spawn((): string => {
+                using let s = l.accept()
+                let chunk = Bytes.zeroed(8192)
+                var total = 0
+                var sum = 0
+                var turns = 0
+                loop {
+                    let n = s.read(chunk)
+                    if (n == 0) {
+                        return f"{total} {sum}"
+                    }
+                    for (k in 0..n) {
+                        sum += chunk[k]
+                    }
+                    total += n
+                    turns += 1
+                    if (turns % 64 == 0) {
+                        sleep(Duration.ofMillis(1))
+                    }
+                }
+            })
+            let c = TcpStream.connect(l.localAddr())
+            c.writeAll(big)
+            c.close()
+            var expected = 0
+            for (k in 0..3000000) {
+                expected += k % 251
+            }
+            let got = sink.await()
+            return if (got == f"3000000 {expected}") "whole" else got
+        }
+        """;
+    assertEq(went(body), "whole");
+}
+
+@Test
+fn twoTasksThatWriteOneStreamBothGetThrough(): void {
+    let body = pair
+        + "\n"
+        + """
+        fn go(): int {
+            let (c, s) = pair()
+            let reader = spawn((): int => s.readToEnd().length())
+            let one = spawn((): void => c.writeAll(Bytes.zeroed(500000)))
+            let two = spawn((): void => c.writeAll(Bytes.zeroed(500000)))
+            one.await()
+            two.await()
+            c.close()
+            let n = reader.await()
+            s.close()
+            return n
+        }
+        """;
+    assertEq(went(body), "1000000");
+}
+
+@Test
+fn aConnectionNobodyTakesIsRefused(): void {
+    let body = """
+        fn go(): string {
+            let l = TcpListener.bind(any())
+            let addr = l.localAddr()
+            l.close()
+            try {
+                using let c = TcpStream.connect(addr)
+                return "connected"
+            } catch (e: IoError) {
+                return f"{e.kind == IoErrorKind.ConnectionRefused} {e.path == addr.show()}"
+            }
+        }
+        """;
+    assertEq(went(body), "true true");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cancel and close.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn aCancelEndsAWaitingAcceptAndRead(): void {
+    let body = pair
+        + "\n"
+        + """
+        fn go(): string {
+            using let l = TcpListener.bind(any())
+            let accepting = spawn((): int => {
+                using let s = l.accept()
+                return 1
+            })
+            sleep(Duration.ofMillis(5))
+            accepting.cancel()
+            var out = ""
+            try {
+                accepting.await()
+            } catch (e: Cancelled) {
+                out = "accept"
+            }
+            let (c, s) = pair()
+            let reading = spawn((): int => s.read(Bytes.zeroed(8)))
+            sleep(Duration.ofMillis(5))
+            reading.cancel()
+            try {
+                reading.await()
+            } catch (e: Cancelled) {
+                out += " read"
+            }
+            // the sockets serve the next calls as before
+            using let again = TcpStream.connect(l.localAddr())
+            using let taken = l.accept()
+            c.writeString("kept")
+            c.close()
+            out += " " + s.readToString()
+            s.close()
+            return out
+        }
+        """;
+    assertEq(went(body), "accept read kept");
+}
+
+@Test
+fn aCancelledReadLosesNoByte(): void {
+    // the byte arrives and the cancel comes, in every order a few turns give
+    let body = pair
+        + "\n"
+        + """
+        class Count {
+            var got: int = 0
+        }
+        fn go(): string {
+            let (c, s) = pair()
+            let count = Count { }
+            for (k in 0..60) {
+                let reading = spawn((): void => {
+                    let n = s.read(Bytes.zeroed(1))
+                    count.got += n
+                })
+                if (k % 2 == 0) {
+                    yieldNow()
+                }
+                c.writeString("x")
+                for (j in 0..(k % 7)) {
+                    yieldNow()
+                }
+                if (k % 11 == 0) {
+                    sleep(Duration.ofMillis(1))
+                }
+                reading.cancel()
+                try {
+                    reading.await()
+                } catch (e: Cancelled) {
+                }
+            }
+            c.close()
+            let rest = s.readToEnd().length()
+            s.close()
+            return f"{count.got + rest}"
+        }
+        """;
+    assertEq(went(body), "60");
+}
+
+@Test
+fn aCancelledAcceptLosesNoConnection(): void {
+    let body = """
+        class Count {
+            var got: int = 0
+        }
+        fn go(): string {
+            using let l = TcpListener.bind(any())
+            let count = Count { }
+            let clients: TcpStream[] = []
+            for (k in 0..30) {
+                let accepting = spawn((): void => {
+                    let s = l.accept()
+                    count.got += 1
+                    s.close()
+                })
+                if (k % 2 == 0) {
+                    yieldNow()
+                }
+                clients.push(TcpStream.connect(l.localAddr()))
+                for (j in 0..(k % 7)) {
+                    yieldNow()
+                }
+                accepting.cancel()
+                try {
+                    accepting.await()
+                } catch (e: Cancelled) {
+                }
+            }
+            // every connection nobody took is there to take
+            for (k in count.got..30) {
+                using let s = l.accept()
+            }
+            for (c in clients) {
+                c.close()
+            }
+            return "all"
+        }
+        """;
+    assertEq(went(body), "all");
+}
+
+@Test
+fn aCancelEndsAWaitingDatagramWhichStaysToBeReceived(): void {
+    let body = """
+        fn go(): string {
+            using let a = UdpSocket.bind(any())
+            using let b = UdpSocket.bind(any())
+            let waiting = spawn((): int => a.recvFrom(Bytes.zeroed(8)).0)
+            sleep(Duration.ofMillis(5))
+            waiting.cancel()
+            var out = ""
+            try {
+                waiting.await()
+            } catch (e: Cancelled) {
+                out = "cancelled "
+            }
+            b.sendTo(b"late", a.localAddr())
+            let into = Bytes.zeroed(8)
+            let (n, from) = a.recvFrom(into)
+            return out + string.fromUtf8(into[0..n]) + f" {from == b.localAddr()}"
+        }
+        """;
+    assertEq(went(body), "cancelled late true");
+}
+
+@Test
+fn aCloseEndsTheWaitOfAnotherTask(): void {
+    let body = pair
+        + "\n"
+        + """
+        fn ended(f: fn() -> void): string {
+            try {
+                f()
+                return "none"
+            } catch (e: IoError) {
+                return if (e.kind == IoErrorKind.Closed) "closed" else e.message()
+            } catch (e: Cancelled) {
+                return "cancelled"
+            }
+        }
+        fn go(): string {
+            let l = TcpListener.bind(any())
+            let (c, s) = pair()
+            let u = UdpSocket.bind(any())
+            let one = spawn((): string => ended(() => {
+                using let x = l.accept()
+            }))
+            let two = spawn((): string => ended(() => {
+                s.read(Bytes.zeroed(8))
+            }))
+            let three = spawn((): string => ended(() => {
+                u.recvFrom(Bytes.zeroed(8))
+            }))
+            // a write nobody takes the bytes of waits too
+            let four = spawn((): string => ended(() => c.writeAll(Bytes.zeroed(50000000))))
+            sleep(Duration.ofMillis(20))
+            l.close()
+            s.close()
+            u.close()
+            c.close()
+            return f"{one.await()} {two.await()} {three.await()} {four.await()}"
+        }
+        """;
+    assertEq(went(body), "closed closed closed closed");
+}
+
+@Test
+fn aClosedSocketSaysSoAndClosesTwice(): void {
+    let body = pair
+        + "\n"
+        + """
+        fn said(f: fn() -> void): string {
+            try {
+                f()
+                return "ok"
+            } catch (e: IoError) {
+                return if (e.kind == IoErrorKind.Closed) "closed" else e.message()
+            } catch (e: Cancelled) {
+                return "cancelled"
+            }
+        }
+        fn go(): string {
+            let (c, s) = pair()
+            s.close()
+            c.close()
+            c.close()
+            var out = said(() => {
+                c.read(Bytes.zeroed(1))
+            })
+            out += " " + said(() => c.writeString("x"))
+            out += " " + said(() => {
+                c.localAddr()
+            })
+            out += " " + said(() => c.shutdown(Shutdown.Both))
+            out += " " + said(() => c.setNoDelay(true))
+            return out
+        }
+        """;
+    assertEq(went(body), "closed closed closed closed closed");
+}
+
+@Test
+fn aSecondTaskThatWouldReadIsRefused(): void {
+    let body = pair
+        + "\n"
+        + """
+        fn go(): string {
+            let (c, s) = pair()
+            let first = spawn((): int => s.read(Bytes.zeroed(8)))
+            sleep(Duration.ofMillis(5))
+            var out = ""
+            try {
+                s.read(Bytes.zeroed(8))
+            } catch (e: IoError) {
+                out = e.message()
+            }
+            c.writeString("abc")
+            out += f"|{first.await()}"
+            c.close()
+            s.close()
+            return out
+        }
+        """;
+    assertEq(went(body), "invalid input (another task is waiting on this socket)|3");
+}
+
+@Test
+fn aSocketBuiltByTheScriptHoldsNone(): void {
+    let body = """
+        fn go(): string {
+            using let l = TcpListener.bind(any())
+            let s = TcpStream { handle = l.handle }
+            s.read(Bytes.zeroed(1))
+            return "read"
+        }
+        """;
+    let out = went(body);
+    assertTrue(out.startsWith("panic LYS-RT0007"), out);
+}
+
+// ---------------------------------------------------------------------------------------------
+// UDP, addresses, names.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn datagramsGoBothWays(): void {
+    let body = """
+        fn go(): string {
+            using let a = UdpSocket.bind(any())
+            using let b = UdpSocket.bind(any())
+            let server = spawn((): void => {
+                let into = Bytes.zeroed(64)
+                let (n, from) = b.recvFrom(into)
+                b.sendTo(into[0..n], from)
+            })
+            let sent = a.sendTo(b"ping", b.localAddr())
+            let into = Bytes.zeroed(2)
+            let (n, from) = a.recvFrom(into)
+            server.await()
+            // the rest of a longer datagram is lost
+            return f"{sent} {n} {string.fromUtf8(into)} {from == b.localAddr()}"
+        }
+        """;
+    assertEq(went(body), "4 2 pi true");
+}
+
+@Test
+fn addressesAreReadAndWritten(): void {
+    let body = """
+        fn one(t: string): string {
+            try {
+                return IpAddr.parse(t).show()
+            } catch (e: ParseError) {
+                return if (e.kind == ParseErrorKind.Empty) "empty" else "invalid"
+            }
+        }
+        fn two(t: string): string {
+            try {
+                return SocketAddr.parse(t).show()
+            } catch (e: ParseError) {
+                return if (e.kind == ParseErrorKind.Empty) "empty" else "invalid"
+            }
+        }
+        fn go(): string {
+            var out = ""
+            for (t in ["192.0.2.1", "0.0.0.0", "::1", "::", "2001:DB8:0:0:1:0:0:1", "1:0:0:2::3", "::ffff:192.0.2.1", "1:2:3:4:5:6:7:8", "1.2.3.04", "1.2.3", "::1%eth0", ""]) {
+                out += one(t) + ";"
+            }
+            for (t in ["127.0.0.1:65535", "[::1]:0", "127.0.0.1:65536", "::1:80", "[127.0.0.1]:1", "127.0.0.1", ""]) {
+                out += two(t) + ";"
+            }
+            let a = SocketAddr { ip = IpAddr.V6(0, 0, 0, 0, 0, 0, 0, 1), port = 80 }
+            let seen = Map<SocketAddr, int>.new()
+            seen[a] = 1
+            return out + f"{a}|{a == SocketAddr.parse("[::1]:80")}|{seen[SocketAddr.parse("[0:0::1]:80")]}"
+        }
+        """;
+    assertEq(
+        went(body),
+        "192.0.2.1;0.0.0.0;::1;::;2001:db8::1:0:0:1;1:0:0:2::3;::ffff:192.0.2.1;1:2:3:4:5:6:7:8;invalid;invalid;invalid;empty;127.0.0.1:65535;[::1]:0;invalid;invalid;invalid;invalid;empty;[::1]:80|true|1"
+    );
+}
+
+@Test
+fn anAddressOutsideItsRangeIsNoAddress(): void {
+    let body = """
+        fn said(f: fn() -> void): string {
+            try {
+                f()
+                return "ok"
+            } catch (e: IoError) {
+                return if (e.kind == IoErrorKind.InvalidInput) "invalid" else e.message()
+            } catch (e: Cancelled) {
+                return "cancelled"
+            }
+        }
+        fn go(): string {
+            let high = SocketAddr { ip = IpAddr.V4(127, 0, 0, 1), port = 65536 }
+            let low = SocketAddr { ip = IpAddr.V4(127, 0, 0, 1), port = -1 }
+            let part = SocketAddr { ip = IpAddr.V4(127, 0, 0, 257), port = 0 }
+            using let u = UdpSocket.bind(any())
+            var out = said(() => {
+                using let l = TcpListener.bind(high)
+            })
+            out += " " + said(() => {
+                using let c = TcpStream.connect(low)
+            })
+            out += " " + said(() => {
+                u.sendTo(b"x", part)
+            })
+            return out
+        }
+        """;
+    assertEq(went(body), "invalid invalid invalid");
+}
+
+@Test
+fn localhostResolvesToTheLoopbackAddress(): void {
+    let body = """
+        fn go(): string {
+            let found = resolve("localhost")
+            var loop4 = false
+            for (ip in found) {
+                if (ip == IpAddr.V4(127, 0, 0, 1) || ip == IpAddr.parse("::1")) {
+                    loop4 = true
+                }
+            }
+            var out = f"{loop4} {resolve("127.0.0.1")}"
+            try {
+                resolve("")
+            } catch (e: IoError) {
+                out += f" {e.kind == IoErrorKind.InvalidInput}"
+            }
+            return out
+        }
+        """;
+    assertEq(went(body), "true [IpAddr.V4(127, 0, 0, 1)] true");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The right and its scopes.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn aScopeIsAHostWithOrWithoutAPort(): void {
+    for (
+        good in [
+            "127.0.0.1",
+            "127.0.0.1:80",
+            "localhost",
+            "LocalHost.:8080",
+            "::1",
+            "[::1]",
+            "[::1]:80",
+            "a-b_c.example",
+        ]
+    ) {
+        assertTrue(netScopeOf(good) != null, good);
+    }
+    for (
+        bad in [
+            "",
+            ":80",
+            "a:",
+            "a:0",
+            "a:080",
+            "a:65536",
+            "a:b",
+            "1.2.3",
+            "256.0.0.1",
+            "[127.0.0.1]:1",
+            "[::1]80",
+            "[::1",
+            "::g",
+            "http://a",
+            "a b",
+            "*.example",
+        ]
+    ) {
+        assertTrue(netScopeOf(bad) == null, bad);
+    }
+    assertTrue(allowed("net=localhost,net=[::1]:80") != null, "two scopes");
+    assertTrue(allowed("net=a:0") == null, "no scope");
+}
+
+@Test
+fn aHostThatGivesNoScopeOfNetIsTold(): void {
+    try {
+        let _ = try vmOf().load("t.lyrs", head, ["net=a:0"]);
+        assertTrue(false, "loaded");
+    } catch (e: LoadError) {
+        assertTrue(e.message().contains("'net=a:0' is no scope of net"), e.message());
+    }
+}
+
+@Test
+fn withoutTheRightTheScriptDoesNotLoad(): void {
+    try {
+        let _ = try vmOf().load("t.lyrs", head);
+        assertTrue(false, "loaded");
+    } catch (e: LoadError) {
+        assertTrue(e.message().contains("rights it was not given: net"), e.message());
+    }
+}
+
+// what each call gives under scopes: `ok`, `scope` for a refusal of them, else the failure
+let probe: string = """
+    fn said(f: fn() -> void): string {
+        try {
+            f()
+            return "ok"
+        } catch (e: IoError) {
+            if (e.message().contains("outside the scopes this run was given") && e.kind == IoErrorKind.PermissionDenied) {
+                return "scope"
+            }
+            return if (e.kind == IoErrorKind.ConnectionRefused) "refused" else e.message()
+        } catch (e: Cancelled) {
+            return "cancelled"
+        }
+    }
+    fn bind(a: string): string = said(() => {
+        using let l = TcpListener.bind(SocketAddr.parse(a))
+    })
+    fn udp(a: string): string = said(() => {
+        using let u = UdpSocket.bind(SocketAddr.parse(a))
+    })
+    fn connect(a: string): string = said(() => {
+        using let c = TcpStream.connect(SocketAddr.parse(a))
+    })
+    fn send(a: string): string = said(() => {
+        using let u = UdpSocket.bind(SocketAddr.parse("127.0.0.1:0"))
+        u.sendTo(b"x", SocketAddr.parse(a))
+    })
+    fn name(n: string): string = said(() => {
+        resolve(n)
+    })
+    """;
+
+fn scoped(allow: string[], calls: (string, string)[]): string {
+    let inst = loaded(probe, allow);
+    let out = List<string>.new();
+    for ((f, a) in calls) {
+        out.push(run(inst, f, [Value.Str(a)]));
+    }
+    inst.close();
+    return out.toArray().join(" ");
+}
+
+@Test
+fn aScopeOfAnAddressGivesThatAddress(): void {
+    assertEq(
+        scoped(
+            ["net=127.0.0.1"],
+            [
+                ("bind", "127.0.0.1:0"),
+                ("udp", "127.0.0.1:0"),
+                ("connect", "127.0.0.1:1"),
+                ("send", "127.0.0.1:9"),
+                ("connect", "127.0.0.2:1"),
+                ("bind", "[::1]:0"),
+                ("send", "127.0.0.2:9"),
+                ("name", "localhost"),
+                ("name", "127.0.0.1"),
+                ("name", "other.invalid"),
+            ]
+        ),
+        "ok ok refused ok scope scope scope scope ok scope"
+    );
+}
+
+@Test
+fn aScopeWithAPortGivesThatPortAlone(): void {
+    assertEq(
+        scoped(
+            ["net=127.0.0.1:1"],
+            [
+                ("connect", "127.0.0.1:1"),
+                ("connect", "127.0.0.1:2"),
+                ("bind", "127.0.0.1:0"),
+            ]
+        ),
+        "refused scope scope"
+    );
+}
+
+@Test
+fn aScopeOfANameGivesTheAddressesItResolvesTo(): void {
+    assertEq(
+        scoped(
+            ["net=LOCALHOST"],
+            [
+                ("bind", "127.0.0.1:0"),
+                ("connect", "127.0.0.1:1"),
+                ("connect", "127.0.0.2:1"),
+                ("name", "localhost"),
+                ("name", "LocalHost."),
+                ("name", "127.0.0.1"),
+                ("name", "other.invalid"),
+            ]
+        ),
+        "ok refused scope ok ok scope scope"
+    );
+}
+
+@Test
+fn severalScopesAndAWholeClass(): void {
+    let calls = [("connect", "127.0.0.1:1"), ("connect", "127.0.0.2:1")];
+    assertEq(scoped(["net=127.0.0.2:1", "net=localhost:9"], calls), "scope refused");
+    assertEq(scoped(["net=localhost:9", "net"], calls), "refused refused");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The budget.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn littleFuelHaltsAnExchangeWhichResumeEnds(): void {
+    let body = pair
+        + "\n"
+        + """
+        fn go(): string {
+            let (c, s) = pair()
+            let server = spawn((): int => {
+                let got = s.readToEnd()
+                s.writeAll(got)
+                s.close()
+                return got.length()
+            })
+            c.writeAll(Bytes.zeroed(200000))
+            c.shutdown(Shutdown.Write)
+            let back = c.readToEnd().length()
+            c.close()
+            return f"{back} {server.await()}"
+        }
+        """;
+    let inst = loaded(body);
+    var r = try! inst.call("go", [], Budget { fuel = 500 });
+    var halts = 0;
+    while (said(r) == "suspended" && halts < 5000) {
+        halts += 1;
+        r = try! inst.resume(Budget { fuel = 500, deadline = Duration.ofSecs(60) });
+    }
+    assertEq(said(r), "200000 200000");
+    assertTrue(halts > 3, f"halted {halts} times");
+    inst.close();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The instance's end leaves no socket.
+// ---------------------------------------------------------------------------------------------
+
+// `open` binds a listener and a UDP socket on one port, keeps them and a connection, and leaves a
+// task waiting in `accept`, one in `read` and one in `recvFrom`; `rest` then waits for ever
+let holder: string = """
+    var keptL: ?TcpListener = null
+    var keptU: ?UdpSocket = null
+    var keptC: ?TcpStream = null
+    var keptS: ?TcpStream = null
+    var port = 0
+    fn open(): int {
+        let l = TcpListener.bind(any())
+        port = l.localAddr().port
+        keptL = l
+        keptC = TcpStream.connect(l.localAddr())
+        keptS = l.accept()
+        let u = UdpSocket.bind(SocketAddr { ip = IpAddr.V4(127, 0, 0, 1), port = port })
+        keptU = u
+        spawnDetached((): void => {
+            try {
+                using let s = l.accept()
+            } catch (e: IoError) {
+            }
+        })
+        let s = keptS!
+        spawnDetached((): void => {
+            try {
+                s.read(Bytes.zeroed(1))
+            } catch (e: IoError) {
+            }
+        })
+        spawnDetached((): void => {
+            try {
+                u.recvFrom(Bytes.zeroed(1))
+            } catch (e: IoError) {
+            }
+        })
+        sleep(Duration.ofMillis(5))
+        return port
+    }
+    fn rest(): void {
+        sleep(Duration.ofSecs(600))
+    }
+    fn leave(): void {
+        exit(0)
+    }
+    fn free(port: int): string {
+        try {
+            let at = SocketAddr { ip = IpAddr.V4(127, 0, 0, 1), port = port }
+            using let l = TcpListener.bind(at)
+            using let u = UdpSocket.bind(at)
+            return "free"
+        } catch (e: IoError) {
+            return "taken"
+        }
+    }
+    """;
+
+fn opened(): (Instance, int) {
+    let inst = loaded(holder);
+    let port = match (try! inst.call("open", [], limit())) {
+        .Ok(.Int(n)) => n,
+        _ => 0,
+    };
+    assertTrue(port > 0, "nothing opened");
+    return (inst, port);
+}
+
+fn free(port: int): string {
+    let other = loaded(holder);
+    let out = run(other, "free", [Value.Int(port)]);
+    other.close();
+    return out;
+}
+
+@Test
+fn aClosedInstanceLeavesNoSocket(): void {
+    let (inst, port) = opened();
+    assertEq(free(port), "taken");
+    inst.close();
+    assertEq(free(port), "free");
+}
+
+@Test
+fn anAbortedInstanceLeavesNoSocket(): void {
+    let (inst, port) = opened();
+    let _ = try! inst.abort();
+    assertEq(free(port), "free");
+}
+
+@Test
+fn aHaltedInstanceThatIsAbortedLeavesNoSocket(): void {
+    let (inst, port) = opened();
+    let r = try! inst.call("rest", [], Budget { deadline = Duration.ofMillis(20) });
+    assertEq(said(r), "suspended");
+    assertEq(free(port), "taken");
+    let _ = try! inst.abort();
+    assertEq(free(port), "free");
+}
+
+@Test
+fn aWaitingCallThatIsAbortedLeavesNoSocket(): void {
+    let (inst, port) = opened();
+    let step = try! inst.start("rest", [], limit());
+    assertTrue(
+        match (step) {
+            .Waiting => true,
+            _ => false,
+        },
+        "not waiting"
+    );
+    let _ = try! inst.abort();
+    assertEq(free(port), "free");
+}
+
+@Test
+fn aScriptThatExitsLeavesNoSocket(): void {
+    let (inst, port) = opened();
+    let _ = try! inst.call("leave", [], limit());
+    assertEq(free(port), "free");
+}
+
+@Test
+fn aReloadCarriesAListenerItsVarHolds(): void {
+    let source = head
+        + local
+        + "var kept: ?TcpListener = null\nfn open(): int {\n    let l = TcpListener.bind(any())\n    kept = l\n    return l.localAddr().port\n}\nfn takes(): string {\n    let l = kept!\n    using let c = TcpStream.connect(l.localAddr())\n    using let s = l.accept()\n    return f\"{l.localAddr().port}\"\n}\n";
+    let vm = vmOf();
+    let inst = try! vm.load("t.lyrs", source, ["net"]);
+    try! inst.init(limit());
+    let port = run(inst, "open");
+    let _ = try! vm.reload(inst, "t.lyrs", source + "fn more(): void {\n}\n", limit());
+    assertEq(run(inst, "takes"), port);
+    inst.close();
+}

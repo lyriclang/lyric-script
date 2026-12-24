@@ -3936,6 +3936,16 @@ die 64 Bits als `int`, `hex64` schreibt sie ohne Vorzeichen.
 stiller Aufruf ins Leere. Der Code-Erzeuger und die Strukturprüfung weisen einen Aufruf über einen leeren Platz der
 Tabelle ab.
 
+**S10b2 ✔ (2026-12-24).** Ursache war kein leerer Platz der Tabelle: Der Aufruf über die Bedingung verlor die
+Typargumente des Mitglieds und lief in die Vorlage, deren Rumpf erst eine Kopie auflöst. Jetzt ruft er die Kopie des
+Mitglieds mit diesen Argumenten; ein Interface mit generischem Mitglied ist generisch über `Self`, seine Vorgaben werden
+je Typ kopiert. Der Platz in der Tabelle bleibt leer, und ein Aufruf darüber ist `LYS-ICE0001` zur Übersetzungszeit.
+Kopien, die ohne Ende wachsen, sind `LYS-SEM0197`; vorher stürzte der Compiler ab. Mitbehoben: Ein Lambda über eine Liste
+eines Typparameters, der nicht der erste ist, las den falschen Elementtyp. Spec 05 Regel 10, 9 Fälle. Der Bytecode der
+Programme ohne solche Mitglieder bleibt gleich groß. Offen: `throws E` eines Mitglieds, über die Bedingung gerufen,
+verlangt ein `throws` mit dessen Namen (`LYS-SEM0034`); ein Interface, das aus anderem Grund generisch über `Self` ist und
+selbst Parameter hat, weist eine Vorgabe ab, die `this.m(e)` ruft.
+
 **Zuschnitt S10c (2026-12-24).** `enum Toml` nach dem Vorbild von `Json` mit einer Variante für Datum und Zeit; `parse`
 über Lyric 5, `format` in der Form, die Lyric 5 schreibt; ohne `decode`/`encode`, die mit S10e kommen.
 

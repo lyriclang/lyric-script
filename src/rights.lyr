@@ -7,6 +7,7 @@
 //! The standard library's table is fixed (S7a, plan 14): a module below one of its rows counts as
 //! that row; a module it does not name asks for nothing.
 import std.collections { List };
+import std.net { IpAddr };
 import lyric_script.compiler.ast { Expr };
 import lyric_script.vm.module { RightUse };
 
@@ -75,8 +76,128 @@ fn rightNamed(x: Expr): ?string {
     return if (first) null else text;
 }
 
+/// A scope of `net` (01 S1; 12 rule 50): the host — an address, or a name in small letters and
+/// without a final dot —, and the port, 0 for every port.
+struct NetScope {
+    host: string,
+    /// The address the host is written as, `null` where it is a name.
+    ip: ?IpAddr,
+    port: int,
+}
+
+/// The scope `text` says — `HOST` or `HOST:PORT`, an IPv6 address in brackets where a port follows,
+/// the port 1 to 65535 —, `null` where it is of neither form.
+fn netScopeOf(text: string): ?NetScope {
+    var host = text;
+    var port: ?string = null;
+    var version = 0;
+    if (text.startsWith("[")) {
+        let close = text.find("]");
+        if (close == null) {
+            return null;
+        }
+        host = text[1..close].toString();
+        version = 6;
+        let rest = text[close + 1..text.length()].toString();
+        if (!rest.isEmpty()) {
+            if (!rest.startsWith(":")) {
+                return null;
+            }
+            port = rest[1..rest.length()].toString();
+        }
+    } else if (let first = text.find(":")) {
+        let rest = text[first + 1..text.length()].toString();
+        // one colon parts the host from the port; an IPv6 address without a port has more
+        if (rest.find(":") == null) {
+            host = text[0..first].toString();
+            port = rest;
+        } else {
+            version = 6;
+        }
+    }
+    var number = 0;
+    if (let digits = port) {
+        number = portNumber(digits);
+        if (number == 0) {
+            return null;
+        }
+    }
+    let ip: ?IpAddr = try IpAddr.parse(host) catch (_) null;
+    if (version == 6) {
+        return match (ip) {
+            .V6(_, _, _, _, _, _, _, _) => NetScope { host = host, ip = ip, port = number },
+            _ => null,
+        };
+    }
+    if (ip != null) {
+        return NetScope { host = host, ip = ip, port = number };
+    }
+    let name = hostName(host);
+    if (!isHostName(name)) {
+        return null;
+    }
+    return NetScope { host = name, ip = null, port = number };
+}
+
+/// A port of a scope, 1 to 65535 in decimal digits without a leading zero; 0 where `text` is none.
+fn portNumber(text: string): int {
+    if (text.isEmpty() || text.length() > 5 || text.startsWith("0")) {
+        return 0;
+    }
+    var value = 0;
+    for (c in text.chars()) {
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        value = value * 10 + ((c as uint32) as int - 48);
+    }
+    return if (value > 65535) 0 else value;
+}
+
+/// A host's name as names compare: in small letters, without the dot that may end it.
+fn hostName(name: string): string {
+    let lower = name.toLower();
+    return if (lower.endsWith(".")) lower[0..lower.length() - 1].toString() else lower;
+}
+
+/// Whether `name` can be a host's: letters, digits, `-`, `_` and `.`, or what is beyond ASCII, and
+/// not of digits and dots alone, which only an IPv4 address is.
+fn isHostName(name: string): bool {
+    if (name.isEmpty() || name.startsWith(".") || name.endsWith(".")) {
+        return false;
+    }
+    var numeric = true;
+    for (c in name.chars()) {
+        let digit = c >= '0' && c <= '9';
+        let letter = c >= 'a' && c <= 'z';
+        if (!digit && !letter && c != '-' && c != '_' && c != '.' && (c as uint32) < 128u32) {
+            return false;
+        }
+        if (!digit && c != '.') {
+            numeric = false;
+        }
+    }
+    return !numeric;
+}
+
+/// The first of `grants` that is a scope of `net` in no form a scope has, `null` where each is one.
+fn badNetScope(grants: string[]): ?string {
+    for (g in grants) {
+        let (name, scope) = splitGrant(g);
+        if (name == "net") {
+            if (let s = scope) {
+                if (netScopeOf(s) == null) {
+                    return g;
+                }
+            }
+        }
+    }
+    return null;
+}
+
 /// The grants an `--allow` names, between commas — a class, or `file` and `net` with a scope after
-/// `=` (`file=./data`, `net=example.com:443`; 01 S1, S8e) — `null` where one is neither.
+/// `=` (`file=./data`, `net=example.com:443`; 01 S1, S8e) — `null` where one is neither, or where a
+/// scope of `net` is of no form a scope has.
 fn allowed(text: string): ?string[] {
     let out = List<string>.new();
     for (part in text.split(',')) {
@@ -95,6 +216,9 @@ fn allowed(text: string): ?string[] {
             return null;
         }
         out.push(grant);
+    }
+    if (badNetScope(out.toArray()) != null) {
+        return null;
     }
     return out.toArray();
 }

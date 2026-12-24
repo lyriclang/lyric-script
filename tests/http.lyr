@@ -1,0 +1,891 @@
+// std.net.http (S10g; 12 rule 51): the client against hand-written peers, one of them in memory, the
+// server against raw bytes, and the two against each other. The loopback address alone, port 0.
+import std.test { assertEq, assertTrue };
+import std.time { Duration };
+import lyric_script.embed { LoadError, vmOf };
+import lyric_script.loader { loadProgram };
+import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.value { Value };
+
+let head: string = """
+    import std.io { Reader, Writer }
+    import std.json
+    import std.net { Shutdown, SocketAddr, TcpListener, TcpStream }
+    import std.net.http {
+        Body, Client, ClientOptions, HttpError, Method, Request, Response, Server, ServerOptions, Stream, get, post
+    }
+    import std.uri { Uri }
+
+    fn any(): SocketAddr = SocketAddr.parse("127.0.0.1:0")
+
+    // what `f` gives, or what it throws
+    fn got(f: fn() -> string): string {
+        try {
+            return f()
+        } catch (e: HttpError) {
+            return f"{e.kind} {e.detail}"
+        } catch (e: IoError) {
+            return f"{e.kind}"
+        } catch (e: TimedOut) {
+            return "timed out"
+        } catch (e: Cancelled) {
+            return "cancelled"
+        } catch (e) {
+            return f"other {e.message()}"
+        }
+    }
+
+    // a connection in memory: it gives `reply`, `piece` bytes a read at most, and keeps what is written
+    class Fake :: Stream {
+        reply: Bytes
+        piece: int
+        sent: Bytes
+        var at: int = 0
+
+        fn read(into: Bytes): int throws IoError {
+            var n = this.reply.length() - this.at
+            if (n > this.piece) {
+                n = this.piece
+            }
+            if (n > into.length()) {
+                n = into.length()
+            }
+            this.reply.copyInto(into, 0, this.at, this.at + n)
+            this.at += n
+            return n
+        }
+        fn write(from: Bytes): int throws IoError {
+            this.sent.pushAll(from)
+            return from.length()
+        }
+        fn close() { }
+    }
+
+    fn over(reply: Bytes, piece: int = 65536, sent: Bytes = Bytes.new()): Client =
+        Client.new(ClientOptions {
+            transport = (host: string, port: int): Stream => Fake { reply = reply, piece = piece, sent = sent },
+        })
+
+    // what a client makes of this reply
+    fn answered(reply: string, piece: int = 65536): string = got(() => {
+        using let c = over(reply.bytes(), piece)
+        let r = c.get(Uri.parse("http://h/"))
+        return f"{r.status.code} {r.headers.get("x") ?? "-"} [{r.text()}]"
+    })
+
+    // all the server says to these bytes, until it closes
+    fn raw(to: SocketAddr, text: string): string {
+        using let s = TcpStream.connect(to)
+        s.writeString(text)
+        s.shutdown(Shutdown.Write)
+        return withTimeout(Duration.ofSecs(30), () => s.readToString())
+    }
+
+    fn line(reply: string): string = reply.splitOnce("\\r\\n")?.0 ?? reply
+    fn tail(reply: string): string = reply.splitOnce("\\r\\n\\r\\n")?.1 ?? ""
+    """;
+
+let served: string = """
+    fn redirect(code: int, to: string): Response {
+        let out = Response.empty(code)
+        out.headers.set("Location", to)
+        return out
+    }
+
+    fn marked(name: string, value: string, out: Response): Response {
+        out.headers.set(name, value)
+        return out
+    }
+
+    fn handle(r: Request): Response {
+        return match (r.uri.path) {
+            "/boom" => throw Exception("the secret"),
+            "/echo" => Response.of(200, r.bytes()),
+            "/twice" => Response.withText(r.text() + r.text()),
+            "/stream" => Response.stream(200, r.body!),
+            "/chunked" => Response.stream(200, Body.of(b"chunked body")),
+            "/ignore" => Response.withText("ignored"),
+            "/repos" => Response.withJson(json.of([1, 2, 3])),
+            "/302" => redirect(302, "/who"),
+            "/303" => redirect(303, "/who"),
+            "/307" => redirect(307, "/echo"),
+            "/308" => redirect(308, "/echo"),
+            "/away" => redirect(302, r.uri.query ?? ""),
+            "/loop" => redirect(302, "/loop"),
+            "/who" => Response.withText(
+                f"{r.method} {r.headers.get("authorization") ?? "-"} {r.headers.get("cookie") ?? "-"} {r.headers.get("x-a") ?? "-"}"
+            ),
+            "/gzip" => marked("Content-Encoding", "gzip", Response.of(200, Gzip.compress("zip ".repeat(2000).bytes()))),
+            "/204" => Response.empty(204),
+            "/304" => Response.empty(304),
+            "/inject" => marked("X-A", "a\\r\\nX-B: b", Response.withText("x")),
+            _ => Response.withText(f"{r.method} {r.uri.path}"),
+        }
+    }
+
+    let told: string[] = []
+    let server = Server.bind(
+        any(),
+        ServerOptions { onError = (t: string) => told.push(t), maxBodyBytes = 1000 },
+    )
+    let address = server.localAddr()
+    let base = f"http://{address}"
+    var running: ?Task<void> = null
+    fn start() {
+        running = spawn { server.serve(handle) }
+    }
+    fn stop() {
+        server.shutdown()
+        running!.await()
+    }
+    fn fetch(path: string): string = got(() => {
+        let r = get(base + path)
+        return f"{r.status.code} {r.text()}"
+    })
+    fn send(path: string, body: string): string = got(() => {
+        let r = post(base + path, body.bytes())
+        return f"{r.status.code} {r.text()}"
+    })
+    """;
+
+let gzipped: string = "import std.compress { Gzip }\n";
+
+fn loaded(body: string): Instance {
+    let inst = try! vmOf().load("t.lyrs", gzipped + head + "\n" + body, ["net"]);
+    try! inst.init(Budget { deadline = Duration.ofSecs(120) });
+    return inst;
+}
+
+fn limit(): Budget {
+    return Budget { deadline = Duration.ofSecs(120) };
+}
+
+fn said(r: CallResult): string {
+    return match (r) {
+        .Ok(.Str(t)) => t,
+        .Ok(_) => "ok",
+        .Suspended => "suspended",
+        .Error(e) => f"error {e.typeName}: {e.message}",
+        .Panic(p) => f"panic {p.code}: {p.message}",
+        _ => "not ok",
+    };
+}
+
+// what the function `go` of the script gives
+fn went(body: string): string {
+    let inst = loaded(body);
+    let out = said(try! inst.call("go", [], limit()));
+    inst.close();
+    return out;
+}
+
+// the same with the server of `served` running around it
+fn wentServed(body: string): string {
+    return went(
+        served
+            + "\n"
+            + body
+            + "\nfn go(): string {\n    start()\n    let out = test()\n    stop()\n    return out\n}\n"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client against a peer.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn aClientReadsAReplyCutAnywhere(): void {
+    let body = """
+        fn go(): string {
+            let reply = "HTTP/1.1 200 OK\\r\\nX: 1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n3;e=1\\r\\nabc\\r\\n0\\r\\nT: 2\\r\\n\\r\\n"
+            var wrong = 0
+            for (piece in 1..reply.length()) {
+                if (answered(reply, piece) != "200 1 [abc]") {
+                    wrong += 1
+                }
+            }
+            // and over a socket, cut at every byte into two writes
+            using let l = TcpListener.bind(any())
+            let small = "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nhi"
+            for (cut in 1..small.length()) {
+                let peer = spawn((): void => {
+                    try {
+                        using let s = l.accept()
+                        s.read(Bytes.zeroed(4096))
+                        let bytes = small.bytes()
+                        s.writeAll(bytes[0..cut])
+                        sleep(Duration.ofMillis(1))
+                        s.writeAll(bytes[cut..bytes.length()])
+                    } catch (e: IoError) {
+                    }
+                })
+                if (got(() => get(f"http://{l.localAddr()}/").text()) != "hi") {
+                    wrong += 1
+                }
+                peer.await()
+            }
+            return f"{wrong}"
+        }
+        """;
+    assertEq(went(body), "0");
+}
+
+@Test
+fn aClientRefusesAReplyThatCouldBeReadTwoWays(): void {
+    let body = """
+        fn go(): string {
+            let out: string[] = []
+            for (reply in [
+                "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nContent-Length: 3\\r\\n\\r\\nhi!",
+                "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nContent-Length: 2\\r\\n\\r\\nhi",
+                "HTTP/1.1 200 OK\\r\\nContent-Length: +2\\r\\n\\r\\nhi",
+                "HTTP/1.1 200 OK\\r\\nContent-Length: 2 2\\r\\n\\r\\nhi",
+                "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: gzip, chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+                "HTTP/1.0 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nContent-Length : 2\\r\\n\\r\\nhi",
+                "HTTP/1.1 200 OK\\r\\nX: a\\r\\n b\\r\\n\\r\\n",
+                "HTTP/1.1 200 OK\\nContent-Length: 2\\n\\nhi",
+                "HTTP/1.1 200 OK\\r\\nX: a\\rb\\r\\n\\r\\n",
+                "HTTP/1.1 200\\r\\n\\r\\n",
+                "HTTP/2 200 OK\\r\\n\\r\\n",
+                "HTTP/1.1 101 Switching Protocols\\r\\n\\r\\n",
+                "HTTP/1.1 200 OK\\r\\n" + "X: 1\\r\\n".repeat(129) + "\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nX: " + "a".repeat(20000) + "\\r\\n\\r\\n",
+            ]) {
+                let what = answered(reply)
+                if (!what.startsWith("HttpErrorKind.Protocol")) {
+                    out.push(what)
+                }
+            }
+            // wrong chunks and a body cut short fail where the body is read
+            for (reply in [
+                "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n2 junk\\r\\nhi\\r\\n0\\r\\n\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n1\\r\\nhi\\r\\n0\\r\\n\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + "1".repeat(20) + "\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n2\\r\\nhi\\r\\n",
+                "HTTP/1.1 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\nhi",
+                "",
+            ]) {
+                out.push(answered(reply))
+            }
+            out.push(answered("HTTP/1.0 200 OK\\r\\n\\r\\nto the end"))
+            out.push(answered("HTTP/1.1 100 Continue\\r\\n\\r\\nHTTP/1.1 200 \\r\\nContent-Length: 1\\r\\n\\r\\ny"))
+            return out.join(";")
+        }
+        """;
+    assertEq(
+        went(body),
+        "IoErrorKind.InvalidData;IoErrorKind.InvalidData;IoErrorKind.InvalidData;IoErrorKind.UnexpectedEof;IoErrorKind.UnexpectedEof;IoErrorKind.UnexpectedEof;200 - [to the end];200 - [y]"
+    );
+}
+
+@Test
+fn whatAScriptSetsCannotSlipInAHeader(): void {
+    let body = """
+        fn tried(change: fn(Request) -> void): string {
+            let sent = Bytes.new()
+            let out = got(() => {
+                using let c = over("HTTP/1.1 204 No Content\\r\\n\\r\\n".bytes(), 65536, sent)
+                let req = Request.get(Uri.parse("http://h/"))
+                change(req)
+                return f"{c.send(req).status.code}"
+            })
+            return if (sent.isEmpty()) out else f"sent {out}"
+        }
+        fn go(): string {
+            var out: string[] = []
+            out.push(tried((r) => r.headers.set("X", "1\\r\\nY: 2")))
+            out.push(tried((r) => r.headers.set("X", "1\\n")))
+            out.push(tried((r) => r.headers.set("X", "a\\u{0}")))
+            out.push(tried((r) => r.headers.set("X\\r\\nY", "1")))
+            out.push(tried((r) => r.headers.set("X Y", "1")))
+            out.push(tried((r) => {
+                r.method = Method.Other("GET / HTTP/1.1\\r\\n")
+            }))
+            out.push(tried((r) => {
+                r.uri = Uri { scheme = "http", host = "h", path = "/a b" }
+            }))
+            out.push(tried((r) => {
+                r.uri = Uri { scheme = "http", host = "h\\r\\nX: 1", path = "/" }
+            }))
+            var refused = 0
+            for (o in out) {
+                if (o.startsWith("HttpErrorKind.")) {
+                    refused += 1
+                }
+            }
+            return f"{refused} of {out.length()}"
+        }
+        """;
+    assertEq(went(body), "8 of 8");
+}
+
+@Test
+fn theSchemesAndTheTransport(): void {
+    let body = """
+        fn moved(from: string, to: string): string = got(() => {
+            var asked = 0
+            using let c = Client.new(ClientOptions {
+                followRedirects = true,
+                transport = (host: string, port: int): Stream => {
+                    asked += 1
+                    let reply = if (asked == 1) f"HTTP/1.1 302 Found\\r\\nLocation: {to}\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"
+                        else "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\nok"
+                    return Fake { reply = reply.bytes(), piece = 100, sent = Bytes.new() }
+                },
+            })
+            return c.get(Uri.parse(from)).text()
+        })
+        fn go(): string {
+            let tls = got(() => get("https://localhost/").text())
+            let ftp = got(() => get("ftp://localhost/").text())
+            let out = [
+                f"{tls.contains("no TLS yet") && tls.contains("transport")}",
+                ftp,
+                moved("https://a/", "http://a/"),
+                moved("http://a/", "https://a/"),
+                moved("https://a/", "https://b/"),
+                moved("http://a/", "gopher://a/"),
+            ]
+            return out.join(";")
+        }
+        """;
+    assertEq(
+        went(body),
+        "true;HttpErrorKind.Unsupported the scheme 'ftp';HttpErrorKind.Redirects from https to http;ok;ok;HttpErrorKind.Unsupported the scheme 'gopher'"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server against raw bytes.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn aServerReadsARequestCutAnywhere(): void {
+    let body = """
+        fn test(): string {
+            let request = "POST /echo HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n3;x=y\\r\\nabc\\r\\n0\\r\\nT: 2\\r\\n\\r\\n"
+            var wrong = 0
+            for (cut in 1..request.length()) {
+                using let s = TcpStream.connect(address)
+                s.setNoDelay(true)
+                let bytes = request.bytes()
+                s.writeAll(bytes[0..cut])
+                sleep(Duration.ofMillis(1))
+                s.writeAll(bytes[cut..bytes.length()])
+                let reply = withTimeout(Duration.ofSecs(30), () => s.readToString())
+                if (!reply.startsWith("HTTP/1.1 200 ") || tail(reply) != "abc") {
+                    wrong += 1
+                }
+            }
+            return f"{wrong}"
+        }
+        """;
+    assertEq(wentServed(body), "0");
+}
+
+@Test
+fn aServerRefusesARequestThatCouldBeReadTwoWays(): void {
+    let body = """
+        fn test(): string {
+            let post = "POST /echo HTTP/1.1\\r\\nHost: a\\r\\n"
+            let chunked = post + "Transfer-Encoding: chunked\\r\\n\\r\\n"
+            let out: string[] = []
+            for (request in [
+                "GET / HTTP/1.1\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\nHost: b\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\nHost: a\\n\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\nX: 1\\r\\n 2\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost : a\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\nX\t: 1\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\nX: a\\u{0}\\r\\n\\r\\n",
+                post + "Content-Length: 1\\r\\nContent-Length: 2\\r\\n\\r\\nab",
+                post + "Content-Length: +1\\r\\n\\r\\na",
+                post + "Content-Length: -1\\r\\n\\r\\na",
+                post + "Content-Length: 1 1\\r\\n\\r\\na",
+                post + "Content-Length: 1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+                post + "Transfer-Encoding: gzip, chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+                "POST /echo HTTP/1.0\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n0\\r\\n\\r\\n",
+                chunked + "3 junk\\r\\nabc\\r\\n0\\r\\n\\r\\n",
+                chunked + "2\\r\\nabc\\r\\n0\\r\\n\\r\\n",
+                chunked + "z\\r\\n",
+                chunked + "0\\r\\nbad\\r\\n\\r\\n",
+                "POST /ignore HTTP/1.1\\r\\nHost: a\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\nz\\r\\n",
+                "GET /\\r\\n\\r\\n",
+                "GET  / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n",
+                "GET a HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n",
+                "GET /#f HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n",
+                "G(T / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n",
+                "GET / HTTP/2.0\\r\\nHost: a\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\nExpect: nothing\\r\\n\\r\\n",
+                "GET /" + "a".repeat(20000) + " HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\n" + "X: 1\\r\\n".repeat(129) + "\\r\\n",
+                "GET / HTTP/1.1\\r\\nHost: a\\r\\n" + ("X: " + "a".repeat(16000) + "\\r\\n").repeat(5) + "\\r\\n",
+                post + "Content-Length: 1001\\r\\n\\r\\n" + "a".repeat(1001),
+                chunked + "3e9\\r\\n" + "a".repeat(1001) + "\\r\\n0\\r\\n\\r\\n",
+            ]) {
+                out.push(line(raw(address, request))[9..12])
+            }
+            return out.join(" ")
+        }
+        """;
+    assertEq(
+        wentServed(body),
+        "400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 400 505 417 414 431 431 413 413"
+    );
+}
+
+@Test
+fn aServerAnswersPipelinedRequestsInTurn(): void {
+    let body = """
+        fn test(): string {
+            let reply = raw(
+                address,
+                "\\r\\nGET //x/y?q HTTP/1.1\\r\\nHost: a\\r\\n\\r\\nHEAD /h HTTP/1.1\\r\\nHost: a\\r\\n\\r\\nGET /2 HTTP/1.0\\r\\nConnection: keep-alive\\r\\n\\r\\nGET /3 HTTP/1.0\\r\\n\\r\\nGET /4 HTTP/1.0\\r\\n\\r\\n",
+            )
+            return reply.replace("\\r\\nServer: lyric-script", "").replace("\\r\\nContent-Type: text/plain; charset=utf-8", "").replace("\\r\\n", "~")
+        }
+        """;
+    assertEq(
+        wentServed(body),
+        "HTTP/1.1 200 OK~Content-Length: 9~~GET //x/yHTTP/1.1 200 OK~Content-Length: 7~~HTTP/1.1 200 OK~Content-Length: 6~Connection: keep-alive~~GET /2HTTP/1.1 200 OK~Content-Length: 6~Connection: close~~GET /3"
+    );
+}
+
+@Test
+fn expectContinueIsToldWhenTheHandlerReads(): void {
+    let body = """
+        fn test(): string {
+            using let s = TcpStream.connect(address)
+            s.writeString("POST /echo HTTP/1.1\\r\\nHost: a\\r\\nExpect: 100-continue\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\n")
+            let go = Bytes.zeroed(25)
+            withTimeout(Duration.ofSecs(30), () => s.readExact(go))
+            s.writeString("ok")
+            let echoed = withTimeout(Duration.ofSecs(30), () => s.readToString())
+            // a handler that leaves the body: no 100, and the connection ends
+            let left = raw(address, "POST /ignore HTTP/1.1\\r\\nHost: a\\r\\nExpect: 100-continue\\r\\nContent-Length: 2\\r\\n\\r\\n")
+            return f"{line(string.fromUtf8Lossy(go))};{tail(echoed)};{line(left)};{left.contains("Connection: close")};{tail(left)}"
+        }
+        """;
+    assertEq(wentServed(body), "HTTP/1.1 100 Continue;ok;HTTP/1.1 200 OK;true;ignored");
+}
+
+@Test
+fn aSlowOrSilentPeerIsDropped(): void {
+    let body = """
+        let quick = Server.bind(any(), ServerOptions { headTimeout = Duration.ofMillis(200), ioTimeout = Duration.ofMillis(200) })
+        fn go(): string {
+            let serving = spawn { quick.serve((r) => Response.of(200, r.bytes())) }
+            let out: string[] = []
+            for (first in ["", "GET / HT", "POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 5\\r\\n\\r\\nab"]) {
+                using let s = TcpStream.connect(quick.localAddr())
+                s.writeString(first)
+                out.push(line(withTimeout(Duration.ofSecs(30), () => s.readToString())))
+            }
+            quick.shutdown()
+            serving.await()
+            return out.join(";")
+        }
+        """;
+    assertEq(went(body), ";HTTP/1.1 408 Request Timeout;HTTP/1.1 408 Request Timeout");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The two against each other.
+// ---------------------------------------------------------------------------------------------
+
+@Test
+fn bodiesGoBothWaysWholeInChunksAndCompressed(): void {
+    let body = """
+        fn test(): string {
+            let out = [
+                fetch("/a"),
+                send("/echo", "abc"),
+                send("/twice", "ab"),
+                send("/stream", "streamed back"),
+                fetch("/chunked"),
+                fetch("/204"),
+                fetch("/304"),
+                got(() => get(base + "/gzip").text().length().show()),
+                got(() => {
+                    let r = get(base + "/gzip")
+                    return f"{r.headers.has("content-encoding")} {r.text() == r.text()}"
+                }),
+                got(() => json.format(json.parse(get(base + "/repos").text()))),
+                got(() => json.format(get(base + "/repos").json())),
+            ]
+            using let c = Client.new()
+            let a = c.get(Uri.parse(base + "/a")).text()
+            let h = c.send(Request.new(Method.Head, Uri.parse(base + "/a")))
+            let chunked = Request.new(Method.Put, Uri.parse(base + "/echo"))
+            chunked.body = Body.of(b"from a reader")
+            chunked.contentLength = null
+            out.push(f"{a},{h.headers.get("content-length") ?? "-"},{h.text()},{c.send(chunked).text()}")
+            return out.join(";")
+        }
+        """;
+    assertEq(
+        wentServed(body),
+        "200 GET /a;200 abc;200 abab;200 streamed back;200 chunked body;204 ;304 ;8000;false true;[1,2,3];[1,2,3];GET /a,7,,from a reader"
+    );
+}
+
+@Test
+fn aBodyBeyondTheBoundIsNotReadWhole(): void {
+    let body = """
+        fn bounded(n: int, path: string): string = got(() => {
+            using let c = Client.new(ClientOptions { maxBodyBytes = n })
+            return c.get(Uri.parse(base + path)).text().length().show()
+        })
+        fn test(): string {
+            let piece = Bytes.zeroed(1000)
+            let inMemory = got(() => {
+                using let c = over("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n4\\r\\nabcd\\r\\n4\\r\\nefgh\\r\\n0\\r\\n\\r\\n".bytes())
+                let r = c.get(Uri.parse("http://h/"))
+                // read in pieces, a body may be longer than the bound
+                return f"{r.body.read(piece)}"
+            })
+            return [bounded(7999, "/gzip"), bounded(8000, "/gzip"), bounded(5, "/a"), bounded(6, "/a"), inMemory, send("/echo", "a".repeat(1001))].join(";")
+        }
+        """;
+    assertEq(
+        wentServed(body),
+        "IoErrorKind.InvalidData;8000;IoErrorKind.InvalidData;6;4;413 "
+    );
+}
+
+@Test
+fn redirectsKeepWhatTheyShould(): void {
+    let body = """
+        fn with(path: string, method: Method = Method.Get): string = got(() => {
+            let req = Request.new(method, Uri.parse(base + path))
+            req.headers.set("Authorization", "key")
+            req.headers.set("Cookie", "c=1")
+            req.headers.set("X-A", "a")
+            if (method == Method.Post) {
+                req.setText("sent")
+            }
+            using let c = Client.new(ClientOptions { followRedirects = true })
+            return c.send(req).text()
+        })
+        let other = Server.bind(any())
+        fn test(): string {
+            let serving = spawn { other.serve(handle) }
+            let out = [
+                with("/302"),
+                with(f"/away?http://{other.localAddr()}/who"),
+                with("/302", Method.Post),
+                with("/303", Method.Post),
+                with("/307", Method.Post),
+                with("/308", Method.Post),
+                with("/loop"),
+                got(() => {
+                    using let c = Client.new()
+                    return c.get(Uri.parse(base + "/302")).status.show()
+                }),
+                got(() => {
+                    let req = Request.new(Method.Post, Uri.parse(base + "/307"))
+                    req.body = Body.of(b"once")
+                    using let c = Client.new(ClientOptions { followRedirects = true })
+                    return c.send(req).text()
+                }),
+            ]
+            other.shutdown()
+            serving.await()
+            return out.join(";")
+        }
+        """;
+    assertEq(
+        wentServed(body),
+        "GET key c=1 a;GET - - a;GET key c=1 a;GET key c=1 a;sent;sent;HttpErrorKind.Redirects more than 10 redirects;302 Found;HttpErrorKind.Redirects a 307 asks for the body again, and a reader gives it once"
+    );
+}
+
+@Test
+fn aHandlerThatThrowsKeepsItsSecret(): void {
+    let body = """
+        fn test(): string {
+            let boom = raw(address, "GET /boom HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
+            let inject = raw(address, "GET /inject HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n")
+            return f"{line(boom)};{boom.contains("secret")};{line(inject)};{inject.contains("X-B")};{told.join(",")}"
+        }
+        """;
+    assertEq(
+        wentServed(body),
+        "HTTP/1.1 500 Internal Server Error;false;HTTP/1.1 500 Internal Server Error;false;the secret,not HTTP: the value of 'X-A' holds a control character"
+    );
+}
+
+@Test
+fn aPanicInAHandlerEndsTheRun(): void {
+    let body = """
+        fn go(): string {
+            let server = Server.bind(any())
+            let serving = spawn { server.serve((r) => { panic("in the handler") }) }
+            return got(() => get(f"http://{server.localAddr()}/").text())
+        }
+        """;
+    assertEq(went(body), "panic LYS-RT0008: in the handler");
+}
+
+@Test
+fn aConnectionThePeerDroppedIsAskedAgainWhereItMay(): void {
+    let body = """
+        let quick = Server.bind(any(), ServerOptions { headTimeout = Duration.ofMillis(100) })
+        fn go(): string {
+            let serving = spawn { quick.serve((r) => Response.withText(f"{r.method}")) }
+            let url = Uri.parse(f"http://{quick.localAddr()}/")
+            using let c = Client.new()
+            let out: string[] = []
+            out.push(c.get(url).text())
+            sleep(Duration.ofMillis(600))
+            out.push(c.get(url).text())
+            sleep(Duration.ofMillis(600))
+            out.push(got(() => c.post(url, b"once").text()))
+            quick.shutdown()
+            serving.await()
+            return f"{out[0]} {out[1]} {out[2] != "POST"}"
+        }
+        """;
+    assertEq(went(body), "GET GET true");
+}
+
+@Test
+fn theClientsTimeoutSpansTheBody(): void {
+    let body = """
+        fn go(): string {
+            using let l = TcpListener.bind(any())
+            let peer = spawn((): void => {
+                try {
+                    using let silent = l.accept()
+                    silent.readToEnd()
+                    using let stalls = l.accept()
+                    stalls.writeString("HTTP/1.1 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\nabc")
+                    stalls.readToEnd()
+                } catch (e: IoError) {
+                }
+            })
+            let url = Uri.parse(f"http://{l.localAddr()}/")
+            using let c = Client.new(ClientOptions { timeout = Duration.ofMillis(300) })
+            let head = got(() => c.get(url).text())
+            let body = got(() => {
+                let r = c.get(url)
+                return f"{r.status.code} " + got(() => r.text())
+            })
+            c.close()
+            peer.await()
+            return f"{head};{body}"
+        }
+        """;
+    assertEq(went(body), "timed out;200 IoErrorKind.TimedOut");
+}
+
+@Test
+fn fiftyClientsAtOnceAndAShutdownUnderLoad(): void {
+    let body = """
+        let busy = Server.bind(any())
+        fn go(): string {
+            var begun = 0
+            let serving = spawn {
+                busy.serve((r) => {
+                    if (r.uri.path == "/slow") {
+                        begun += 1
+                        sleep(Duration.ofMillis(100))
+                    }
+                    return Response.of(200, r.bytes())
+                })
+            }
+            let base = f"http://{busy.localAddr()}"
+            let tasks: Task<string>[] = []
+            for (i in 0..50) {
+                tasks.push(spawn((): string => {
+                    using let c = Client.new()
+                    let url = Uri.parse(base + "/")
+                    return c.post(url, f"n{i}".bytes()).text() + c.post(url, b"x").text()
+                }))
+            }
+            var right = 0
+            for (i in 0..50) {
+                if (tasks[i].await() == f"n{i}x") {
+                    right += 1
+                }
+            }
+            // a cancelled request leaves the server well
+            let cancelled = spawn((): string => get(base + "/slow").text())
+            while (begun < 1) {
+                sleep(Duration.ofMillis(1))
+            }
+            cancelled.cancel()
+            let left = got(() => cancelled.await())
+            let under: Task<string>[] = []
+            for (i in 0..8) {
+                under.push(spawn((): string => got(() => f"{get(base + "/slow").status.code}")))
+            }
+            while (begun < 9) {
+                sleep(Duration.ofMillis(1))
+            }
+            busy.shutdown()
+            serving.await()
+            var answeredStill = 0
+            for (t in under) {
+                if (t.await() == "200") {
+                    answeredStill += 1
+                }
+            }
+            return f"{right} {left} {answeredStill} {got(() => get(base).text())}"
+        }
+        """;
+    assertEq(went(body), "50 cancelled 8 IoErrorKind.ConnectionRefused");
+}
+
+@Test
+fn aThousandRequestsLeaveNoConnectionOpen(): void {
+    let body = """
+        var opened = 0
+        var closed = 0
+        class Counted :: Stream {
+            inner: TcpStream
+            var shut: bool = false
+            fn read(into: Bytes): int throws [IoError, Cancelled] = this.inner.read(into)
+            fn write(from: Bytes): int throws [IoError, Cancelled] = this.inner.write(from)
+            fn close() {
+                if (!this.shut) {
+                    this.shut = true
+                    closed += 1
+                    try {
+                        this.inner.close()
+                    } catch (e) {
+                    }
+                }
+            }
+        }
+        fn counted(host: string, port: int): Stream {
+            let inner = TcpStream.connect(SocketAddr.parse(f"{host}:{port}"))
+            opened += 1
+            return Counted { inner = inner }
+        }
+        fn test(): string {
+            let client = Client.new(ClientOptions { transport = counted, maxBodyBytes = 100, timeout = Duration.ofSecs(30) })
+            var failed = 0
+            for (i in 0..1000) {
+                // every tenth fails: a body beyond the bound, a handler that throws, a body left unread
+                let path = if (i % 30 == 0) "/gzip" else if (i % 30 == 10) "/boom" else if (i % 30 == 20) "/repos" else "/a"
+                try {
+                    let r = client.get(Uri.parse(base + path))
+                    if (i % 30 != 20) {
+                        r.text()
+                    }
+                    if (r.status.code != 200) {
+                        failed += 1
+                    }
+                } catch (e: IoError) {
+                    failed += 1
+                } catch (e) {
+                    failed += 100000
+                }
+            }
+            client.close()
+            return f"{failed} {opened == closed} {opened > 30}"
+        }
+        """;
+    assertEq(wentServed(body), "67 true true");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Work, rights and loading.
+// ---------------------------------------------------------------------------------------------
+
+// how many slices of 1000 fuel a call takes
+fn slicesOf(inst: Instance, name: string): int {
+    var r = try! inst.call(name, [], Budget { fuel = 1000 });
+    var n = 1;
+    while (said(r) == "suspended") {
+        r = try! inst.resume(Budget { fuel = 1000 });
+        n += 1;
+    }
+    assertEq(said(r), "ok");
+    return n;
+}
+
+@Test
+fn workGrowsWithTheBytesNoFasterThanTheyDo(): void {
+    let body = """
+        fn chunked(n: int): Bytes = ("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + "10\\r\\n0123456789abcdef\\r\\n".repeat(n) + "0\\r\\n\\r\\n").bytes()
+        fn fields(n: int): Bytes = ("HTTP/1.1 200 OK\\r\\n" + "X-Name: value\\r\\n".repeat(n) + "Content-Length: 0\\r\\n\\r\\n").bytes()
+        fn long(n: int): Bytes = (f"HTTP/1.1 200 OK\\r\\nContent-Length: {n}\\r\\n\\r\\n" + "a".repeat(n)).bytes()
+        let replies = [chunked(200), chunked(400), fields(60), fields(120), long(2000000), long(4000000)]
+        fn read(k: int, piece: int) {
+            using let c = over(replies[k], piece)
+            c.get(Uri.parse("http://h/")).bytes()
+        }
+        fn chunks1() {
+            read(0, 7)
+        }
+        fn chunks2() {
+            read(1, 7)
+        }
+        fn fields1() {
+            read(2, 7)
+        }
+        fn fields2() {
+            read(3, 7)
+        }
+        fn long1() {
+            read(4, 1000)
+        }
+        fn long2() {
+            read(5, 1000)
+        }
+        """;
+    let inst = loaded(body);
+    for (what in ["chunks", "fields", "long"]) {
+        let one = slicesOf(inst, f"{what}1");
+        let two = slicesOf(inst, f"{what}2");
+        assertTrue(one > 5 && two * 10 <= one * 23, f"{what}: {two} slices after {one}");
+    }
+    inst.close();
+}
+
+@Test
+fn theModuleAsksForTheRightAndStdNetDoesNotCarryIt(): void {
+    let plain = loadProgram("nowhere/t.lyrs", "import std.net { resolve }\nprintln(resolve(\"localhost\"))\n");
+    assertEq(plain.errors.length(), 0);
+    assertEq(plain.names.contains("std.net.http"), false);
+    try {
+        let _ = try vmOf().load("t.lyrs", "import std.net.http { get }\n");
+        assertTrue(false, "loaded");
+    } catch (e: LoadError) {
+        assertTrue(e.message().contains("rights it was not given: net"), e.message());
+    }
+}
+
+@Test
+fn theScopesOfNetHoldForEveryRequestAndRedirect(): void {
+    let source = gzipped
+        + head
+        + "\n"
+        + served
+        + """
+
+        fn go(): string {
+            start()
+            let port = address.port
+            let out = [
+                fetch("/a"),
+                fetch(f"/away?http://127.0.0.2:{port}/a"),
+                fetch(f"/away?http://localhost:{port}/a"),
+                got(() => get(f"http://127.0.0.2:{port}/").text()),
+            ]
+            stop()
+            return out.join(";")
+        }
+        """;
+    let inst = try! vmOf().load("t.lyrs", source, ["net=127.0.0.1"]);
+    try! inst.init(limit());
+    assertEq(
+        said(try! inst.call("go", [], limit())),
+        "200 GET /a;IoErrorKind.PermissionDenied;IoErrorKind.PermissionDenied;IoErrorKind.PermissionDenied"
+    );
+    inst.close();
+}

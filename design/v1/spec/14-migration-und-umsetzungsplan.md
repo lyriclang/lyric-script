@@ -3939,6 +3939,14 @@ Tabelle ab.
 **Zuschnitt S10c (2026-12-24).** `enum Toml` nach dem Vorbild von `Json` mit einer Variante für Datum und Zeit; `parse`
 über Lyric 5, `format` in der Form, die Lyric 5 schreibt; ohne `decode`/`encode`, die mit S10e kommen.
 
+**S10c, geändert (2026-12-24): `toml` in Script statt über Lyric 5.** Lyric 5.1.1 nimmt Dokumente an, die TOML 1.0.0
+verbietet (`a = {}` und danach `[a.b]`; eine Tabelle, die ein Punktschlüssel erweitert hat, neu definiert; U+007F in
+Text), und seine Tabelle sucht linear: 2000, 4000, 8000 Schlüssel brauchen 0,4 s, 1,9 s, 9,5 s (Debug). Ein Native, der
+nach Textlänge bezahlt, ließe fremden Text weit über das Budget laufen. `std/toml.lyrs` liest und schreibt deshalb
+selbst, wie `std/json.lyrs`; Maßstab ist TOML 1.0.0, geprüft gegen Pythons `tomllib`. Fehlende Schlüssel geben
+`Toml.Null` wie bei `Json`; `format` wirft, wo TOML etwas nicht sagen kann. Datum und Zeit sind ein eigener Typ des
+Moduls, weil die Typen von `std.time` nur mit dem Recht `clock` zu nennen sind.
+
 ## SC — Slices (Plan, 2026-12-10)
 
 Anlass und Entscheidungen: 15 (erweitert 2026-12-10), 01 S1/S4, 07 Top, 12. Reihenfolge nach

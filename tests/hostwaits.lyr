@@ -1,0 +1,268 @@
+// A function of the host that answers later: its call parks the script's task, the host answers
+// through the instance, and the task goes on at the next step, idle or call.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { vmOf };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    HostWait,
+    Instance,
+    InstanceMisuse,
+    InstancePhase,
+    Step,
+};
+import lyric_script.vm.value { Callback, HostFailure, StructValue, Value };
+
+let source: string = "struct LoadError :: [Error] {\n    code: int\n    fn message(): string\n}\nfn next(): int\nfn load(name: string): string throws LoadError\nfn keep(f: fn() -> int): void\n";
+
+// what the host holds: the waits asked for, a kept callback
+class Held {
+    waits: List<HostWait>,
+    var kept: ?Callback = null,
+}
+
+fn loaded(held: Held, script: string): Instance {
+    let vm = vmOf();
+    try! vm.host("app", source);
+    try! vm.implement(
+        "app",
+        "next",
+        (caller, args) => {
+            held.waits.push(try! caller.park());
+            Value.Void
+        }
+    );
+    try! vm.implement(
+        "app",
+        "load",
+        (caller, args) => {
+            held.waits.push(try! caller.park());
+            Value.Void
+        }
+    );
+    try! vm.implement(
+        "app",
+        "keep",
+        (caller, args) => {
+            match (args[0]) {
+                .Callback(cb) => {
+                    try! caller.keep(cb);
+                    held.kept = cb;
+                }
+                _ => { }
+            }
+            Value.Void
+        }
+    );
+    try! vm.implement("app", "LoadError.message", (_, _args) => Value.Str("not loaded"));
+    var inst = try! vm.load("t.lyrs", "import host.app { next, load, keep, LoadError }\n" + script);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn held(): Held {
+    return Held { waits = List<HostWait>.new() };
+}
+
+fn shown(r: CallResult): string {
+    return match (r) {
+        .Ok(v) => match (v) {
+            .Int(i) => f"ok {i}",
+            .Str(s) => f"ok {s}",
+            _ => "ok",
+        },
+        .Panic(p) => f"{p.code}: {p.message}",
+        .Error(e) => f"error {e.typeName}",
+        .Suspended => "suspended",
+        .Stale => "stale",
+        _ => "other",
+    };
+}
+
+fn told(step: Step): string {
+    return match (step) {
+        .Waiting => "waiting",
+        .Done(r) => shown(r),
+    };
+}
+
+@Test
+fn aStartedCallWaitsForTheHostsAnswer(): void {
+    let h = held();
+    var inst = loaded(h, "fn twice(): int = next() + next()\n");
+    assertEq(told(try! inst.start("twice", [], Budget { })), "waiting");
+    assertEq(told(try! inst.step()), "waiting");
+    assertTrue(try! inst.answer(h.waits[0], Value.Int(20)));
+    assertEq(told(try! inst.step()), "waiting");
+    assertTrue(try! inst.answer(h.waits[1], Value.Int(22)));
+    assertEq(told(try! inst.step()), "ok 42");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+}
+
+@Test
+fn anAnswerIsGivenOnce(): void {
+    let h = held();
+    var inst = loaded(h, "fn one(): int = next()\n");
+    try! inst.start("one", [], Budget { });
+    let other = held();
+    var second = loaded(other, "fn one(): int = next()\n");
+    try! second.start("one", [], Budget { });
+    var refused = 0;
+    try {
+        inst.answer(other.waits[0], Value.Int(1));
+    } catch (_: InstanceMisuse) {
+        refused += 1;
+    }
+    try! inst.answer(h.waits[0], Value.Int(1));
+    try {
+        inst.answer(h.waits[0], Value.Int(2));
+    } catch (_: InstanceMisuse) {
+        refused += 1;
+    }
+    assertEq(refused, 2);
+    assertEq(told(try! inst.step()), "ok 1");
+}
+
+@Test
+fn anAnswerOfAnotherTypeIsAPanic(): void {
+    let h = held();
+    var inst = loaded(h, "fn one(): int = next()\n");
+    try! inst.start("one", [], Budget { });
+    assertTrue(try! inst.answer(h.waits[0], Value.Str("no")));
+    assertEq(
+        told(try! inst.step()),
+        "LYS-RT0900: host.app.next gave a value of another type than it declares"
+    );
+}
+
+@Test
+fn aFailedAnswerIsThrownOrAPanic(): void {
+    let h = held();
+    var inst = loaded(
+        h,
+        "fn get(): string {\n    try {\n        return load(\"a\")\n    } catch (e: LoadError) {\n        return f\"code {e.code}\"\n    }\n}\n"
+    );
+    try! inst.start("get", [], Budget { });
+    let thrown = Value.Struct(StructValue { type = "app.LoadError", fields = [Value.Int(7)] });
+    try! inst.fail(h.waits[0], HostFailure { reason = "gone", error = thrown });
+    assertEq(told(try! inst.step()), "ok code 7");
+    try! inst.start("get", [], Budget { });
+    try! inst.fail(h.waits[1], HostFailure { reason = "no disk" });
+    assertEq(told(try! inst.step()), "LYS-RT0900: host.app.load failed: no disk");
+    // and an answer as any
+    try! inst.start("get", [], Budget { });
+    try! inst.answer(h.waits[2], Value.Str("text"));
+    assertEq(told(try! inst.step()), "ok text");
+}
+
+@Test
+fn aCallThatWaitsCannotWaitForTheHost(): void {
+    let h = held();
+    var inst = loaded(h, "fn one(): int = next()\nfn two(): int = 2\n");
+    assertEq(
+        shown(try! inst.call("one", [], Budget { })),
+        "LYS-RT0018: deadlock: every task waits, and 'host.app.next' answers later: such a call takes `start`"
+    );
+    assertTrue(!(try! inst.answer(h.waits[0], Value.Int(1))), "the call was given up");
+    assertEq(shown(try! inst.call("two", [], Budget { })), "ok 2");
+}
+
+@Test
+fn aDetachedTaskTakesItsAnswerAtTheNextCall(): void {
+    let h = held();
+    var inst = loaded(
+        h,
+        "var got = 0\nfn begin() {\n    spawnDetached {\n        got = next()\n    }\n}\nfn read(): int = got\n"
+    );
+    assertEq(shown(try! inst.call("begin", [], Budget { })), "ok");
+    assertEq(shown(try! inst.idle(Budget { })), "ok");
+    assertTrue(try! inst.answer(h.waits[0], Value.Int(5)));
+    assertEq(shown(try! inst.idle(Budget { })), "ok");
+    assertEq(shown(try! inst.call("read", [], Budget { })), "ok 5");
+}
+
+@Test
+fn aCancelledTaskTakesNoAnswer(): void {
+    let h = held();
+    var inst = loaded(
+        h,
+        "var seen = \"\"\nfn run(): string {\n    let t = spawn {\n        defer {\n            seen = seen + \"d\"\n        }\n        let n = next()\n        seen = seen + \"answered\"\n    }\n    sleep(Duration.ofMillis(1))\n    t.cancel()\n    try? t.await()\n    return seen\n}\n"
+    );
+    var step = try! inst.start("run", [], Budget { });
+    loop {
+        match (step) {
+            .Waiting => {
+                step = try! inst.step();
+            }
+            .Done(r) => {
+                assertEq(shown(r), "ok d");
+                break;
+            }
+        }
+    }
+    assertTrue(!(try! inst.answer(h.waits[0], Value.Int(1))), "nobody waits");
+}
+
+@Test
+fn aReloadDropsTheWaits(): void {
+    let h = held();
+    var inst = loaded(h, "fn begin() {\n    spawnDetached {\n        next()\n    }\n}\n");
+    try! inst.call("begin", [], Budget { });
+    let vm = vmOf();
+    try! vm.reload(inst, "t.lyrs", "fn begin() { }\n", Budget { });
+    assertTrue(!(try! inst.answer(h.waits[0], Value.Int(1))), "the old version's wait");
+}
+
+@Test
+fn aKeptCallbackIsStartedAndWaits(): void {
+    let h = held();
+    var inst = loaded(h, "fn begin() {\n    keep(() => next() + 1)\n}\n");
+    try! inst.call("begin", [], Budget { });
+    let cb = h.kept!;
+    assertEq(told(try! inst.startInvoke(cb, [], Budget { })), "waiting");
+    try! inst.answer(h.waits[0], Value.Int(9));
+    assertEq(told(try! inst.step()), "ok 10");
+    var refused = false;
+    try {
+        inst.startInvoke(Callback { instance = cb.instance, id = cb.id + 100 }, [], Budget { });
+    } catch (_: InstanceMisuse) {
+        refused = true;
+    }
+    assertTrue(refused);
+}
+
+@Test
+fn aCallbackUnderTheHostsFunctionCannotWaitForTheHost(): void {
+    let h = held();
+    let vm = vmOf();
+    try! vm.host("app", "fn next(): int\nfn run(f: fn() -> int): string\n");
+    try! vm.implement(
+        "app",
+        "next",
+        (caller, args) => {
+            h.waits.push(try! caller.park());
+            Value.Void
+        }
+    );
+    try! vm.implement(
+        "app",
+        "run",
+        (caller, args) => {
+            match (args[0]) {
+                .Callback(cb) => Value.Str(shown(try! caller.invoke(cb, []))),
+                _ => Value.Str("?"),
+            }
+        }
+    );
+    var inst = try! vm.load(
+        "t.lyrs",
+        "import host.app { next, run }\nfn go(): string = run(() => next())\n"
+    );
+    try! inst.init(Budget { });
+    assertEq(
+        shown(try! inst.call("go", [], Budget { })),
+        "ok LYS-RT0901: a callback the host calls in its function must end there: it would wait"
+    );
+    assertTrue(!(try! inst.answer(h.waits[0], Value.Int(1))));
+}

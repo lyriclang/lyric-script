@@ -419,6 +419,8 @@ class TaskState {
     var report: ?Report = null,
     // the script's handle of a spawned task; none for the run's first
     var handle: ?ScriptTask = null,
+    // the call of a function of the host it waits for the answer of
+    var hostWait: ?HostWait = null,
     // S6c1: the task it waits for, where it waits for one — a cancel takes it out of their
     // waiters —, and whether it gave way and stands in the queue
     var waitingOn: ?ScriptTask = null,
@@ -635,6 +637,11 @@ class RunShared {
     var tasks: List<ScriptTask>,
     // the functions a host may call, by name; made at the first call, dropped by a reload
     var exports: ?Map<string, Callable> = null,
+    // the wait a function of the host just asked for, until its call parks; how many calls wait
+    // for the host; a count that drops the waits of the tasks a reload dropped
+    var parking: ?HostWait = null,
+    var hostWaits: int = 0,
+    var generation: int = 0,
     // what the call in flight used, its resumes and steps included: fuel and bytes; the fuel left
     // at the last count, and the thread's byte count where the scheduler was entered
     var usedFuel: int = 0,
@@ -1151,6 +1158,7 @@ pub class Instance {
         shared.tasks = List<ScriptTask>.new();
         shared.timers = List<TimerEntry>.new();
         shared.pendingNatives = 0;
+        shared.hostWaits = 0;
         closeResources(shared);
         netCloseAll(shared.net);
         termEnd(shared.term);
@@ -1202,6 +1210,34 @@ pub class Instance {
         defer {
             this.give();
         }
+        let t = try this.invoked(cb, args);
+        if (t == null) {
+            return CallResult.Stale;
+        }
+        this.shared.pumping = true;
+        return resultOf(this.enterTask(t, budget), this.pending, this.shared.module);
+    }
+
+    /// Calls a kept callback as `invoke` does, but never waits, as `start` does.
+    pub mut fn startInvoke(
+        cb: Callback,
+        args: Value[],
+        budget: Budget
+    ): Step throws InstanceMisuse {
+        try this.take("a callback's call");
+        defer {
+            this.give();
+        }
+        let t = try this.invoked(cb, args);
+        if (t == null) {
+            return Step.Done(CallResult.Stale);
+        }
+        this.shared.pumping = false;
+        return this.stepped(this.enterTask(t, budget));
+    }
+
+    // the task of the kept callback `cb` with `args`; none where the script was reloaded since
+    mut fn invoked(cb: Callback, args: Value[]): ?TaskState throws InstanceMisuse {
         if (this.at != InstancePhase.Ready) {
             throw InstanceMisuse {
                 reason = f"a callback's call on an instance that is {phaseName(this.at)}",
@@ -1209,7 +1245,7 @@ pub class Instance {
         }
         // a callback of an earlier version of the script is gone (S9c; 01 S7c)
         if (cb.instance == this.shared.serial && cb.id < this.shared.firstCallback) {
-            return CallResult.Stale;
+            return null;
         }
         let e = try entryOf(this.shared, cb);
         if (!e.kept) {
@@ -1217,8 +1253,53 @@ pub class Instance {
         }
         let t = try callbackTask(this.shared, e, args);
         this.pending = e.sig.result.value;
-        this.shared.pumping = true;
-        return resultOf(this.enterTask(t, budget), this.pending, this.shared.module);
+        return t;
+    }
+
+    /// Answers a call that waits for the host (`Caller.park`) with `value`, only while the instance
+    /// is at rest: its task goes on at the next `step`, `idle` or call. A value of another type
+    /// than the function declares is a panic of the script then, as a returned one is. `false`
+    /// where nobody waits any more — the task was cancelled, or its version reloaded away —; an
+    /// answer given twice is the host's mistake.
+    pub mut fn answer(wait: HostWait, value: Value): bool throws InstanceMisuse {
+        return try this.reply(wait, value, null);
+    }
+
+    /// Answers a call that waits for the host with what it could not do, as a function that throws
+    /// `failure`; the rules of `answer`.
+    pub mut fn fail(wait: HostWait, failure: HostFailure): bool throws InstanceMisuse {
+        return try this.reply(wait, Value.Void, failure);
+    }
+
+    mut fn reply(
+        wait: HostWait,
+        value: Value,
+        failure: ?HostFailure
+    ): bool throws InstanceMisuse {
+        try this.take("an answer");
+        defer {
+            this.give();
+        }
+        let shared = this.shared;
+        if (wait.instance != shared.serial) {
+            throw InstanceMisuse { reason = "a wait of another instance" };
+        }
+        if (wait.state == WaitState.Answered) {
+            throw InstanceMisuse { reason = "a wait that was answered already" };
+        }
+        if (this.at == InstancePhase.Ended
+            || this.at == InstancePhase.Broken
+            || wait.state != WaitState.Waiting
+            || wait.generation != shared.generation) {
+            return false;
+        }
+        var mine = wait;
+        mine.state = WaitState.Answered;
+        mine.value = value;
+        mine.failure = failure;
+        shared.hostWaits -= 1;
+        shared.queue.push(wait.task!);
+        return true;
     }
 
     /// Lets go of a callback the host kept (S8f3c): it takes no call after.
@@ -1318,6 +1399,9 @@ pub class Instance {
         let ended = onOwnTask(
             () => cancelAll(shared, spend.fuel, untilDeadline(shared, spend), spend.alloc)
         );
+        // whatever still waited for the host is dropped with its task
+        shared.generation += 1;
+        shared.hostWaits = 0;
         spendOf(shared, spend);
         var abandoned = 0;
         for (h in shared.tasks) {
@@ -2838,6 +2922,10 @@ fn turns(shared: RunShared): Outcome {
             }
         }
     }
+    // a started call that waits for the host stays: the host answers and steps it
+    if (!shared.pumping && shared.hostWaits > 0) {
+        return Outcome.Switch;
+    }
     // a wait nothing can end (Lyric 5 10 §2 rule 12): the oldest task that waits for something
     // other than a task's end panics in its wait, with the frames of the call that waits; where
     // each waits for another, the oldest
@@ -2858,6 +2946,23 @@ fn turns(shared: RunShared): Outcome {
             found = true;
         }
     }
+    // where one of them waits for the host, the report names it and its function; a first task
+    // that waits so is given up, for nobody would take its end
+    var message = "deadlock: every task waits, and nothing can wake one";
+    for (x in alive) {
+        if (let wait = x.hostWait) {
+            if (wait.state == WaitState.Waiting) {
+                waiting = x;
+                message = f"deadlock: every task waits, and '{hostName(wait.decl!)}' answers later: such a call takes `start`";
+                break;
+            }
+        }
+    }
+    if (let f = shared.first) {
+        if (f.hostWait != null) {
+            f.orphan = unpark(f, shared);
+        }
+    }
     let trace = List<string>.new();
     if (let w = waiting) {
         for (frame in traceOf(module, w.frames, w.fi, w.pc)) {
@@ -2868,7 +2973,7 @@ fn turns(shared: RunShared): Outcome {
     return Outcome.Panic(
         ScriptPanic {
             code = "LYS-RT0018",
-            message = "deadlock: every task waits, and nothing can wake one",
+            message = message,
             trace = trace.toArray(),
         }
     );
@@ -3029,6 +3134,13 @@ fn unpark(st: TaskState, shared: RunShared): bool {
             st.nativeStop = null;
             stop();
         }
+    }
+    // and a wait for the host, which is told so when it answers
+    let h = st.hostWait;
+    if (h != null && h.state == WaitState.Waiting) {
+        h.state = WaitState.Gone;
+        shared.hostWaits -= 1;
+        parked = true;
     }
     // S6d3: and a sleep
     let e = st.sleeping;
@@ -3195,11 +3307,52 @@ let serials: Atomic<int> = Atomic<int>.new(0);
 /// (S8f3c): each level is a task of Lyric 5's with its own stack.
 let maxCallbackDepth: int = 64;
 
+/// Where a wait for the host stands: asked for by a function that still runs, waited for, answered,
+/// or given up with its task.
+enum WaitState :: [Equatable] {
+    Asked,
+    Waiting,
+    Answered,
+    Gone,
+}
+
+/// A call of a function of the host that is answered later (`Caller.park`): the host keeps it and
+/// gives the answer through the instance.
+pub class HostWait {
+    instance: int,
+    generation: int,
+    var state: WaitState = WaitState.Asked,
+    var task: ?TaskState = null,
+    var decl: ?HostDecl = null,
+    var value: Value = Value.Void,
+    var failure: ?HostFailure = null,
+}
+
 /// The call of an instance that called a function of the host (S8f3c): while that function runs, it
 /// calls the callbacks it was given and keeps those it calls later through the instance.
 pub class Caller {
     shared: RunShared,
     var active: bool = true,
+    var parked: ?HostWait = null,
+
+    /// Has this call answered later: the script's task waits, as at any wait, until the host gives
+    /// the answer with `Instance.answer` or `fail`. The function of the host returns `nothing()`.
+    /// Asked again, it is the same wait.
+    pub fn park(): HostWait throws InstanceMisuse {
+        if (!this.active) {
+            throw InstanceMisuse { reason = "a caller whose function of the host returned" };
+        }
+        if (let wait = this.parked) {
+            return wait;
+        }
+        let wait = HostWait {
+            instance = this.shared.serial,
+            generation = this.shared.generation,
+        };
+        var me = this;
+        me.parked = wait;
+        return wait;
+    }
 
     /// Calls the callback `cb` with `args`, of the types its parameters have, to its end, within the
     /// call's budget: nothing else of the instance runs meanwhile. A callback that would wait, that
@@ -3439,42 +3592,108 @@ fn hostCall(s: uint64[], r: HeapRef[], x: int, y: int, shared: RunShared): ?Nati
         }
     }
     let caller = Caller { shared = shared };
-    let shown = f"host.{h.decl.module}.{h.decl.name}";
+    let shown = hostName(h.decl);
     // a function that declares errors learns at `s[x + 1]` whether it threw one (S8f3b)
     if (h.decl.throws.length() > 0) {
         s[x + 1] = 0;
     }
     let v = try h.run(caller, args.toArray()) catch (e: HostFailure) {
         endCall(caller, lent);
-        if (let thrown = e.error) {
-            for (t in h.decl.throws) {
-                if (fits(thrown, t, shared.module)) {
-                    // the stub throws it: the error where a reference result goes, the flag set
-                    r[ri] = refOf(thrown, t, shared.module, shared.seed);
-                    s[x + 1] = 1;
-                    return null;
-                }
-            }
-            return NativeFault {
-                code = "LYS-RT0900",
-                message = f"{shown} threw an error it does not declare",
-            };
-        }
-        return NativeFault { code = "LYS-RT0900", message = f"{shown} failed: {e.message()}" };
+        return failedBy(h.decl, e, s, r, x, ri, shared);
     };
     endCall(caller, lent);
-    if (!fits(v, h.decl.result, shared.module)) {
+    if (let wait = caller.parked) {
+        if (v != Value.Void) {
+            return NativeFault {
+                code = "LYS-RT0900",
+                message = f"{shown} asked to answer later and gave a value",
+            };
+        }
+        wait.decl = h.decl;
+        shared.parking = wait;
+        return null;
+    }
+    return givenBy(h.decl, v, s, r, x, ri, shared);
+}
+
+/// The name a panic says of a function of the host.
+fn hostName(decl: HostDecl): string {
+    return f"host.{decl.module}.{decl.name}";
+}
+
+/// The value `v` of the function `decl` of the host, put where its call takes it: `s[x]`, or
+/// `r[ri]`, the register behind its reference arguments.
+fn givenBy(
+    decl: HostDecl,
+    v: Value,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    ri: int,
+    shared: RunShared
+): ?NativeFault {
+    if (!fits(v, decl.result, shared.module)) {
         return NativeFault {
             code = "LYS-RT0900",
-            message = f"{shown} gave a value of another type than it declares",
+            message = f"{hostName(decl)} gave a value of another type than it declares",
         };
     }
-    if (isScalarAt(h.decl.result)) {
+    if (isScalarAt(decl.result)) {
         s[x] = bitsOf(v);
-    } else if (h.decl.result != Boundary.Void) {
-        r[ri] = refOf(v, h.decl.result, shared.module, shared.seed);
+    } else if (decl.result != Boundary.Void) {
+        r[ri] = refOf(v, decl.result, shared.module, shared.seed);
     }
     return null;
+}
+
+/// What the function `decl` of the host could not do: an error it declares is thrown by its stub,
+/// anything else is a panic.
+fn failedBy(
+    decl: HostDecl,
+    e: HostFailure,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    ri: int,
+    shared: RunShared
+): ?NativeFault {
+    if (let thrown = e.error) {
+        for (t in decl.throws) {
+            if (fits(thrown, t, shared.module)) {
+                // the stub throws it: the error where a reference result goes, the flag set
+                r[ri] = refOf(thrown, t, shared.module, shared.seed);
+                s[x + 1] = 1;
+                return null;
+            }
+        }
+        return NativeFault {
+            code = "LYS-RT0900",
+            message = f"{hostName(decl)} threw an error it does not declare",
+        };
+    }
+    return NativeFault { code = "LYS-RT0900", message = f"{hostName(decl)} failed: {e.message()}" };
+}
+
+/// The host's answer to the call at `x`, `y` (`hostCall`'s), taken by the task that waited for it.
+fn answeredBy(
+    wait: HostWait,
+    s: uint64[],
+    r: HeapRef[],
+    x: int,
+    y: int,
+    shared: RunShared
+): ?NativeFault {
+    let decl = wait.decl!;
+    var ri = y;
+    for (p in decl.params) {
+        if (!isScalarAt(p)) {
+            ri += 1;
+        }
+    }
+    if (let e = wait.failure) {
+        return failedBy(decl, e, s, r, x, ri, shared);
+    }
+    return givenBy(decl, wait.value, s, r, x, ri, shared);
 }
 
 /// The end of a function of the host (S8f3c): its caller takes no call after, and the callbacks it was
@@ -6391,6 +6610,24 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 pc += 1;
             }
             .CallN => {
+                // a call the host answers later, taken up again: its answer, or the cancel
+                if (t.hostWait != null) {
+                    let wait = t.hostWait!;
+                    t.hostWait = null;
+                    if (wait.state == WaitState.Gone) {
+                        if (br + f.refs + 1 > r.length()) {
+                            r = growRefs(r, br + f.refs + 1);
+                        }
+                        r[br + f.refs] = newCancelled(module);
+                        inject = true;
+                        continue;
+                    }
+                    if (let fault = answeredBy(wait, s, r, bs + b, br + c, shared)) {
+                        return panicOut(module, frames, fi, pc, fault.code, fault.message);
+                    }
+                    pc += 1;
+                    continue;
+                }
                 if (let fault = callNative(nativeOf(a), s, r, bs + b, br + c, shared)) {
                     return panicOut(module, frames, fi, pc, fault.code, fault.message);
                 }
@@ -6401,6 +6638,33 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                         return Outcome.Exit(code);
                     }
                     return suspendAt(t, s, r, fi, pc, bs, br, report, frames);
+                }
+                if (shared.parking != null) {
+                    let wait = shared.parking!;
+                    shared.parking = null;
+                    let own = t.handle;
+                    if (own != null && own.cancelled) {
+                        wait.state = WaitState.Gone;
+                        if (br + f.refs + 1 > r.length()) {
+                            r = growRefs(r, br + f.refs + 1);
+                        }
+                        r[br + f.refs] = newCancelled(module);
+                        inject = true;
+                        continue;
+                    }
+                    wait.state = WaitState.Waiting;
+                    wait.task = t;
+                    shared.hostWaits += 1;
+                    t.hostWait = wait;
+                    t.s = s;
+                    t.r = r;
+                    t.fi = fi;
+                    t.pc = pc;
+                    t.bs = bs;
+                    t.br = br;
+                    t.report = report;
+                    t.frames = frames;
+                    return Outcome.Switch;
                 }
                 pc += 1;
             }

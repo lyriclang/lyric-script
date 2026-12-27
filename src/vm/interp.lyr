@@ -635,6 +635,12 @@ class RunShared {
     var tasks: List<ScriptTask>,
     // the functions a host may call, by name; made at the first call, dropped by a reload
     var exports: ?Map<string, Callable> = null,
+    // what the call in flight used, its resumes and steps included: fuel and bytes; the fuel left
+    // at the last count, and the thread's byte count where the scheduler was entered
+    var usedFuel: int = 0,
+    var usedAlloc: int = 0,
+    var countedFuel: int = 0,
+    var countedBytes: int = 0,
     // the first task to end with an error or a panic: what the top level's end gives (07 End;
     // Lyric 5 10 §4 rule 2, §5 rule 3) — a later failure is none of the scope's
     var failed: ?ScriptTask = null,
@@ -811,6 +817,12 @@ pub struct MigrateError :: [Error] {
     }
 }
 
+/// What a call used, its resumes and steps included: fuel units and allocated bytes.
+pub struct Spent :: [Debug] {
+    pub fuel: int,
+    pub alloc: int,
+}
+
 /// A script loaded to be called (01 S9, S11; 07 Top; S8a1): its globals, tasks and timers live
 /// from `init` to `close`. `init` runs the top level once, then `call` runs a function of the
 /// module as the first task of that call. A task the call leaves waiting — detached, or on a
@@ -863,6 +875,27 @@ pub class Instance {
     /// What halted the call in flight, where one is halted (S8c).
     pub fn haltedBy(): ?Halt {
         return if (this.at == InstancePhase.Suspended) this.shared.halt else null;
+    }
+
+    /// What the last `init`, `call`, `start`, `invoke`, `idle` or `reload` used, together with every
+    /// `resume` and `step` that went on with it: the fuel units, counted with or without a limit,
+    /// and the bytes the thread allocated while the script's tasks ran or were waited for.
+    pub fn spent(): Spent {
+        return Spent { fuel = this.shared.usedFuel, alloc = this.shared.usedAlloc };
+    }
+
+    /// Where the halted call stands, as a panic's trace has it: the task that goes on first with a
+    /// `resume`, its innermost frame first; empty where no call is halted.
+    pub fn haltedAt(): string[] {
+        let shared = this.shared;
+        if (this.at != InstancePhase.Suspended) {
+            return [];
+        }
+        let next = if (shared.head < shared.queue.length()) shared.queue[shared.head] else shared.first;
+        if (let t = next) {
+            return traceOf(shared.module, t.frames, t.fi, t.pc);
+        }
+        return [];
     }
 
     /// Runs the script's top level (07 Top) within `budget`.
@@ -1065,6 +1098,7 @@ pub class Instance {
             throw InstanceMisuse { reason = f"idle on an instance that is {phaseName(this.at)}" };
         }
         let shared = this.shared;
+        resetSpent(shared);
         if (shared.head >= shared.queue.length() && shared.timers.length() == 0) {
             return CallResult.Ok(Value.Void);
         }
@@ -1146,6 +1180,7 @@ pub class Instance {
 
     mut fn enterTask(main: TaskState, budget: Budget): Outcome {
         let shared = this.shared;
+        resetSpent(shared);
         let fuel = budget.fuel;
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
@@ -1272,6 +1307,7 @@ pub class Instance {
         }
         // c: the tasks end where they stand, with `Cancelled`, on the old code and the old data
         this.at = InstancePhase.Running;
+        resetSpent(shared);
         // one budget for the whole reload: the task cancel, each default and the new top level
         // spend from it, each starting with what the calls before it left
         let spend = Spend {
@@ -2662,7 +2698,9 @@ fn closeResources(shared: RunShared): void {
 /// through here, so here its end restores the terminal (12 rule 52).
 fn schedule(shared: RunShared): Outcome {
     termGoOn(shared.term);
+    shared.countedBytes = threadAllocatedBytes();
     let out = turns(shared);
+    count(shared);
     match (out) {
         .Switch => { }
         .Suspended => {
@@ -3331,6 +3369,11 @@ fn runCallback(t: TaskState, shared: RunShared): Outcome {
                 if (sliced(shared) && refill(shared)) {
                     continue;
                 }
+                if (sliced(shared)) {
+                    // the slice is over: nothing of it is left to count
+                    shared.granted = 0;
+                    shared.carry = 0;
+                }
                 shared.budget = 0;
                 return callbackFault("the call's budget ended in it");
             }
@@ -3555,6 +3598,7 @@ fn callNative(
         }
         .OsExit => {
             shared.exitCode = s[x] as int;
+            shared.carry = if (shared.budget > 0) shared.budget else 0;
             shared.budget = -2;
         }
         // the whole environment, `name=value` each and a NUL after it (S7h2)
@@ -8944,13 +8988,39 @@ fn bigTwo(
     return null;
 }
 
+/// The fuel a budget without a limit is counted against: no run reaches its end.
+let unmetered: int = 1 << 62;
+
+/// Adds to what the call used what went since the last count: the fuel the slice and the call have
+/// left (`budget`, `fuelLeft`, once out of budget `carry`), and the thread's bytes.
+fn count(shared: RunShared): void {
+    var left = shared.budget;
+    if (left < 0) {
+        left = shared.carry;
+    } else if (sliced(shared)) {
+        left = shared.fuelLeft - (shared.granted - left);
+    }
+    shared.usedFuel += shared.countedFuel - left;
+    shared.countedFuel = left;
+    let bytes = threadAllocatedBytes();
+    shared.usedAlloc += bytes - shared.countedBytes;
+    shared.countedBytes = bytes;
+}
+
+fn resetSpent(shared: RunShared): void {
+    shared.usedFuel = 0;
+    shared.usedAlloc = 0;
+}
+
 /// Fuel units a slice gives under a deadline (S8b2): the clock is read between slices, not at every
 /// backward jump.
 let deadlineSlice: int = 10000;
 
-/// Starts a call's budget (01 S5a; S8b1, S8b2): `fuel` units, -1 without a limit; `deadline`
+/// Starts a call's budget (01 S5a; S8b1, S8b2): `limit` units of fuel, -1 without a limit; `deadline`
 /// nanoseconds from now, -1 for none — then the fuel comes in slices.
-fn startBudget(shared: RunShared, fuel: int, deadline: int, alloc: int): void {
+fn startBudget(shared: RunShared, limit: int, deadline: int, alloc: int): void {
+    let fuel = if (limit < 0) unmetered else limit;
+    shared.countedFuel = fuel;
     shared.carry = 0;
     shared.need = 1;
     shared.fuelLeft = fuel;
@@ -8963,7 +9033,7 @@ fn startBudget(shared: RunShared, fuel: int, deadline: int, alloc: int): void {
         shared.budget = fuel;
         return;
     }
-    let grant = if (fuel >= 0 && fuel < deadlineSlice) fuel else deadlineSlice;
+    let grant = if (fuel < deadlineSlice) fuel else deadlineSlice;
     shared.budget = grant;
     shared.granted = grant;
 }

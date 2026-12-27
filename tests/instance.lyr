@@ -284,3 +284,78 @@ fn aReloadChangesTheFunctionsAHostFinds(): void {
     assertEq(scalar(try! inst.call("kept", [], Budget { })), 3);
     assertEq(scalar(try! inst.call("new", [], Budget { })), 4);
 }
+
+// a budget of each kind: none, one that cuts the fuel into slices, both together
+fn budgets(): Budget[] {
+    let far = Duration.ofSecs(1000);
+    return [
+        Budget { },
+        Budget { fuel = 100000 },
+        Budget { deadline = far },
+        Budget { alloc = 1 << 30 },
+        Budget { fuel = 100000, deadline = far },
+    ];
+}
+
+@Test
+fn howACallEndsDoesNotChangeWhatItUsed(): void {
+    let source = "fn one(): int = 1\nfn quit() {\n    one()\n    one()\n    exit(0)\n}\nfn boom() {\n    one()\n    one()\n    panic(\"no\")\n}\nfn fail() {\n    one()\n    one()\n    throw Exception.new(\"no\")\n}\n";
+    for (name in ["quit", "boom", "fail"]) {
+        var first = -1;
+        for (b in budgets()) {
+            let inst = ready(source);
+            try! inst.call(name, [], b);
+            let used = inst.spent().fuel;
+            if (first < 0) {
+                first = used;
+                assertTrue(used >= 2 && used < 20, f"{name}: {used}");
+            }
+            assertEq(used, first, f"{name} under {b.fuel}, {b.alloc}");
+        }
+    }
+}
+
+// a function of the host that runs the callback it is given
+fn probed(source: string): Instance {
+    let vm = vmOf();
+    try! vm.host("t", "fn probe(f: fn() -> int): void\n");
+    try! vm.implement(
+        "t",
+        "probe",
+        (caller, args) => {
+            match (args[0]) {
+                .Callback(cb) => {
+                    try! caller.invoke(cb, []);
+                }
+                _ => { }
+            }
+            Value.Void
+        }
+    );
+    var inst = try! vm.load("t.lyrs", "import host.t { probe }\n" + source);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+@Test
+fn whatACallbackUsedCountsHoweverItEnds(): void {
+    let far = Duration.ofSecs(1000);
+    let source = "fn spin(): int {\n    var i = 0\n    while (true) {\n        i += 1\n    }\n    return i\n}\nfn quitter(): int {\n    var i = 0\n    while (i < 50) {\n        i += 1\n    }\n    exit(1)\n    return 0\n}\nfn over(): int {\n    probe(spin)\n    var i = 0\n    while (i < 5) {\n        i += 1\n    }\n    return 1\n}\nfn left(): int {\n    probe(quitter)\n    return 2\n}\n";
+    for (b in [Budget { fuel = 100 }, Budget { fuel = 100, deadline = far }]) {
+        var inst = probed(source);
+        assertEq(scalar(try! inst.call("over", [], b)), -3000);
+        assertEq(inst.spent().fuel, 100);
+        try! inst.resume(Budget { });
+    }
+    var first = -1;
+    for (b in budgets()) {
+        var inst = probed(source);
+        assertEq(scalar(try! inst.call("left", [], b)), 2);
+        let used = inst.spent().fuel;
+        if (first < 0) {
+            first = used;
+            assertTrue(used >= 50 && used < 70, f"{used}");
+        }
+        assertEq(used, first, f"under {b.fuel}, {b.alloc}");
+    }
+}

@@ -3866,17 +3866,36 @@ gegen das Format der CI geprüft.
 leert zuerst stdout; unter `--json` ist jede Meldung eines Reloads ein Objekt; beide Beispiel-Hosts laden einen
 Mod neu und behalten seinen Zustand. Austrittskriterium erfüllt, sobald die CI auf allen Plattformen grün ist.
 
-## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-20)
+## Toolchain bis 1.0 (Entscheidung des Maintainers, 2026-12-27; ersetzt die vom 2026-12-20)
 
-- **Script wird auf Lyric 5.2 gesetzt und bleibt dort bis Lyric-Script 1.0.** 5.2 bringt Arbeit am
-  Frontend (Geschwindigkeit), am Formatter und am Checker, von der die Entwicklung selbst viel hat; ein
-  Wechsel je Release von Lyric kostet jedes Mal Formatierung, CI und den Abgleich der Spec.
-- **Bis 5.2 erscheint** nennen `lyric.toml`, `lyric5.pin` und die CI weiter 5.0.2. Lokal wird mit dem
-  neuesten stabilen Release gebaut und getestet (5.1.1 am 2026-12-20; es baut den Baum ohne Änderung, sein
-  Formatter will 12 Dateien anders). Der Baum wird einmal umgestellt, auf 5.2, nicht dazwischen.
-- **SIMD und Rohkomponenten (Unmanaged) kommen mit Lyric 5.3.** Ob und wo Compiler und VM sie nutzen,
-  klärt eine Analyse spätestens mit 5.3; sie darf nach 1.0 liegen und ist kein Teil eines Meilensteins
-  davor.
+- **Lyric-Script 1.0 steht auf Lyric 5.1.1.** 5.2 ist nicht erschienen, und 5.0.2 baut keine brauchbare Release-Fassung
+  (lyric#667, mit 5.1.0 geschlossen). `lyric.toml`, `lyric5.pin`, der Beispiel-Host und die CI wechseln
+  einmal (Slice S10k), mit ihnen das Format der Dateien, in denen 5.1.1 anders schreibt.
+- **Lyric 5.2 kommt in einer 1.x**, ebenso die Analyse zu SIMD und Rohkomponenten (Unmanaged) aus 5.3.
+
+## Der Weg zur 1.0 (Entscheidung des Maintainers, 2026-12-27)
+
+**1.0.0 ist der Kern.** Lyric-Script bietet Bausteine für jeden Abnehmer: Einer darf etwas anstoßen, gebaut wird es für alle, und die
+Einbettung selbst ist seine Sache. Der Schnitt gilt vor den Zeilen S11 bis S15 oben:
+
+| Slice | Inhalt | Prüfung |
+|---|---|---|
+| **S10j Bausteine der Einbettung** | ein Aufruf des Hosts kostet höchstens 5 µs (vorher 6,5, jetzt unter 2); `spent`, `haltedAt`; `cancel` verwirft einen angehaltenen Aufruf und behält die Instanz; eine Host-Funktion lässt ihren Task auf eine spätere Antwort des Hosts warten; `startInvoke`; der Host baut ein Skriptobjekt mit Feldern nach Namen und behält es über ein Neuladen | Unit-Tests, Kapitel 13, ein Beispiel-Host |
+| **S10l Die C-ABI zieht nach** | dieselben Bausteine und das Terminal (P75) für einen Host in C | `tests/c/abi.c`, der C-Beispiel-Host |
+| **S10k Toolchain 5.1.1** | der Wechsel; ein Release-Build in der CI, der die ganze Konformanz besteht (P31, P46, P48, P58); die Messpunkte im Release-Build | CI auf allen vier Zielen |
+| **S11a `test`** | `lyric-script test`: `@Test` in den Dateien eines Pakets oder in genannten, Filter, `--json`, Exit 0/1 | Fälle der Kommandozeile |
+| **S11b `fmt`** | `lyric-script fmt`, `--check`, `--diff`: ein Stil, Kommentare bleiben, zweimal formatiert ist einmal formatiert | die `std/*.lyrs` und alle Beispiele als Prüfmenge |
+| **S11c `explain`** | `explain LYS-…` aus `diagnostics.toml`, ins Programm eingebettet | Fälle |
+| **S12a Haltepunkte in der VM** | die Einbettungs-API hält an Datei und Zeile, geht Schritt für Schritt, zeigt Rahmen, Namen und Werte; ohne Debugger kostet es nichts Messbares | Unit-Tests, Kapitel 13 |
+| **S12b `dap`** | `lyric-script dap`: das Debug-Protokoll über die Standardströme, auf S12a | ein Testclient, ein gängiger Editor |
+| **S13a Archive** | je Tier-1-Ziel ein Archiv mit `lyric-script` und `lys`, `SHA256SUMS`, gebaut von der CI am Tag | herunterladen, entpacken, `hello` läuft |
+| **S14a Durchsicht** | jeder offene Punkt in STATUS: Was nach 1.0 ein Bruch wäre, wird vorher entschieden; der Rest bekommt „1.x" | STATUS |
+| **S14b Guide, Spec** | ein kurzer Guide (Einstieg, Skripte, Einbetten), CHANGELOG, die Spec auf 1.0.0 | Beispiele des Guides laufen in der CI |
+| **S15 Release** | Checkliste, Tag `v1.0.0` | ein fremdes Paket bindet den Tag als Git-Abhängigkeit ein und läuft |
+
+**In 1.x:** Sprachserver, REPL, Editor-Erweiterungen, `tree-sitter`, `doc`, `api`, Lints und `fix` über das Vorhandene hinaus, Doc-Tests, `pack`,
+minisign und der `dev`-Kanal, die Migration von 4.6. Ebenso P63 (Systemangaben), P64 (Kurzformen von `Command`), P67 (`Result<T, E>`)
+und P73 (`https`): Sie kommen hinzu und ändern nichts.
 
 ## Uhren aus der Runde „Script-Charakter" (2026-11-18, neu gestellt 2026-12-10)
 
@@ -4055,6 +4074,11 @@ gescheiterte Tasks, auf die niemand wartete. Offen: einige sehr lange Programme 
 panisch endet; Bytes, roher Modus und Größe kommen über die Symbole der Laufzeit. Wartezeiten sind `Duration`, ein
 Abbruch wirft `Cancelled`, und eine abgelaufene Wartezeit verliert kein Byte.
 
+**S10h ✔ (2026-12-24).** Wie geschnitten, dazu: Das Terminal gehört dem Host (Option `terminal`, sonst `Unsupported`; die Kommandozeile
+gibt es immer), und jedes Ende eines Laufs stellt es an einer Stelle wieder her (`schedule` in `interp.lyr`). Ein vom Budget
+angehaltener Lauf gibt es bis `resume` zurück. Regel 52 in Kapitel 12, Regel 2 in Kapitel 13. Grenzen: Ein von außen beendeter Prozess
+lässt die Konsole roh; unter Windows verliert die Laufzeit von Lyric 5 Zeichen jenseits der BMP. Linux und macOS sieht erst die CI.
+
 **S10d3 ✔ (2026-12-24).** Namen der Varianten, `variants()`, `fromName`, `reflect.module` mit Funktionen samt Wert, Attribute nach
 einem Neuladen aus der laufenden Fassung; Regeln 15–21 in Kapitel 11. Fragt die neue Fassung nirgends mehr nach dem Typ, endet
 `attributes()` mit `LYS-RT0007`: Einen Eintrag hat nur, wonach ein Programm fragt.
@@ -4064,8 +4088,12 @@ Interface-Werte statt Typparameter: eine Kopie je Typ, nicht je Typ und Format. 
 (`stars: int = 0`), wo Lyric 5 `Missing` wirft. `json.decode<T>` nimmt Text oder `Json`. Reihenfolge: codec und JSON, dann TOML,
 dann das Zielprogramm „Daten" in der CI.
 
-**Noch in S10 zu entscheiden:** was P63 (Systemangaben wie `uname`, Last, CPU-Zeit eines Kindes), P64 (Kurzformen von
-`Command`) und P67 (`Result<T, E>`) auf S10 gelegt haben und kein Slice nennt.
+**S10e ✔ (2026-12-27).** `std.codec` und die Synthese von `Codable`; `decode`, `encode` und `toJson`/`toToml` für JSON und TOML; das Zielprogramm
+„Daten" läuft in der CI gegen einen Server in Script. Die Adresse kommt aus `args`, denn `https` fehlt. Regeln 53 und 54 in Kapitel 12.
+Dabei behoben: ein statischer Member in einer generischen Instanz bekam keine eigene Kopie, und Daten-Attribute stehen jetzt auch an
+generischen Deklarationen (`LYS-SEM0067` meldet nichts mehr).
+
+**P63, P64 und P67** gehen nach 1.x („Der Weg zur 1.0").
 
 ## SC — Slices (Plan, 2026-12-10)
 

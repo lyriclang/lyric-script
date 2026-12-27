@@ -81,7 +81,7 @@ import std.crypto { randomUint64 };
 import std.path { join as pathJoin, separator as pathSeparator };
 import std.random { Random };
 import std.sync { Atomic };
-import std.task { Cancelled, Channel, Select, sleep, spawn, spawnDetached, yieldNow };
+import std.task { Cancelled, Channel, Select, TaskScope, sleep, spawn, spawnDetached, yieldNow };
 import std.time { Duration, Instant, Monotonic, TimeError as HostTimeError, Zone as HostZone };
 import lyric_script.vm.bigint {
     Big,
@@ -304,7 +304,7 @@ class FrameStack {
 
     static fn new(): FrameStack {
         return FrameStack {
-            data = [CallFrame { function = 0, pc = 0, baseS = 0, baseR = 0 }] * 256,
+            data = [CallFrame { function = 0, pc = 0, baseS = 0, baseR = 0 }] * 8,
         };
     }
 
@@ -363,13 +363,28 @@ pub fn execute(
 
 /// What `job` gives, run on a Lyric 5 task of its own: a panic of the VM itself becomes
 /// `Outcome.Panic` with the code `LYS-ICE0001`.
+///
+/// The caller gives way once, which is all a job that does not wait takes. One that waits leaves the
+/// thread to the other tasks and wakes the caller with its end; a job that panicked sends nothing,
+/// and the timer finds it. A cancel of the caller does not reach the job.
 fn onOwnTask(job: fn() -> Outcome): Outcome {
-    let task = spawn(job);
+    let done = Channel<bool>.new(1);
+    let task = spawn(
+        () => {
+            let out = job();
+            try? done.send(true);
+            return out;
+        }
+    );
+    try? yieldNow();
     while (!task.isDone()) {
-        try? yieldNow();
-        // a VM that sleeps until a timer leaves this task nothing to wait for: no spinning (S6d3)
-        if (!task.isDone()) {
-            try? sleep(Duration.ofMillis(1));
+        try {
+            Select.on(done, (_) => { }).timeout(Duration.ofMillis(20), () => { }).run();
+        } catch (_) {
+            // in a cancelled caller no wait waits: a scope still lets the job run
+            let scope = TaskScope.new();
+            scope.spawn(() => { });
+            try! scope.close();
         }
     }
     return match (task.status()) {
@@ -618,6 +633,8 @@ class RunShared {
     // the objects numbered so far, for a hash by identity (01 S8; S7d1)
     var objects: int = 0,
     var tasks: List<ScriptTask>,
+    // the functions a host may call, by name; made at the first call, dropped by a reload
+    var exports: ?Map<string, Callable> = null,
     // the first task to end with an error or a panic: what the top level's end gives (07 End;
     // Lyric 5 10 §4 rule 2, §5 rule 3) — a later failure is none of the scope's
     var failed: ?ScriptTask = null,
@@ -966,12 +983,16 @@ pub class Instance {
         if (this.at != InstancePhase.Ready) {
             throw InstanceMisuse { reason = f"a call on an instance that is {phaseName(this.at)}" };
         }
-        var found: ?Callable = null;
-        for (x in this.shared.module.exports) {
-            if (x.name == name) {
-                found = x;
+        var known = this.shared.exports;
+        if (known == null) {
+            let all = Map<string, Callable>.new();
+            for (x in this.shared.module.exports) {
+                all.insert(x.name, x);
             }
+            this.shared.exports = all;
+            known = all;
         }
+        let found = known![name];
         if (found == null) {
             throw InstanceMisuse {
                 reason = f"the script has no function '{name}' a host may call",
@@ -1499,6 +1520,7 @@ pub class Instance {
         shared.gr = gr;
         shared.interning = interning;
         shared.hosts = hosts;
+        shared.exports = null;
         shared.carriedDecls = carried;
         shared.callbacks.clear();
         shared.firstCallback = shared.nextCallback;
@@ -2561,21 +2583,25 @@ fn forgetEnded(shared: RunShared): void {
         shared.queue = rest;
         shared.head = 0;
     }
-    let live = List<ScriptTask>.new();
-    for (t in shared.tasks) {
-        if (t.result == null) {
-            live.push(t);
+    if (shared.tasks.length() > 0) {
+        let live = List<ScriptTask>.new();
+        for (t in shared.tasks) {
+            if (t.result == null) {
+                live.push(t);
+            }
         }
+        shared.tasks = live;
     }
-    shared.tasks = live;
     // what the script closed itself an abort need not close (S8b3)
-    let open = List<HeapRef>.new();
-    for (h in shared.resources) {
-        if (!isClosed(h)) {
-            open.push(h);
+    if (shared.resources.length() > 0) {
+        let open = List<HeapRef>.new();
+        for (h in shared.resources) {
+            if (!isClosed(h)) {
+                open.push(h);
+            }
         }
+        shared.resources = open;
     }
-    shared.resources = open;
 }
 
 /// A file, a directory or a child the script made, held for an abort to close (S8b3).
@@ -9055,9 +9081,9 @@ fn spend(budget: int): int {
     return budget - 1;
 }
 
-/// The length a register stack grows to so that it holds `need`: at least 256, doubling.
+/// The length a register stack grows to so that it holds `need`: at least 32, doubling.
 fn grown(have: int, need: int): int {
-    var n = if (have < 256) 256 else have;
+    var n = if (have < 32) 32 else have;
     while (n < need) {
         n *= 2;
     }

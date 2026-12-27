@@ -3,9 +3,13 @@
 // leaves it ready, the budget and `exit` stop it, and what a call leaves waiting goes on in the
 // next one.
 import std.collections { List };
+import std.task { sleep, spawn };
+import std.sync { Atomic };
 import std.test { assertEq, assertTrue };
+import std.time { Duration };
 import lyric_script.compiler.checker { ProgramUnit, checkModule };
 import lyric_script.compiler.codegen { generate };
+import lyric_script.embed { vmOf };
 import lyric_script.loader { loadProgram };
 import lyric_script.vm.interp {
     Budget,
@@ -149,4 +153,57 @@ fn aClosedInstanceTakesNoCall(): void {
     inst.close();
     assertTrue(inst.phase() == InstancePhase.Ended);
     assertTrue(refuses(inst, "f"), "a closed instance");
+}
+
+@Test
+fn aCallDeepInItsStackGrowsItsRegisters(): void {
+    let inst = ready(
+        "fn down(n: int, a: int, b: int, s: string): int {\n    if (n == 0) {\n        return a + b + s.length()\n    }\n    let c = a + 1\n    let t = s\n    return down(n - 1, c, b, t)\n}\nfn run(): int = down(3000, 0, 1, \"ab\")\n"
+    );
+    assertEq(scalar(try! inst.call("run", [], Budget { })), 3003);
+    assertEq(scalar(try! inst.call("run", [], Budget { })), 3003);
+}
+
+@Test
+fn aCallThatWaitsLeavesTheThreadToTheHostsTasks(): void {
+    let inst = ready("fn nap(): int {\n    sleep(Duration.ofMillis(50))\n    return 7\n}\n");
+    let ran = Atomic<bool>.new(false);
+    let other = spawn(
+        () => {
+            var mine = ran;
+            mine.store(true);
+        }
+    );
+    assertEq(scalar(try! inst.call("nap", [], Budget { })), 7);
+    assertTrue(ran.load(), "the other task had its turn");
+    try! other.await();
+}
+
+@Test
+fn aCancelledHostsCallStillEnds(): void {
+    let inst = ready("fn nap(): int {\n    sleep(Duration.ofMillis(30))\n    return 7\n}\n");
+    let got = Atomic<int>.new(0);
+    var work = spawn(
+        () => {
+            var i = inst;
+            var mine = got;
+            mine.store(scalar(try! i.call("nap", [], Budget { })));
+        }
+    );
+    try! sleep(Duration.ofMillis(5));
+    work.cancel();
+    try? work.await();
+    assertEq(got.load(), 7);
+}
+
+@Test
+fn aReloadChangesTheFunctionsAHostFinds(): void {
+    let vm = vmOf();
+    var inst = try! vm.load("t.lyrs", "fn old(): int = 1\nfn kept(): int = 2\n");
+    try! inst.init(Budget { });
+    assertEq(scalar(try! inst.call("old", [], Budget { })), 1);
+    try! vm.reload(inst, "t.lyrs", "fn kept(): int = 3\nfn new(): int = 4\n", Budget { });
+    assertTrue(refuses(inst, "old"), "the old function is gone");
+    assertEq(scalar(try! inst.call("kept", [], Budget { })), 3);
+    assertEq(scalar(try! inst.call("new", [], Budget { })), 4);
 }

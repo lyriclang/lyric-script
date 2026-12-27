@@ -272,6 +272,7 @@ fn checkModule(
     c.fillTextSlot();
     c.fillDebugSlot();
     c.instantiate();
+    c.reportCodecMembers();
     return Checked {
         program = c.program(),
         errors = c.errors.toArray(),
@@ -346,7 +347,20 @@ let targetMarkers: string[] = [
     "OnAny",
 ];
 
-/// A clause's head: the test it makes of the error, the types it takes (none for every error),
+fn diagnosticAt(code: string, message: string, help: ?string, at: Span): Diagnostic {
+    return Diagnostic {
+        code = code,
+        message = message,
+        start = at.start,
+        end = at.end,
+        line = at.line,
+        column = at.column,
+        help = help,
+        file = at.file,
+    };
+}
+
+/// What a `@Codec` says, its defaults where none stands.'s head: the test it makes of the error, the types it takes (none for every error),
 /// the statement that binds the error.
 struct ClauseHead {
     test: ?TExpr,
@@ -818,6 +832,11 @@ class Checker {
     var reflect: Reflection = Reflection { },
     var constants: Map<string, ConstDecl> = Map<string, ConstDecl>.new(),
     var codecTasks: CodecTask[] = [],
+    /// The members the compiler writes, by where each is declared: the list's entry that asks for it.
+    var codecMembers: Map<string, Span> = Map<string, Span>.new(),
+    /// In the check of such a member: that entry, and what was found there, which has no place of its own.
+    var codecAt: ?Span = null,
+    var codecErrors: List<Diagnostic> = List<Diagnostic>.new(),
     // the functions by where they stand, and the parts of the attribute under way
     var fnAt: Map<string, int> = Map<string, int>.new(),
     var constantParts: int = 0,
@@ -1914,6 +1933,7 @@ class Checker {
         for (wanted in [task.encodes, task.decodes]) {
             if (wanted) {
                 let span = memberSpan(task.decl, k);
+                this.codecMembers.insert(f"{span.file}:{span.start}", task.at);
                 if (let at = this.fnAt.get(f"{span.file}:{span.start}")) {
                     let signature = if (k == 0) encodeSignature() else decodeSignature();
                     let body = if (k == 0) encode else decode;
@@ -1952,6 +1972,10 @@ class Checker {
         var default: ?Expr = null;
         if (let d = decl) {
             default = d.default;
+        }
+        // a type that did not resolve has its own error: nothing is written for it
+        if (this.holdsUnknown(ty)) {
+            return null;
         }
         // a part left out is read as one the data lacks, and written nowhere
         if (own.skip) {
@@ -2102,7 +2126,7 @@ class Checker {
     }
 
     mut fn warn(code: string, message: string, at: Span): void {
-        if (this.ctx.fixing) {
+        if (this.ctx.fixing || this.codecAt != null) {
             return;
         }
         this.warnings.push(
@@ -2124,18 +2148,22 @@ class Checker {
         if (this.ctx.fixing) {
             return;
         }
-        this.errors.push(
-            Diagnostic {
-                code = code,
-                message = message,
-                start = at.start,
-                end = at.end,
-                line = at.line,
-                column = at.column,
-                help = help,
-                file = at.file,
+        // a member the compiler wrote has no text to point at: its list's entry stands for it
+        if (let entry = this.codecAt) {
+            this.codecErrors.push(diagnosticAt(code, message, help, entry));
+            return;
+        }
+        this.errors.push(diagnosticAt(code, message, help, at));
+    }
+
+    /// What was found in the members the compiler wrote, where nothing else was: an error of the script's own
+    /// is what leads to it, and says it better.
+    mut fn reportCodecMembers(): void {
+        if (this.errors.isEmpty()) {
+            for (d in this.codecErrors) {
+                this.errors.push(d);
             }
-        );
+        }
     }
 
     /// A literal where its place's type takes it through a literal protocol (03 Lit): the type's
@@ -7456,7 +7484,7 @@ class Checker {
                 _ => this.errorHelp(
                     "LYS-SEM0011",
                     f"there is no attribute '@{a.name}'",
-                    lyric5AttributeHelp(a.name),
+                    lyric5AttributeHelp(a.name) ?? libraryAttributeHelp(a.name),
                     a.span
                 ),
             }
@@ -9502,6 +9530,11 @@ class Checker {
         this.mod = fileModule(decl.span.file);
         defer {
             this.mod = savedMod;
+        }
+        let savedCodecAt = this.codecAt;
+        this.codecAt = this.codecMembers.get(f"{decl.span.file}:{decl.span.start}");
+        defer {
+            this.codecAt = savedCodecAt;
         }
         if (this.fnStates[k] == .Declared) {
             this.fnStates[k] = FnState.Inferring;
@@ -26132,6 +26165,11 @@ fn isThis(e: Expr): bool {
 /// What to write instead of one of Lyric 5's attributes that the compiler's list lacks (design/v1
 /// 02 D7 rule 3, 11 rule 1), the hint the parser gives the same names where one stands as a value;
 /// `null` for a name that is none of Lyric 5's.
+/// The data attributes the standard library declares: a script imports the one it writes.
+fn libraryAttributeHelp(name: string): ?string {
+    return if (name == "Codec") "write `import std.codec { Codec }`" else null;
+}
+
 fn lyric5AttributeHelp(name: string): ?string {
     if (name == "When") {
         return "write the condition as an `if` in the code that runs";

@@ -26,10 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { rid: linux-x64, os: ubuntu-latest }
-          - { rid: linux-arm64, os: ubuntu-24.04-arm }
-          - { rid: win-x64, os: windows-latest }
-          - { rid: osx-arm64, os: macos-latest }
+          - { rid: linux-x64, os: ubuntu-latest, target: x86_64-linux-gnu.2.31 }
+          - { rid: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-linux-gnu.2.31 }
+          - { rid: win-x64, os: windows-latest, target: x86_64-windows-gnu }
+          - { rid: osx-arm64, os: macos-latest, target: aarch64-macos.13.0 }
 
     steps:
       - name: Checkout
@@ -65,10 +65,20 @@ jobs:
           lyric5=lyric5/lyric; [ "${{ runner.os }}" = "Windows" ] && lyric5=lyric5/lyric.exe
           "$lyric5" toolchain install zig
 
+      # For the machine's own triple Lyric 5.1.1 names zig no target, not even with --target, and
+      # zig then compiles for the runner's CPU, glibc and macOS: an older machine could not run the
+      # program. So the C compiler is zig behind a script that names the matrix's target.
       - name: Build
         shell: bash
+        env:
+          ZIG_TARGET: ${{ matrix.target }}
         run: |
           lyric5=lyric5/lyric; [ "${{ runner.os }}" = "Windows" ] && lyric5=lyric5/lyric.exe
+          zig=$("$lyric5" --version | tr -d '\r' | sed -n 's/^ *c compiler  zig [^(]*(\(.*\))$/\1/p')
+          [ -n "$zig" ]
+          export ZIG_REAL="$zig"
+          export LYRIC_CC="$PWD/.github/zig-portable"
+          if [ "${{ runner.os }}" = "Windows" ]; then LYRIC_CC=$(cygpath -w "$LYRIC_CC.cmd"); fi
           "$lyric5" --version
           "$lyric5" build --profile release
 
@@ -132,16 +142,34 @@ jobs:
           "$short" run --allow file topwords.lyrs a.txt | tr -d '\r' | tee top.txt
           grep -qx '     3 the' top.txt
 
-      # The binary links the C library of the machine dynamically, so the runner decides which
-      # distributions run it. Printed, not held to a bound: for a build of the machine's own target
-      # Lyric 5 names zig no target, and which glibc zig then takes shows only here.
+      # The C library is linked dynamically: what the binary asks of it must be what the target
+      # names, or older distributions cannot run it.
       - name: Highest glibc version asked for
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          GLIBC_BOUND: '2.31'
         run: |
           bin=$(find out -maxdepth 3 -type f -name 'lyric-script' | head -1)
           max=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -1)
-          echo "highest GLIBC version asked for: $max"
+          echo "highest GLIBC version asked for: $max, bound: $GLIBC_BOUND"
+          [ "$(printf '%s\n%s\n' "$max" "$GLIBC_BOUND" | sort -V | tail -1)" = "$GLIBC_BOUND" ]
+
+      # A %ymm or %zmm register is code for a CPU with AVX, which not every x64 machine has.
+      - name: No AVX in the x64 binary
+        if: matrix.rid == 'linux-x64' || matrix.rid == 'win-x64'
+        shell: bash
+        run: |
+          bin=$(find out -maxdepth 3 -type f \( -name 'lyric-script' -o -name 'lyric-script.exe' \) | head -1)
+          if ! command -v objdump > /dev/null; then
+            [ "${{ runner.os }}" = "Windows" ] || exit 1
+            echo "::notice::no objdump on this runner: not checked"; exit 0
+          fi
+          objdump -d "$bin" > "$RUNNER_TEMP/disasm.txt"
+          # grep -c exits 1 where it counts nothing
+          count=$(grep -cE '%[yz]mm' "$RUNNER_TEMP/disasm.txt" || true)
+          echo "lines with %ymm or %zmm: $count"
+          [ "$count" -eq 0 ]
 
       - name: Upload the archive
         uses: actions/upload-artifact@v7

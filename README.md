@@ -27,8 +27,9 @@ From 1.0.0 on the [releases page](https://github.com/lyriclang/lyric-script/rele
 Check it against `SHA256SUMS`, unpack it into a folder of its own and put that folder on your `PATH`.
 `lys` is the short name of the same program as `lyric-script`.
 
-The macOS program is not notarised: if macOS refuses to start a
-downloaded one, run `xattr -d com.apple.quarantine lyric-script` in its folder.
+The Linux program needs glibc 2.31 or newer, the macOS one macOS 13 or newer. The macOS program is not
+notarised: if macOS refuses to start a downloaded one, run `xattr -d com.apple.quarantine lyric-script` in its
+folder.
 
 From source: `lyric build --profile release` with the Lyric 5 that [`lyric5.pin`](lyric5.pin) names.
 

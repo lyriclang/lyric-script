@@ -241,7 +241,7 @@ static void host(void) {
     check(length > 0, "bytecode");
     uint8_t *bytes = (uint8_t *)malloc((size_t)length);
     lyrs_bytes(code, bytes, length, &length);
-    ok(lyrs_vm_load_trusted(vm, bytes, length, NULL, 0, false, false, 0, &inst), 0, "load the bytecode");
+    ok(lyrs_vm_load_trusted(vm, bytes, length, 0, &inst), 0, "load the bytecode");
     free(bytes);
     lyrs_release(code);
     ok(lyrs_instance_init(inst, none, &r), 0, "init");
@@ -347,7 +347,7 @@ static void reloading(void) {
     ok(lyrs_vm_new(NULL, &vm), 0, "a VM for the reload");
     ok(lyrs_vm_host(vm, "io", "fn hold(f: fn() -> int): void\n"), 0, "host.io for the reload");
     ok(lyrs_vm_implement(vm, "io", "hold", hold, NULL), 0, "hold for the reload");
-    ok(lyrs_vm_load(vm, "counter.lyrs", counterV1, NULL, 0, false, false, 0, &inst), 0, "load v1");
+    ok(lyrs_vm_load(vm, "counter.lyrs", counterV1, 0, &inst), 0, "load v1");
     ok(lyrs_instance_init(inst, none, &r), 0, "init v1");
     check(bumped(inst) == 1 && bumped(inst) == 2, "the counter counts");
     callFor(inst, "keep");
@@ -425,7 +425,7 @@ static void reloading(void) {
     int64_t quit = 0;
     ok(lyrs_vm_load(vm, "quit.lyrs",
                     "let ch = Channel<int>.new(1)\nspawnDetached {\n    defer {\n        exit(4)\n    }\n    ch.recv()\n}\nyieldNow()\npub fn f(): int = 1\n",
-                    NULL, 0, false, false, 0, &quit), 0, "load a script whose task exits in its defer");
+                    0, &quit), 0, "load a script whose task exits in its defer");
     ok(lyrs_instance_init(quit, none, &r), 0, "init it");
     ok(lyrs_instance_reload(quit, "quit.lyrs", "pub fn f(): int = 2\n", none, &reload), 0, "reload it");
     ok(lyrs_reload_applied(reload, &applied), 0, "applied?");
@@ -438,6 +438,88 @@ static void reloading(void) {
     lyrs_release(vm);
 }
 
+/* a load's options (rule 11): one number for any number of loads */
+
+static const char *fsScript =
+    "import std.fs { exists }\n"
+    "pub fn here(): bool = exists(\".\")\n";
+
+static const char *enterScript =
+    "import std.term { TermSession }\n"
+    "pub fn enter(): string {\n"
+    "    try {\n"
+    "        using let term = TermSession.enter()\n"
+    "        return \"entered\"\n"
+    "    } catch (e: IoError) {\n"
+    "        return e.message()\n"
+    "    }\n"
+    "}\n";
+
+/* what `enter()` says in an instance loaded under `options` */
+static void entering(int64_t vm, int64_t options, char *out, size_t size) {
+    lyric_script_abi_Budget none = { -1, -1, -1 };
+    int64_t inst = 0, r = 0, v = 0;
+    ok(lyrs_vm_load(vm, "enter.lyrs", enterScript, options, &inst), 0, "load the terminal script");
+    ok(lyrs_instance_init(inst, none, &r), 0, "init it");
+    r = callFor(inst, "enter");
+    ok(lyrs_result_value(r, &v), 0, "what enter gave");
+    snprintf(out, size, "%s", text(v));
+    ok(lyrs_release(inst), 0, "release it, which closes it");
+}
+
+static void options(void) {
+    int64_t vm = 0, o = 0, inst = 0, other = 0, code = 0, length = 0;
+    char said1[256], said2[256];
+    ok(lyrs_vm_new(NULL, &vm), 0, "a VM for the options");
+    ok(lyrs_options_new(&o), 0, "options");
+    check(o != 0, "a number");
+
+    check(lyrs_vm_load(vm, "fs.lyrs", fsScript, 0, &inst) == LYR_ERROR, "no options give no right");
+    check(strstr(taken(), "rights it was not given: file") != NULL, "said so");
+    check(lyrs_vm_load(vm, "fs.lyrs", fsScript, o, &inst) == LYR_ERROR, "empty options give none");
+    ok(lyrs_options_allow(o, "clock"), 0, "one right");
+    ok(lyrs_options_allow(o, "file=."), 0, "another, with a scope");
+    ok(lyrs_vm_load(vm, "fs.lyrs", fsScript, o, &inst), 0, "load with the right");
+    /* set after the load: later loads only, and the number serves them */
+    ok(lyrs_options_allow(o, "net=[nothing"), 0, "a scope that is none");
+    check(lyrs_vm_load(vm, "fs.lyrs", fsScript, o, &other) == LYR_ERROR, "told by the load");
+    check(strstr(taken(), "is no scope of net") != NULL, "said so");
+    ok(lyrs_release(o), 0, "release the options");
+    check(lyrs_vm_load(vm, "fs.lyrs", fsScript, o, &other) == LYR_ERROR, "released options");
+    check(lyrs_options_seed(o, 1) == LYR_ERROR, "no setter on released options");
+    check(lyrs_vm_load(vm, "fs.lyrs", fsScript, vm, &other) == LYR_ERROR, "a VM as options");
+    check(strstr(taken(), "is no options") != NULL, "said so");
+    check(lyrs_options_allow(vm, "file") == LYR_ERROR, "a right for a VM");
+    check(lyrs_options_allow_all(0) == LYR_ERROR, "a right for none");
+    check(lyrs_options_terminal(inst) == LYR_ERROR, "a terminal for an instance");
+    ok(lyrs_release(inst), 0, "release the instance");
+
+    /* every right, and bytecode under the same options */
+    ok(lyrs_options_new(&o), 0, "options again");
+    ok(lyrs_vm_compile(vm, "fs.lyrs", fsScript, &code), 0, "compile");
+    lyrs_bytes(code, NULL, 0, &length);
+    uint8_t *bytes = (uint8_t *)malloc((size_t)length);
+    lyrs_bytes(code, bytes, length, &length);
+    check(lyrs_vm_load_trusted(vm, bytes, length, o, &inst) == LYR_ERROR, "bytecode without the right");
+    ok(lyrs_options_allow_all(o), 0, "every right");
+    ok(lyrs_vm_load_trusted(vm, bytes, length, o, &inst), 0, "bytecode with every right");
+    check(lyrs_vm_load_trusted(vm, bytes, length, vm, &other) == LYR_ERROR, "a VM as options of bytecode");
+    free(bytes);
+    lyrs_release(code);
+    lyrs_release(inst);
+    lyrs_release(o);
+
+    /* the terminal is the host's to give; a CI's standard input is none */
+    ok(lyrs_options_new(&o), 0, "options for the terminal");
+    entering(vm, o, said1, sizeof said1);
+    check(strstr(said1, "the host has not given the terminal") != NULL, "no terminal unasked");
+    ok(lyrs_options_terminal(o), 0, "the terminal");
+    entering(vm, o, said2, sizeof said2);
+    check(strstr(said2, "has not given") == NULL, "given to a later load");
+    lyrs_release(o);
+    lyrs_release(vm);
+}
+
 int main(void) {
     lyr_init(NULL);
     lyric_script_abi_Budget none = { -1, -1, -1 };
@@ -446,11 +528,15 @@ int main(void) {
 
     /* a source with an error is a status, the error's message from lyr_take_error */
     int64_t bad = 0;
-    check(lyrs_vm_load(vm, "bad.lyrs", "pub fn f(): int = \"no\"\n", NULL, 0, false, false, 0, &bad) == LYR_ERROR, "a bad source");
+    check(lyrs_vm_load(vm, "bad.lyrs", "pub fn f(): int = \"no\"\n", 0, &bad) == LYR_ERROR, "a bad source");
     check(strstr(taken(), "bad.lyrs:1:") != NULL, "its message names the place");
 
     int64_t inst = 0;
-    ok(lyrs_vm_load(vm, "abi.lyrs", source, NULL, 0, false, true, 42, &inst), 0, "load");
+    int64_t seeded = 0;
+    ok(lyrs_options_new(&seeded), 0, "options");
+    ok(lyrs_options_seed(seeded, 42), 0, "a seed");
+    ok(lyrs_vm_load(vm, "abi.lyrs", source, seeded, &inst), 0, "load");
+    lyrs_release(seeded);
     int64_t r = 0;
     ok(lyrs_instance_init(inst, none, &r), 0, "init");
     int64_t kind = -1;
@@ -598,6 +684,7 @@ int main(void) {
 
     host();
     reloading();
+    options();
     printf("abi: %d checks, %d failed\n", checks, failed);
     return failed == 0 ? 0 : 1;
 }

@@ -4,9 +4,9 @@
 //! Lyric 5's does with `lyric_script.embed`.
 //!
 //! What C holds is a number, `int64_t`, never an address: a VM, an instance, a value, a call's
-//! result, compiled bytecode, or the call of a function of the host's (S8h2), in a table of the
-//! process until `lyrs_release` lets it go. 0 is never one. A number of another kind, released or
-//! never given is the host's mistake, a status, not a crash.
+//! result, compiled bytecode, a load's options, the call of a function of the host's (S8h2) or a
+//! wait it asked for, in a table of the process until `lyrs_release` lets it go. 0 is never one. A
+//! number of another kind, released or never given is the host's mistake, a status, not a crash.
 //!
 //! A function of the host's in C (S8h2) is a function pointer with the host's `userdata`; the
 //! numbers it is given — its caller and its arguments — are its call's, gone when it returns, and
@@ -18,7 +18,15 @@ import std.ffi { CStr, Ptr };
 import std.sync { Atomic, Mutex };
 import std.time { Duration };
 import lyric_script.embed { Vm, setHeapLimit, vmOf };
-import lyric_script.vm.interp { Budget as VmBudget, CallResult, Caller, Instance, Reloaded, Step };
+import lyric_script.vm.interp {
+    Budget as VmBudget,
+    CallResult,
+    Caller,
+    Instance,
+    InstancePhase,
+    Reloaded,
+    Step,
+};
 import lyric_script.vm.reload { reportText };
 import lyric_script.vm.value { Callback, Handle, HostFailure, MapValue, StructValue, Value };
 
@@ -54,6 +62,16 @@ enum Held {
     Reload(Reloaded),
     Bytes(uint8[]),
     Call(HostCallState),
+    Options(LoadSettings),
+}
+
+/// What a load is given beside its source: a class, so that the host's later setters change what
+/// the number stands for.
+class LoadSettings {
+    allow: List<string>,
+    var all: bool = false,
+    var seed: ?int = null,
+    var terminal: bool = false,
 }
 
 /// The call of a function of the host's in C while it runs (S8h2): its caller, and why it failed
@@ -98,6 +116,21 @@ fn reloadAt(n: int): Reloaded throws Error {
         .Reload(r) => r,
         _ => throw AbiMisuse { reason = f"{n} is no reload's result" },
     };
+}
+
+fn optionsAt(n: int): LoadSettings throws Error {
+    return match (try heldAt(n)) {
+        .Options(o) => o,
+        _ => throw AbiMisuse { reason = f"{n} is no options" },
+    };
+}
+
+// the options of a load: those of the number, or none for 0
+fn settingsOf(n: int): LoadSettings throws Error {
+    if (n == 0) {
+        return LoadSettings { allow = List<string>.new() };
+    }
+    return try optionsAt(n);
 }
 
 // a new number for `h`
@@ -231,21 +264,21 @@ fn bytesText(p: ?Ptr<uint8>, count: int): string throws Error {
     };
 }
 
-// the `count` rights at `allow`
-fn rightsAt(allow: ?Ptr<CStr>, count: int): string[] throws Error {
-    let rights = List<string>.new();
+// the `count` texts at `p`, `what` they are in the message
+fn textsAt(p: ?Ptr<CStr>, count: int, what: string): string[] throws Error {
+    let out = List<string>.new();
     if (count > 0) {
-        if (let p = allow) {
+        if (let q = p) {
             var k = 0;
             while (k < count) {
-                rights.push(try textOf(cstrAt(p, k)));
+                out.push(try textOf(cstrAt(q, k)));
                 k += 1;
             }
         } else {
-            throw AbiMisuse { reason = f"{count} rights at a null pointer" };
+            throw AbiMisuse { reason = f"{count} {what} at a null pointer" };
         }
     }
-    return rights.toArray();
+    return out.toArray();
 }
 
 // copies `text` into C's buffer, as much as `capacity` takes; its whole length in bytes
@@ -287,26 +320,57 @@ pub fn vmHost(vm: int, name: CStr, source: CStr): void throws Error {
     try (vmAt(vm)).host(textOf(name), textOf(source));
 }
 
-/// An instance of the script `source` named `name`, with the `count` rights at `allow` — or every
-/// right with `all` —, and with `seed` where `seeded`; its top level not run yet.
+/// A load's options, with nothing set: no rights, no seed, no terminal. One number serves any
+/// number of loads; a load reads it and does not keep it, so what is set after a load changes
+/// later loads only. `lyrs_release` lets it go.
+@Export("lyrs_options_new")
+pub fn optionsNew(): int throws Error {
+    return try hold(Held.Options(LoadSettings { allow = List<string>.new() }));
+}
+
+/// Gives one right more (01 S1): `file`, `net`, `process`, `os`, `native`, `clock` or a right of
+/// a module of the host's, `file` and `net` with a scope after `=` where the host gives one.
+@Export("lyrs_options_allow")
+pub fn optionsAllow(options: int, right: CStr): void throws Error {
+    let o = try optionsAt(options);
+    o.allow.push(try textOf(right));
+}
+
+/// Gives every right.
+@Export("lyrs_options_allow_all")
+pub fn optionsAllowAll(options: int): void throws Error {
+    var o = try optionsAt(options);
+    o.all = true;
+}
+
+/// Gives the instance a seed: its hashes are the same in every run (01 S8).
+@Export("lyrs_options_seed")
+pub fn optionsSeed(options: int, seed: int): void throws Error {
+    var o = try optionsAt(options);
+    o.seed = seed;
+}
+
+/// Gives the script the terminal: without it `TermSession.enter()` of `std.term` is an
+/// `IoError` `Unsupported`. Releasing the instance restores the terminal.
+@Export("lyrs_options_terminal")
+pub fn optionsTerminal(options: int): void throws Error {
+    var o = try optionsAt(options);
+    o.terminal = true;
+}
+
+/// An instance of the script `source` named `name` under `options`, 0 for none; its top level
+/// not run yet.
 @Export("lyrs_vm_load")
-pub fn vmLoad(
-    vm: int,
-    name: CStr,
-    source: CStr,
-    allow: ?Ptr<CStr>,
-    count: int,
-    all: bool,
-    seeded: bool,
-    seed: int
-): int throws Error {
+pub fn vmLoad(vm: int, name: CStr, source: CStr, options: int): int throws Error {
     let machine = try vmAt(vm);
+    let o = try settingsOf(options);
     let inst = try machine.load(
         textOf(name),
         textOf(source),
-        rightsAt(allow, count),
-        all,
-        if (seeded) seed else null
+        o.allow.toArray(),
+        o.all,
+        o.seed,
+        o.terminal
     );
     return try holdInstance(machine, inst);
 }
@@ -434,25 +498,23 @@ pub fn bytes(n: int, buffer: ?Ptr<uint8>, capacity: int): int throws Error {
     return b.length();
 }
 
-/// An instance of the `count` bytes of bytecode at `code` the host trusts (01 S10), with rights and
-/// seed as `lyrs_vm_load` takes them.
+/// An instance of the `count` bytes of bytecode at `code` the host trusts (01 S10), under
+/// `options` as `lyrs_vm_load` takes them.
 @Export("lyrs_vm_load_trusted")
 pub fn vmLoadTrusted(
     vm: int,
     code: ?Ptr<uint8>,
     count: int,
-    allow: ?Ptr<CStr>,
-    rights: int,
-    all: bool,
-    seeded: bool,
-    seed: int
+    options: int
 ): int throws Error {
     let machine = try vmAt(vm);
+    let o = try settingsOf(options);
     let inst = try machine.loadTrusted(
         bytesAt(code, count),
-        rightsAt(allow, rights),
-        all,
-        if (seeded) seed else null
+        o.allow.toArray(),
+        o.all,
+        o.seed,
+        o.terminal
     );
     return try holdInstance(machine, inst);
 }
@@ -615,17 +677,22 @@ pub fn instancePhase(inst: int): int throws Error {
 }
 
 /// Lets the number `n` go: what it stood for is the collector's once nothing else holds it. An
-/// instance it stood for is closed.
+/// instance it stood for is closed, which restores a terminal its script holds; one that runs a
+/// call takes no release.
 @Export("lyrs_release")
 pub fn release(n: int): void throws Error {
-    let gone = try held.lock { &m => m.remove(n) };
-    try owners.lock { &m => m.remove(n); };
-    match (gone) {
-        null => throw AbiMisuse {
-            reason = f"{n} is no number of the ABI's: never given, or released",
-        },
+    match (try heldAt(n)) {
+        .Inst(inst) => {
+            if (inst.phase() == InstancePhase.Running) {
+                throw AbiMisuse { reason = f"{n} is an instance that is running a call" };
+            }
+            var closing = inst;
+            closing.close();
+        }
         _ => { }
     }
+    try forget(n);
+    try owners.lock { &m => m.remove(n); };
 }
 
 // the values (S8a3) — numbers too

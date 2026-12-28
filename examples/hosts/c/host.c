@@ -263,7 +263,7 @@ static void reloadMod(int64_t inst, const char *what, const char *source) {
 static void reloadScene(int64_t vm) {
     int64_t inst = 0, r = 0, first = 0;
     printf("\nreload:\n");
-    if (lyrs_vm_load(vm, "reload.lyrs", reload1, NULL, 0, false, false, 0, &inst) != LYR_OK) {
+    if (lyrs_vm_load(vm, "reload.lyrs", reload1, 0, &inst) != LYR_OK) {
         printf("the reload mod: %s\n", failure());
         return;
     }
@@ -310,7 +310,7 @@ int main(void) {
     lyrs_vm_host(vm, "events", eventsModule);
     lyrs_vm_implement(vm, "events", "hold", hold, NULL);
 
-    if (lyrs_vm_load(vm, "mod.lyrs", mod, NULL, 0, false, false, 0, &inst) != LYR_OK) {
+    if (lyrs_vm_load(vm, "mod.lyrs", mod, 0, &inst) != LYR_OK) {
         printf("the mod: %s\n", failure());
         return 1;
     }
@@ -333,7 +333,7 @@ int main(void) {
     lyrs_release(inst);
 
     int64_t cheater = 0;
-    if (lyrs_vm_load(vm, "cheat.lyrs", cheat, NULL, 0, false, false, 0, &cheater) != LYR_OK) {
+    if (lyrs_vm_load(vm, "cheat.lyrs", cheat, 0, &cheater) != LYR_OK) {
         printf("the cheat: %s\n", failure());
     } else {
         printf("the cheat loaded\n");

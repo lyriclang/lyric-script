@@ -37,6 +37,14 @@ The script to debug and its rights are in the `launch` request, whose fields are
 { "program": "tally.lyrs", "args": ["words.txt"], "allow": ["file"], "stopOnEntry": true }
 ```
 
+## What 1.0 promises
+
+A program that compiles without an error and runs under 1.0 does so under every 1.x, with the same result, except
+where it rests on a fault that is fixed. A 1.x only adds: names, members, options, warnings, and variants of an enum
+marked `@NonExhaustive`, over which a `match` writes a `_`. The wording of messages, the bytecode and the style of
+`fmt` are not promised; a host's API in Lyric 5 and C only gains. The specification's chapter "Stability" says it
+as rules.
+
 ## Install
 
 From 1.0.0 on the [releases page](https://github.com/lyriclang/lyric-script/releases) holds an archive per platform.

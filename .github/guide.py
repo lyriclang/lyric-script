@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks docs/guide: every piece of code runs, and the links resolve.
+"""Checks the README and docs/guide: every piece of code runs, and the links resolve.
 
     python .github/guide.py <lyric-script binary> [chapter.md ...]
     python .github/guide.py --links <file or folder> ...
@@ -376,7 +376,7 @@ def main(argv):
         print(__doc__)
         return 2
     binary = str(Path(argv[0]).resolve())
-    chapters = [Path(a).resolve() for a in argv[1:]] or sorted(GUIDE.glob("*.md"))
+    chapters = [Path(a).resolve() for a in argv[1:]] or [ROOT / "README.md", *sorted(GUIDE.glob("*.md"))]
     failures = []
     ran = 0
     for path in chapters:
@@ -388,8 +388,8 @@ def main(argv):
             shutil.rmtree(folder, ignore_errors=True)
         failures += chapter.failures
         ran += chapter.ran
-        print(f"{path.name}: {chapter.ran} pieces, {len(chapter.failures)} failed")
-    links, broken = check_links([ROOT / "README.md", *chapters])
+        print(f"{path.relative_to(ROOT) if path.is_relative_to(ROOT) else path.name}: {chapter.ran} pieces, {len(chapter.failures)} failed")
+    links, broken = check_links(chapters)
     failures += broken
     for failure in failures:
         print(failure)

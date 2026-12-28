@@ -17,6 +17,8 @@ The pieces are fenced blocks; the first word of the info string says what a bloc
                         both streams. Options: exit=N, stdin=FILE, cwd=DIR.
     text file=NAME      a file of the chapter, also `toml file=NAME`, which must parse.
     json                must parse.
+    json launch         the arguments of a `launch` request: a session with `lyric-script dap` is
+                        run with them to its end, which must succeed with exit code 0.
     lyric from=P#NAME   host code: the lines of the file P between `[guide: NAME]` and
     c from=P#NAME       `[/guide: NAME]`, the common indentation taken off.
 
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import tomllib
 from pathlib import Path
 
@@ -207,6 +210,60 @@ class Chapter:
                 self.fail(block, f"'{command}' exits with {code}, expected {wanted}\n{said}")
             self.same(block, f"what '{command}' writes", "".join(l + "\n" for l in output), said)
 
+    def launch(self, block):
+        """One debug session: initialize, launch, configurationDone, and on to the end."""
+        arguments = json.loads(block.body)
+        adapter = subprocess.Popen(
+            [self.binary, "dap"], cwd=self.folder, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        watchdog = threading.Timer(60, adapter.kill)
+        watchdog.start()
+        sent = []
+
+        def send(command, **more):
+            sent.append(command)
+            body = json.dumps({"seq": len(sent), "type": "request", "command": command, **more}).encode()
+            adapter.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            adapter.stdin.flush()
+
+        def receive():
+            length = None
+            while True:
+                line = adapter.stdout.readline()
+                if not line:
+                    raise ValueError("the adapter ended without saying 'terminated'")
+                if line == b"\r\n":
+                    return json.loads(adapter.stdout.read(length))
+                name, value = line.split(b":", 1)
+                if name.lower() == b"content-length":
+                    length = int(value)
+
+        try:
+            send("initialize", arguments={"adapterID": "guide"})
+            send("launch", arguments=arguments)
+            code = None
+            while True:
+                message = receive()
+                if message["type"] == "response" and not message["success"]:
+                    raise ValueError(f"'{message['command']}' was refused: {message.get('message')}")
+                event = message.get("event")
+                if event == "initialized":
+                    send("configurationDone")
+                elif event == "stopped":
+                    send("continue", arguments={"threadId": 1})
+                elif event == "exited":
+                    code = message["body"]["exitCode"]
+                elif event == "terminated":
+                    break
+            send("disconnect")
+            self.ran += 1
+            if code != 0:
+                self.fail(block, f"the debugged script exits with {code}")
+        finally:
+            adapter.stdin.close()
+            adapter.wait()
+            watchdog.cancel()
+
     def check(self):
         blocks = blocks_of(self.path.read_text(encoding="utf-8"))
         for index, block in enumerate(blocks):
@@ -231,6 +288,8 @@ class Chapter:
                     self.write(block.options["file"], block.body)
                 elif block.lang == "toml":
                     tomllib.loads(block.body)
+                elif block.lang == "json" and "launch" in block.flags:
+                    self.launch(block)
                 elif block.lang == "json":
                     json.loads(block.body)
                 elif block.lang in ("lyric", "c") and "from" in block.options:

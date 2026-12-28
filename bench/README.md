@@ -5,6 +5,9 @@
 >
 > **Messpunkt 4** (S8, 2026-11-24), eingebettet: [unten](#messpunkt-4-eingebettet). Beide Ziele
 > **halten** — nachdem die erste Messung zeigte, dass jede Instanz ihren eigenen Code trug.
+>
+> **Messpunkt 5** (S10k, 2026-12-28), Release mit Lyric 5.1.1: [unten](#messpunkt-5-s10k). Auf der belasteten
+> Maschine ist nur die Größe der Instanz belegt; der Aufruf des Hosts liegt über seiner Grenze.
 
 Status: **gemessen und entschieden** (2026-10-28). Die Zahlen hier; die Entscheidung in
 design/v1/spec/11 (Offen) und 14 (S1): V3 bleibt A', kein Neuzuschnitt (verfehlt um weniger als
@@ -469,4 +472,47 @@ lyric5 build --lib --profile release   # und --profile debug
 zig cc -O2 bench/embed/measure.c -I out/<profile>/<target> out/<profile>/<target>/liblyric_script.a     -lpthread -lm -lunwind -o measure
 ./measure-debug                          # schreibt small.lyrsc
 ./measure-release --bytecode small.lyrsc
+```
+
+---
+
+# Messpunkt 5 (S10k)
+
+Release-Build mit Lyric 5.1.1, die Grenzen aus 11 Perf. Intel Core Ultra 5 228V, Windows 11, ohne WSL. Die
+Maschine war geteilt und bei **93–100 % Last**; zum Vergleich braucht ein leeres C-Programm hier 74 ms
+(Median aus 60, Minimum 43 ms).
+
+**Der Build** geht ohne den Umweg von P46: 151 s, `out/` höchstens 119 MiB, das Programm 6,4 MiB. Die
+Konformanz besteht (1458 Fälle; ein Fall lief unter Last in die 60 s des Läufers und besteht allein).
+
+| Messung | Grenze | Gemessen (Median) | Urteil |
+|---|---|---|---|
+| `hello.lyrs` warm, ganzer Prozess | ≤ 10 ms | 41 und 45 ms (Minimum 31 und 35; n = 80) | hier nicht messbar |
+| `hello.lyrs` kalt | ≤ 50 ms | 134 und 140 ms (Minimum 114 und 120; n = 80) | hier nicht messbar, siehe unten |
+| erste Instanz aus Bytecode, frischer Prozess | ≤ 5 ms | 7,0 ms (5,3 bis 14,6; n = 20) | hier nicht entscheidbar |
+| leere Instanz, lebend nach `init` | ≤ 100 KiB | 10,9 KiB (private Bytes 10–18 KiB) | hält |
+| ein Aufruf des Hosts | ≤ 5 µs | 12,4 bis 13,1 µs (7 Läufe, kleinster Block 10,1 µs) | **hier nicht gehalten** |
+| `std.codec`, ungenutzt, beim Kaltstart | ≤ 2 % | Verhältnis 0,99 und 1,01 (Quartile 0,89 bis 1,11) | hier nicht messbar |
+| `std.toml` liest 1 MB | — | 2,7 s (2,3 bis 3,1; 9 Mal) | — |
+
+- **Kalt** liegt um 90–95 ms über warm: das Übersetzen. Ob die 50 ms auf einer ruhigen Maschine halten, ist
+  offen; der Abstand spricht dagegen.
+- **Aus Quelltext** lädt die eingebettete VM jetzt auch in Release (P48): die erste Instanz 82–163 ms, eine
+  weitere bei warmer VM 6–8 ms (Messpunkt 4, Debug: 1,25 ms). Aus Bytecode warm 0,5–0,8 ms.
+- **Der Aufruf**: der Host wartet über einen Kanal auf den Task der VM. Wie viel davon Last und Windows ist,
+  ist nicht getrennt.
+- **`std.codec`**: verglichen mit dem Commit vor S10e (`bbe2f3b`, mit 5.1.1 gebaut), 80 Paare abwechselnd,
+  zweimal. Der Vergleich enthält alles, was seither dazukam.
+- **Strukturprüfung** (P71): `check(module)` kostet 0,42 ms bei `hello` (0,3 % des kalten Laufs) und 1,8 ms
+  bei `topwords` (0,5 %), Median aus 15, mit einer Messung, die nicht im Quelltext liegt.
+
+## Reproduzieren
+
+```
+lyric build --profile release
+lyric build --lib --profile release
+zig cc -O2 bench/embed/measure.c -I out/release/<target> out/release/<target>/liblyric_script.a \
+    -lshell32 -lws2_32 -lpsapi -o measure          # Linux: -lpthread -lm -lunwind
+./measure                                          # schreibt small.lyrsc
+./measure --bytecode small.lyrsc
 ```

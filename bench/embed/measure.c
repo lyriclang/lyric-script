@@ -1,11 +1,13 @@
 /* Messpunkt 4 (S8, design/v1 11 Perf): a VM and a small instance embedded through the C ABI, its
- * time and its memory. Linux only (it reads /proc/self/statm).
+ * time and its memory, and what a host's call costs.
  *
  *   lyric5 build --lib --profile release
  *   zig cc -O2 bench/embed/measure.c -I out/release/<target> out/release/<target>/liblyric_script.a \
  *       -lpthread -lm -lunwind -o measure
  *   ./measure                        (writes small.lyrsc, the small script's bytecode)
  *   ./measure --bytecode small.lyrsc
+ *
+ * On Windows the archive links with -lshell32 -lws2_32 -lpsapi.
  *
  * It prints, in milliseconds and KiB:
  *   first from bytecode — with --bytecode: a fresh process's lyr_init, a VM, the small script from
@@ -14,15 +16,23 @@
  *             host pays for its first instance in a fresh process;
  *   source  — the same load from source once the VM is warm, the median of 20;
  *   trusted — an instance from the script's bytecode, init and one call, the median of 20;
+ *   call    — one call of a warm instance, its argument and result made and released: the median,
+ *             least and most of 21 batches of 10 000;
  *   empty   — what one more empty instance holds, over 1000 instances of the empty script kept
  *             alive: the collector's live bytes after a full collection (before and after `init`),
- *             and the resident set's growth, each divided by the count.
+ *             and the growth of the resident set (Windows: of the private bytes), each divided by
+ *             the count.
  * The collector's functions are the runtime's own (lyr/gc.h), in the archive beside the ABI. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#else
 #include <time.h>
 #include <unistd.h>
+#endif
 #include "lyric_script.h"
 
 typedef lyric_script_abi_Budget Budget;
@@ -41,6 +51,20 @@ static const Budget unlimited = { -1, -1, -1 };
 static const char *small = "var calls = 0\npub fn f(n: int): int {\n    calls += 1\n    return n * 2 + calls\n}\n";
 static const char *empty = "pub fn f() {\n}\n";
 
+#ifdef _WIN32
+static double now(void) {
+    LARGE_INTEGER f, t;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1e3 / (double)f.QuadPart;
+}
+
+static long residentKiB(void) {
+    PROCESS_MEMORY_COUNTERS_EX c;
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&c, sizeof c);
+    return (long)(c.PrivateUsage / 1024);
+}
+#else
 static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
@@ -59,6 +83,7 @@ static long residentKiB(void) {
     fclose(f);
     return resident * (sysconf(_SC_PAGESIZE) / 1024);
 }
+#endif
 
 static void must(LyrStatus s, const char *what) {
     if (s != LYR_OK) {
@@ -112,7 +137,7 @@ static int fromBytecode(const char *path) {
     must(lyr_init(NULL), "lyr_init");
     int64_t vm = 0, inst = 0;
     must(lyrs_vm_new(NULL, &vm), "vm");
-    must(lyrs_vm_load_trusted(vm, bytes, length, NULL, 0, false, false, 0, &inst), "loadTrusted");
+    must(lyrs_vm_load_trusted(vm, bytes, length, 0, &inst), "loadTrusted");
     run(inst, 1);
     printf("first from bytecode %.2f ms (%ld bytes)\n", now() - t0, length);
     return 0;
@@ -126,7 +151,7 @@ int main(int argc, char **argv) {
     must(lyr_init(NULL), "lyr_init");
     int64_t vm = 0, inst = 0;
     must(lyrs_vm_new(NULL, &vm), "vm");
-    must(lyrs_vm_load(vm, "small.lyrs", small, NULL, 0, false, false, 0, &inst), "load");
+    must(lyrs_vm_load(vm, "small.lyrs", small, 0, &inst), "load");
     run(inst, 1);
     double first = now() - t0;
     lyrs_release(inst);
@@ -134,7 +159,7 @@ int main(int argc, char **argv) {
     double xs[20];
     for (int k = 0; k < 20; k++) {
         double t = now();
-        must(lyrs_vm_load(vm, "small.lyrs", small, NULL, 0, false, false, 0, &inst), "load");
+        must(lyrs_vm_load(vm, "small.lyrs", small, 0, &inst), "load");
         run(inst, 1);
         xs[k] = now() - t;
         lyrs_release(inst);
@@ -148,12 +173,30 @@ int main(int argc, char **argv) {
     lyrs_bytes(code, bytes, length, &length);
     for (int k = 0; k < 20; k++) {
         double t = now();
-        must(lyrs_vm_load_trusted(vm, bytes, length, NULL, 0, false, false, 0, &inst), "loadTrusted");
+        must(lyrs_vm_load_trusted(vm, bytes, length, 0, &inst), "loadTrusted");
         run(inst, 1);
         xs[k] = now() - t;
         lyrs_release(inst);
     }
     double trusted = median(xs, 20);
+
+    enum { CALLS = 10000, BATCHES = 21 };
+    double batch[BATCHES];
+    must(lyrs_vm_load_trusted(vm, bytes, length, 0, &inst), "loadTrusted");
+    run(inst, 1);
+    for (int k = 0; k < BATCHES; k++) {
+        double t = now();
+        for (int c = 0; c < CALLS; c++) {
+            int64_t r = 0, arg = 0;
+            lyrs_int(20, &arg);
+            must(lyrs_instance_call(inst, "f", &arg, 1, unlimited, &r), "call");
+            lyrs_release(arg);
+            lyrs_release(r);
+        }
+        batch[k] = (now() - t) * 1e3 / CALLS;
+    }
+    lyrs_release(inst);
+    double call = median(batch, BATCHES);
     /* the bytecode for `--bytecode`, the next process's */
     FILE *out = fopen("small.lyrsc", "wb");
     if (out != NULL) {
@@ -170,12 +213,12 @@ int main(int argc, char **argv) {
     enum { N = 1000 };
     static int64_t kept[N];
     /* one instance first, so that what every instance shares is there before the count starts */
-    must(lyrs_vm_load_trusted(vm, bytes, length, NULL, 0, false, false, 0, &kept[0]), "loadTrusted");
+    must(lyrs_vm_load_trusted(vm, bytes, length, 0, &kept[0]), "loadTrusted");
     run(kept[0], 0);
     long before = residentKiB();
     double live0 = liveKiB();
     for (int k = 1; k < N; k++) {
-        must(lyrs_vm_load_trusted(vm, bytes, length, NULL, 0, false, false, 0, &kept[k]), "loadTrusted");
+        must(lyrs_vm_load_trusted(vm, bytes, length, 0, &kept[k]), "loadTrusted");
     }
     double live1 = liveKiB();
     for (int k = 1; k < N; k++) {
@@ -190,6 +233,7 @@ int main(int argc, char **argv) {
     printf("first   %.2f ms\n", first);
     printf("source  %.2f ms\n", source);
     printf("trusted %.3f ms\n", trusted);
+    printf("call    %.3f us (%.3f to %.3f)\n", call, batch[0], batch[BATCHES - 1]);
     printf("empty   %.1f KiB live loaded, %.1f KiB live after init, %.1f KiB resident\n", loaded, ready,
            perInstance);
     return 0;

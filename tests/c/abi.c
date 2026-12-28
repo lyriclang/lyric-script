@@ -607,9 +607,13 @@ static void givingUp(void) {
     ok(lyrs_value_length(halted, &n), 0, "a list");
     check(n == 0, "empty where nothing is halted");
     lyrs_release(halted);
+    ok(lyrs_instance_halted_by(inst, &n), 0, "halted by, nothing halted");
+    check(n == 0, "by nothing");
 
     ok(lyrs_instance_call(inst, "spin", NULL, 0, little, &r), 0, "spin");
     check(kindOf(r) == 3, "halted");
+    ok(lyrs_instance_halted_by(inst, &n), 0, "halted by");
+    check(n == 1, "its fuel");
     ok(lyrs_instance_spent_fuel(inst, &n), 0, "spent fuel");
     check(n > 0 && n <= 200, "about the fuel it was given");
     ok(lyrs_instance_halted_at(inst, &halted), 0, "halted at");
@@ -641,6 +645,7 @@ static void givingUp(void) {
     refused(lyrs_instance_spent_fuel(vm, &n), "is no instance", "a VM's fuel");
     refused(lyrs_instance_spent_bytes(0, &n), "no number", "zero's bytes");
     refused(lyrs_instance_halted_at(vm, &n), "is no instance", "a VM halted");
+    refused(lyrs_instance_halted_by(vm, &n), "is no instance", "a VM halted by");
     lyrs_release(inst);
     lyrs_release(vm);
 }
@@ -676,6 +681,13 @@ static const char *laterScript =
     "pub fn keepNow() {\n"
     "    hold(now)\n"
     "}\n"
+    "var got = 0\n"
+    "pub fn later() {\n"
+    "    spawnDetached {\n"
+    "        got = next()\n"
+    "    }\n"
+    "}\n"
+    "pub fn gotten(): int = got\n"
     "pub fn parkedLate(): int = late()\n"
     "pub fn closing(): int = closeIt()\n";
 
@@ -793,6 +805,19 @@ static void later(void) {
     refused(lyrs_instance_start_invoke(other, keptCallback, NULL, 0, unlimited, &done), "another instance",
             "another's callback started");
     refused(lyrs_instance_start_invoke(inst, twentyTwo, NULL, 0, unlimited, &done), "is no callback", "an int started");
+
+    /* a task a finished call left goes on without a call */
+    callFor(inst, "later");
+    ok(lyrs_instance_idle(inst, unlimited, &r), 0, "idle to its question");
+    check(kindOf(r) == 0, "nothing failed");
+    ok(lyrs_instance_answer(inst, waitNumber, twentyTwo, &waited), 0, "answer the task");
+    check(waited, "it waited");
+    ok(lyrs_instance_idle(inst, unlimited, &r), 0, "idle with the answer");
+    check(resultInt(callFor(inst, "gotten")) == 22, "the task went on");
+    refused(lyrs_instance_idle(twentyTwo, unlimited, &r), "is no instance", "an int to idle");
+    ok(lyrs_instance_start(inst, "two", NULL, 0, unlimited, &done), 0, "start before an idle");
+    refused(lyrs_instance_idle(inst, unlimited, &r), "idle on an instance", "idle while a call waits");
+    ok(lyrs_instance_cancel(inst, unlimited, &r), 0, "give it up");
 
     /* the instance that runs is not released and not answered */
     closeTarget = inst;

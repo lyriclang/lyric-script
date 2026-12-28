@@ -1,0 +1,145 @@
+// A host takes what its script writes (P80; spec 13 rule 18): `print`, `println`, `eprint`,
+// `eprintln` and the streams of `std.io` go to the function of the load, in the script's order.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { Vm, vmOf };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    Instance,
+    InstanceMisuse,
+    Output,
+    OutputStream,
+};
+import lyric_script.vm.value { HostFailure, Value };
+
+/// What a function of the host's was handed, one text a write, `o:` or `e:` before it.
+class Sink {
+    writes: List<string>,
+
+    fn take(): Output {
+        let writes = this.writes;
+        return (stream, bytes) => {
+            let mark = match (stream) {
+                .Out => "o:",
+                .Err => "e:",
+            };
+            writes.push(mark + string.fromUtf8Lossy(bytes));
+        };
+    }
+
+    fn all(): string[] {
+        return this.writes.toArray();
+    }
+}
+
+fn sink(): Sink {
+    return Sink { writes = List<string>.new() };
+}
+
+fn loaded(vm: Vm, source: string, s: Sink): Instance {
+    let inst = try! vm.load("t.lyrs", source, output: s.take());
+    return inst;
+}
+
+let script: string = """
+    import std.io { eprint, eprintln, flush, stderr, stdout }
+    print("a")
+    println("bé")
+    eprint("c")
+    eprintln("d")
+    println("")
+    print("")
+    let n = try! stdout().write("e\\n".bytes())
+    try! stderr().write("f".bytes())
+    try! stdout().flush()
+    flush()
+    println(f"{n}")
+    pub fn again(): void { println("again") }
+    """;
+
+@Test
+fn every_write_goes_to_the_host_in_the_scripts_order(): void {
+    let vm = vmOf();
+    let s = sink();
+    let inst = loaded(vm, script, s);
+    try! inst.init(Budget { });
+    assertEq(s.all(), ["o:a", "o:bé\n", "e:c", "e:d\n", "o:\n", "o:e\n", "e:f", "o:2\n"]);
+}
+
+@Test
+fn it_stays_over_a_reload_and_holds_for_trusted_bytecode(): void {
+    let vm = vmOf();
+    let s = sink();
+    let inst = loaded(vm, "pub fn say(): void { println(1) }\n", s);
+    try! inst.init(Budget { });
+    try! vm.reload(
+        inst,
+        "t.lyrs",
+        "pub fn say(): void { println(2) }\nprintln(\"new\")\n",
+        Budget { }
+    );
+    try! inst.call("say", [], Budget { });
+    assertEq(s.all(), ["o:new\n", "o:2\n"]);
+
+    let t = sink();
+    let bytes = try! vm.compile("t.lyrs", "println(\"trusted\")\n");
+    let other = try! vm.loadTrusted(bytes, output: t.take());
+    try! other.init(Budget { });
+    assertEq(t.all(), ["o:trusted\n"]);
+}
+
+@Test
+fn what_it_throws_is_the_scripts_panic(): void {
+    let vm = vmOf();
+    let inst = try! vm.load(
+        "t.lyrs",
+        "pub fn say(): void { println(1) }\n",
+        output: (_: OutputStream, _bytes: uint8[]) => {
+            throw HostFailure { reason = "no room" };
+        }
+    );
+    try! inst.init(Budget { });
+    let said = match (try! inst.call("say", [], Budget { })) {
+        .Panic(p) => f"{p.code}: {p.message}",
+        _ => "",
+    };
+    assertEq(said, "LYS-RT0900: the host's output failed: no room");
+    // the instance takes calls as after any panic
+    assertEq(
+        match (try! inst.call("say", [], Budget { })) {
+            .Panic(p) => p.code,
+            _ => "",
+        },
+        "LYS-RT0900"
+    );
+}
+
+/// What the function of the host's finds where it calls the instance that writes.
+class Reentry {
+    var at: ?Instance = null,
+    var refused: bool = false,
+}
+
+@Test
+fn it_may_not_call_the_instance(): void {
+    let vm = vmOf();
+    let r = Reentry { };
+    let inst = try! vm.load(
+        "t.lyrs",
+        "pub fn say(): void { println(1) }\n",
+        output: (_: OutputStream, _bytes: uint8[]) => {
+            if (let i = r.at) {
+                try {
+                    i.call("say", [], Budget { });
+                } catch (_: InstanceMisuse) {
+                    r.refused = true;
+                }
+            }
+        }
+    );
+    try! inst.init(Budget { });
+    r.at = inst;
+    try! inst.call("say", [], Budget { });
+    assertTrue(r.refused, "a call of the instance within its own call is the host's mistake");
+}

@@ -467,6 +467,36 @@ static void entering(int64_t vm, int64_t options, char *out, size_t size) {
     ok(lyrs_release(inst), 0, "release it, which closes it");
 }
 
+/* what a script writes, as a host's function takes it: the stream and the bytes of each write */
+typedef struct {
+    char at[128];
+    size_t length;
+} Written;
+
+static void taking(void *userdata, int64_t stream, uint8_t *bytes, int64_t count) {
+    Written *w = userdata;
+    int n = snprintf(w->at + w->length, sizeof w->at - w->length, "%d:%.*s|", (int)stream, (int)count,
+                     (const char *)bytes);
+    if (n > 0 && w->length + (size_t)n < sizeof w->at) w->length += (size_t)n;
+}
+
+static void output(void) {
+    lyric_script_abi_Budget none = { -1, -1, -1 };
+    Written w = { "", 0 };
+    int64_t vm = 0, o = 0, inst = 0, r = 0;
+    ok(lyrs_vm_new(NULL, &vm), 0, "a VM for output");
+    ok(lyrs_options_new(&o), 0, "options for output");
+    ok(lyrs_options_output(o, taking, &w), 0, "the output");
+    ok(lyrs_vm_load(vm, "out.lyrs", "print(\"a\")\nimport std.io { eprintln }\neprintln(\"b\")\n", o, &inst), 0,
+       "load a script that writes");
+    ok(lyrs_instance_init(inst, none, &r), 0, "init it");
+    check(strcmp(w.at, "1:a|2:b\n|") == 0, "the writes went to the host, in order, by stream");
+    check(lyrs_options_output(inst, taking, &w) == LYR_ERROR, "an output for an instance");
+    lyrs_release(inst);
+    lyrs_release(o);
+    lyrs_release(vm);
+}
+
 static void options(void) {
     int64_t vm = 0, o = 0, inst = 0, other = 0, code = 0, length = 0;
     char said1[256], said2[256];
@@ -1175,6 +1205,7 @@ int main(void) {
     host();
     reloading();
     options();
+    output();
     givingUp();
     later();
     objects();

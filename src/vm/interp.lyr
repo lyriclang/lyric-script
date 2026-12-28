@@ -708,6 +708,8 @@ class RunShared {
     // the functions of the host's modules with their implementations, as `call.n host` numbers them
     // (S8f2)
     var hosts: HostCall[] = [],
+    // the host's function for what the script writes (P80); `null` for the process's streams
+    var output: ?Output = null,
     // S8f3c: the instance's number, which its callbacks carry; its callbacks by their numbers, and
     // the next number; how deep callbacks nest in functions of the host now
     var serial: int = 0,
@@ -2832,7 +2834,8 @@ pub fn instanceOf(
     seed: ?int = null,
     net: ?string[] = null,
     terminal: bool = false,
-    script: bool = false
+    script: bool = false,
+    output: ?Output = null
 ): Instance {
     let feeds = List<Channel<Signal>>.new();
     let shared = newShared(module, -1, argv, feeds);
@@ -2840,6 +2843,7 @@ pub fn instanceOf(
     shared.net = netStateOf(net);
     shared.term = TermHold { given = terminal, script = script };
     shared.hosts = hosts;
+    shared.output = output;
     shared.seed = seed;
     shared.serial = serials.addAndFetch(1);
     return Instance { shared = shared, feeds = feeds, busy = Atomic<bool>.new(false) };
@@ -3783,6 +3787,16 @@ struct NativeFault {
 
 /// A function of the host's module and its implementation, as an instance calls it (S8f2): the
 /// implementation takes the `Caller` that called it first (S8f3c).
+/// Which of a script's two streams of output a write is for.
+pub enum OutputStream {
+    Out,
+    Err,
+}
+
+/// The function of a host's that takes what a script writes (13 rule 18): the stream and the bytes.
+/// It may fail as a function of the host's does.
+pub type Output = fn(OutputStream, uint8[]) -> void throws HostFailure;
+
 pub struct HostCall {
     decl: HostDecl,
     run: fn(Caller, Value[]) -> Value throws HostFailure,
@@ -4484,21 +4498,53 @@ fn callNative(
         }
     }
     match (which) {
-        .Print => print(textOf(r[y])),
-        .Println => println(textOf(r[y])),
-        .ConsoleEprint => eprint(textOf(r[y])),
-        .ConsoleEprintln => eprintln(textOf(r[y])),
-        .ConsoleFlushAll => flush(),
+        .Print => {
+            if (let out = shared.output) {
+                return emit(out, OutputStream.Out, textOf(r[y]).bytes());
+            }
+            print(textOf(r[y]));
+        }
+        .Println => {
+            if (let out = shared.output) {
+                return emit(out, OutputStream.Out, (textOf(r[y]) + "\n").bytes());
+            }
+            println(textOf(r[y]));
+        }
+        .ConsoleEprint => {
+            if (let out = shared.output) {
+                return emit(out, OutputStream.Err, textOf(r[y]).bytes());
+            }
+            eprint(textOf(r[y]));
+        }
+        .ConsoleEprintln => {
+            if (let out = shared.output) {
+                return emit(out, OutputStream.Err, (textOf(r[y]) + "\n").bytes());
+            }
+            eprintln(textOf(r[y]));
+        }
+        // what the host's function took is its own: nothing is held back
+        .ConsoleFlushAll => {
+            if (shared.output == null) {
+                flush();
+            }
+        }
         .ConsolePut => {
             let p = r[y];
             if (!(p is ScriptBytes)) {
                 return bytesFault("LYS-RT0007", "a Bytes' field holds no bytes");
             }
             if (charge(shared, bytesCost(p.data.length()))) {
+                if (let out = shared.output) {
+                    let stream = if (s[x] as int == 2) OutputStream.Err else OutputStream.Out;
+                    s[x] = p.data.length() as uint64;
+                    return emit(out, stream, p.data.toArray());
+                }
                 s[x] = consolePut(s[x] as int, p.data) as uint64;
             }
         }
-        .ConsoleFlush => s[x] = consoleFlush(s[x] as int) as uint64,
+        .ConsoleFlush => {
+            s[x] = if (shared.output == null) consoleFlush(s[x] as int) as uint64 else 0;
+        }
         // the verifier keeps these to `call.w`
         .ConsoleLine | .ConsoleRead | .FsOpen | .FsRead | .FsWrite | .FsSeek | .FsClose | .FsMetadata | .FsCreateDir | .FsRemove | .FsRemoveDir | .FsRename | .FsCanonicalize | .FsAbsolute | .FsTempDir | .FsTempFile | .FsDirOpen | .FsDirNext | .FsDirClose | .OsCwd | .OsSetCwd | .OsHostname | .ProcessSpawn | .ProcessRead | .ProcessWrite | .ProcessClose | .ProcessWait | .ProcessSignal | .TimeZoneOpen | .NetBind | .NetConnect | .NetAccept | .NetRead | .NetWrite | .NetSendTo | .NetRecvFrom | .NetResolve => {
             return bytesFault("LYS-RT0007", "a native that waits called as one that does not");
@@ -7694,6 +7740,20 @@ fn errorOf(rep: Report): ScriptError {
 }
 
 /// The text of a string reference; the compiler gives a native nothing else.
+// what the script writes, handed to the host's function `out` (P80): a write of nothing is none,
+// and a failure of the function is the script's panic, as one of a function of the host's is
+fn emit(out: Output, stream: OutputStream, bytes: uint8[]): ?NativeFault {
+    if (bytes.length() > 0) {
+        try out(stream, bytes) catch (e: HostFailure) {
+            return NativeFault {
+                code = "LYS-RT0900",
+                message = f"the host's output failed: {e.message()}",
+            };
+        };
+    }
+    return null;
+}
+
 fn textOf(v: HeapRef): string {
     return if (v is ScriptString) v.text else "";
 }

@@ -495,8 +495,8 @@ Konformanz besteht (1458 Fälle; ein Fall lief unter Last in die 60 s des Läufe
 | `std.codec`, ungenutzt, beim Kaltstart | ≤ 2 % | Verhältnis 0,99 und 1,01 (Quartile 0,89 bis 1,11) | hier nicht messbar |
 | `std.toml` liest 1 MB | — | 2,7 s (2,3 bis 3,1; 9 Mal) | — |
 
-- **Kalt** liegt um 90–95 ms über warm: das Übersetzen. Ob die 50 ms auf einer ruhigen Maschine halten, ist
-  offen; der Abstand spricht dagegen.
+- **Kalt** liegt um 90–95 ms über warm: das Übersetzen. Messpunkt 3 maß kalt 30 ms, auf Linux und ohne diese Last;
+  ob die 50 ms noch halten, entscheidet eine ruhige Maschine.
 - **Aus Quelltext** lädt die eingebettete VM jetzt auch in Release (P48): die erste Instanz 82–163 ms, eine
   weitere bei warmer VM 6–8 ms (Messpunkt 4, Debug: 1,25 ms). Aus Bytecode warm 0,5–0,8 ms.
 - **Der Aufruf** zählt hier vier Funktionen der C-ABI: Argument, Aufruf, zweimal `lyrs_release`. Schon ein

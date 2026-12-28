@@ -1,5 +1,5 @@
 //! The `lyric-script` command line (design/v1, 12): `run` — also `lyric-script script.lyrs` —,
-//! `check`, `--version`, `help`, and, until the debugging tools come, `asm`, which runs bytecode in
+//! `check`, `test`, `--version`, `help`, and, until the debugging tools come, `asm`, which runs bytecode in
 //! its text form.
 import std.collections { List };
 import std.core { StringBuilder };
@@ -10,6 +10,7 @@ import std.task { sleep };
 import std.term { StdStream, isTerminal };
 import std.time { Duration, Instant };
 import lyric_script.toolchain { version };
+import lyric_script.tools.test { Given, Suite, Tally, runSuite, suiteOf, testFiles };
 import lyric_script.cache { clean, load, store };
 import lyric_script.compiler.diagnostic { Diagnostic };
 import lyric_script.compiler.mainform { commandLineEntry };
@@ -82,7 +83,7 @@ import lyric_script.vm.interp {
     execute,
     instanceOf,
 };
-import lyric_script.vm.module { Module, check };
+import lyric_script.vm.module { Module, RightUse, check };
 import lyric_script.vm.reload { ReloadReport };
 
 /// A line on standard error — every one of the command line goes through here — after what was
@@ -103,6 +104,13 @@ fn usage(): void {
         "  run FILE [ARG…]  run a script, with arguments (also: lyric-script FILE.lyrs [ARG…])"
     );
     println("  check FILE check a script without running it");
+    println(
+        "  test [FILE|FOLDER…]  run the @Test functions of the files, without one those of the"
+    );
+    println(
+        "             package's src/ and tests/; --filter TEXT takes those whose name holds it,"
+    );
+    println("             --json writes a line of JSON for each, --allow R and -A give rights");
     println("  clean      empty the bytecode cache");
     println("");
     println("options of run and check:");
@@ -166,6 +174,9 @@ fn main(): int {
     }
     if (command == "update") {
         return update(given);
+    }
+    if (command == "test") {
+        return test(given);
     }
     if (command == "lock") {
         if (given.length() != 3) {
@@ -239,7 +250,8 @@ fn isVerb(word: string): bool {
         || word == "update"
         || word == "lock"
         || word == "trust"
-        || word == "clean";
+        || word == "clean"
+        || word == "test";
 }
 
 /// Whether `-h` or `--help` stands among the options from `from` on, before the file: a word that
@@ -255,7 +267,7 @@ fn helpAsked(given: string[], from: int): bool {
         if (a == "--") {
             return false;
         }
-        if (a == "--allow") {
+        if (a == "--allow" || a == "--filter") {
             k += 1;
         } else if (!a.startsWith("-")) {
             return false;
@@ -1425,7 +1437,13 @@ struct Compiled {
 
 /// The module of a script, its diagnostics reported — as text on standard error, or as JSON
 /// lines on standard output that a summary closes.
-fn compile(l: Loaded, json: bool, assembled: ?Assembled = null, label: ?string = null): Compiled {
+fn compile(
+    l: Loaded,
+    json: bool,
+    assembled: ?Assembled = null,
+    label: ?string = null,
+    quiet: bool = false
+): Compiled {
     let lines = List<SourceLines>.new();
     for (t in l.texts) {
         lines.push(SourceLines.of(t));
@@ -1460,7 +1478,10 @@ fn compile(l: Loaded, json: bool, assembled: ?Assembled = null, label: ?string =
             r.all([], [s.d]);
         }
     }
-    r.summary();
+    // among several programs the summary of one without an error says nothing
+    if (!quiet || r.errors > 0) {
+        r.summary();
+    }
     if (c.faults.length() > 0) {
         // the compiler's fault, not the script's
         for (fault in c.faults) {
@@ -1735,4 +1756,216 @@ fn trust(given: string[]): int {
     let shown = if (classes.length() == 0) "-" else classes.join(",");
     println(f"trusted {at}: {shown}");
     return 0;
+}
+
+/// A command line of `test` that does not fit: said with its code, exit 2.
+fn toolFault(code: string, message: string, help: string): int {
+    eprintln(f"error[{code}]: {message}");
+    eprintln(f"  = help: {help}");
+    return 2;
+}
+
+/// `lyric-script test [FILE|FOLDER…] [--filter TEXT] [--json] [--allow R | -A]`: every file with
+/// tests is compiled first — one that does not compile ends the run with 2 before any test —, the
+/// rights of all of them are decided on at once, and each file's tests run on an instance of its
+/// own. 1 where a test failed.
+fn test(given: string[]): int {
+    let paths = List<string>.new();
+    let allow = List<string>.new();
+    var filter: ?string = null;
+    var json = false;
+    var all = false;
+    var k = 2;
+    while (k < given.length()) {
+        let a = given[k];
+        if (a == "--json") {
+            json = true;
+        } else if (a == "-A") {
+            all = true;
+        } else if (a == "--filter" || a.startsWith("--filter=")) {
+            if (a == "--filter") {
+                k += 1;
+                if (k >= given.length()) {
+                    return toolFault(
+                        "LYS-CLI0016",
+                        "'--filter' takes a text",
+                        "lyric-script test --filter parse"
+                    );
+                }
+                filter = given[k];
+            } else {
+                filter = a[9..a.length()].toString();
+            }
+        } else if (a == "--allow" || a.startsWith("--allow=")) {
+            var list = "";
+            if (a == "--allow") {
+                k += 1;
+                list = if (k < given.length()) given[k] else "";
+            } else {
+                list = a[8..a.length()].toString();
+            }
+            let named = allowed(list);
+            if (named == null) {
+                return toolFault(
+                    "LYS-CLI0007",
+                    f"'{list}' names no rights: file, net, process, os, native, clock; a scope follows file= or net=, of net HOST or HOST:PORT",
+                    "lyric-script test --allow file,net"
+                );
+            }
+            for (n in named) {
+                allow.push(n);
+            }
+        } else if (a.startsWith("-")) {
+            eprintln(f"error[LYS-CLI0004]: unknown option '{a}'");
+            eprintln("  = help: lyric-script help lists the options");
+            return 2;
+        } else {
+            paths.push(a);
+        }
+        k += 1;
+    }
+    let found = testFiles(paths.toArray());
+    if (found.noPackage) {
+        return toolFault(
+            "LYS-CLI0016",
+            f"there is no package here: no {manifestName} in this folder or above it",
+            "lyric-script test names the files or folders to test"
+        );
+    }
+    if (let path = found.missing) {
+        eprintln(f"error[LYS-CLI0003]: cannot read '{path}': nothing is there");
+        return 2;
+    }
+    let suites = List<Suite>.new();
+    var broken = false;
+    let how = LoadOptions { tests = true };
+    for (file in found.files) {
+        let text = readScript(file.path);
+        if (text == null) {
+            broken = true;
+            continue;
+        }
+        if (compile(loadProgram(file.path, text, how), json, null, null, true).module == null) {
+            broken = true;
+            continue;
+        }
+        if (let suite = suiteOf(file, loadProgram(file.path, text, how), filter)) {
+            suites.push(suite);
+        }
+    }
+    if (broken) {
+        return 2;
+    }
+    let grant = Grant { allow = allow.toArray(), all = all, argv = [], script = "" };
+    if (!holdsAll(suites.toArray(), grant)) {
+        return 2;
+    }
+    // what an answer at the terminal gave has no scope: the scopes are those of `--allow`
+    let with = Given {
+        scopes = commandLineScopes(grant.allow, grant.all),
+        net = commandLineNetScopes(grant.allow, grant.all),
+    };
+    let tally = Tally { json = json };
+    for (suite in suites) {
+        runSuite(suite, with, tally);
+    }
+    tally.summary();
+    return if (tally.failed > 0) 1 else 0;
+}
+
+/// Whether the files' tests may run: what each asks for is given by `--allow`, `-A` or the trust
+/// list, or is answered for in one question for all of them, as `run` asks for one script.
+fn holdsAll(suites: Suite[], grant: Grant): bool {
+    var lacks = false;
+    for (s in suites) {
+        if (missing(s.module.rights, grant.allow, grant.all, commandLineHolds).length() > 0) {
+            lacks = true;
+        }
+    }
+    if (!lacks) {
+        return true;
+    }
+    let listed = load();
+    let unusable = listed.fault;
+    if (unusable != null) {
+        eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {unusable}");
+        return false;
+    }
+    let terminal = isTerminal(StdStream.Stdin) && isTerminal(StdStream.Stderr);
+    let wanted = List<RightUse>.new();
+    // the files that lack something, and the classes each lacks
+    let asking = List<(string, string[])>.new();
+    for (s in suites) {
+        let held = List<string>.new();
+        let script = canonicalPath(s.path);
+        if (script != null) {
+            for (c in classesFor(listed.entries, script)) {
+                held.push(c);
+            }
+        }
+        match (decide(
+            s.module.rights,
+            grant.allow,
+            grant.all,
+            commandLineHolds,
+            held.toArray(),
+            terminal
+        )) {
+            .Run => { }
+            .Refuse(lacking) | .Ask(lacking) => {
+                for (u in lacking) {
+                    if (!wanted.contains(u)) {
+                        wanted.push(u);
+                    }
+                }
+                if (script != null) {
+                    asking.push((script, classesOf(lacking)));
+                }
+            }
+        }
+    }
+    if (wanted.length() == 0) {
+        return true;
+    }
+    let lacking = wanted.toArray();
+    if (!terminal) {
+        for (u in lacking) {
+            eprintln(f"error[LYS-CAP0001]: the right '{u.right}' was not given: {askedBy(u)}");
+        }
+        let names = classesOf(lacking).join(",");
+        eprintln(f"  = help: lyric-script test --allow {names} …, or -A for every right");
+        return false;
+    }
+    eprintln("the tests ask for rights they were not given:");
+    for (u in lacking) {
+        eprintln(f"  {u.right}: {askedBy(u)}");
+    }
+    eprintln("allow them? j = this run, i = always (trust these files), N = no [j/i/N]");
+    var line: ?string = null;
+    try {
+        line = stdin().readLine();
+    } catch (_) {
+        line = null;
+    }
+    match (answerOf(line)) {
+        .No => {
+            return false;
+        }
+        .Once => {
+            return true;
+        }
+        .Always => {
+            var entries = listed.entries;
+            for (a in asking) {
+                let (script, classes) = a;
+                entries = withEntry(entries, script, classes, true);
+            }
+            let fault = save(entries);
+            if (fault != null) {
+                eprintln(f"error[LYS-CLI0010]: the trust list is unusable: {fault}");
+                return false;
+            }
+            return true;
+        }
+    }
 }

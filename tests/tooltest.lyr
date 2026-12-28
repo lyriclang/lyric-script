@@ -1,0 +1,350 @@
+// `lyric-script test` (S11): the command line run as a process, as the binary `lyric build` made —
+// which files hold tests, the lines and the JSON of a run, the failures, the timeout, subtests,
+// the rights of all files at once, the package's `src/` and `tests/`, and what is refused.
+import std.collections { List };
+import std.fs { absolute, createDirAll, exists, readDir, removeAll, tempDir, writeText };
+import std.os { Platform, platform };
+import std.process { Command };
+import std.test { assertEq, assertTrue };
+
+fn binary(): string {
+    let name = if (platform() == Platform.Windows) "lyric-script.exe" else "lyric-script";
+    for (profile in ["debug", "release"]) {
+        try {
+            for (e in readDir(f"out/{profile}")) {
+                if (e.isDir) {
+                    let candidate = f"{e.path}/{name}";
+                    if (exists(candidate)) {
+                        return candidate;
+                    }
+                }
+            }
+        } catch (_: Error) { }
+    }
+    assertTrue(false, "no binary of lyric-script under out/: run `lyric build` before the tests");
+    return "";
+}
+
+struct Ran {
+    code: int,
+    out: string,
+    err: string,
+}
+
+fn decoded(bytes: Slice<uint8>): string {
+    let s = try? string.fromUtf8(bytes);
+    return (s ?? "").replace("\r\n", "\n");
+}
+
+fn run(dir: string, args: string[]): Ran {
+    let done = try! Command {
+        program = try! absolute(binary()),
+        args = args,
+        cwd = dir,
+        env = [("LYRIC_SCRIPT_CONFIG", f"{dir}/config"), ("LYRIC_SCRIPT_CACHE", f"{dir}/cache")],
+    }.output();
+    return Ran {
+        code = done.status.code() ?? -1,
+        out = decoded(done.stdout[..]),
+        err = decoded(done.stderr[..]),
+    };
+}
+
+fn inDir(body: fn(string) -> void): void {
+    let dir = try! tempDir();
+    body(dir);
+    try? removeAll(dir);
+}
+
+fn put(dir: string, name: string, lines: string[]): void {
+    try! writeText(f"{dir}/{name}", lines.join("\n") + "\n");
+}
+
+// the lines of a run without the frames of a failure, which name lines of std.test
+fn unframed(text: string): string {
+    let out = List<string>.new();
+    for (line in text.split('\n')) {
+        if (!line.startsWith("        ")) {
+            out.push(line.toString());
+        }
+    }
+    return out.toArray().join("\n");
+}
+
+let mixed: string[] = [
+    "import std.test { Test, assertEq }",
+    "println(\"top\")",
+    "var count = 0",
+    "@Test",
+    "fn first() {",
+    "    println(\"in first\")",
+    "    count += 1",
+    "}",
+    "@Test",
+    "fn second() { assertEq(count, 2, \"count\") }",
+    "@Test { skip = \"later\" }",
+    "fn third() { }",
+    "@Test",
+    "fn fourth() { throw Exception { text = \"boom\" } }",
+];
+
+@Test
+fn theTestsRunInTheOrderOfTheTextAfterTheTopLevel(): void {
+    inDir(
+        (dir) => {
+            put(dir, "m.lyrs", mixed);
+            let ran = run(dir, ["test", "m.lyrs"]);
+            assertEq(ran.code, 1, ran.err);
+            assertEq(
+                unframed(ran.out),
+                "top\nin first\nok    m.first\nFAIL  m.second\n      panic [LYS-RT0008]: got 1, expected 2: count\nskip  m.third: later\nFAIL  m.fourth\n      error: boom\n\n4 tests: 1 passed, 2 failed, 1 skipped\n"
+            );
+        }
+    );
+}
+
+@Test
+fn aFilterTakesTheNamesThatHoldItAndNoTestIsNoFailure(): void {
+    inDir(
+        (dir) => {
+            put(dir, "m.lyrs", mixed);
+            let one = run(dir, ["test", "--filter", "first", "m.lyrs"]);
+            assertEq(one.code, 0, one.err);
+            assertEq(
+                one.out,
+                "top\nin first\nok    m.first\n\n1 test: 1 passed, 0 failed, 0 skipped\n"
+            );
+            let none = run(dir, ["test", "--filter=nothing", "m.lyrs"]);
+            assertEq(none.code, 0, none.err);
+            assertEq(none.out, "no test found\n");
+        }
+    );
+}
+
+@Test
+fn theJsonFormIsAnObjectALine(): void {
+    inDir(
+        (dir) => {
+            put(dir, "m.lyrs", mixed);
+            let ran = run(dir, ["test", "--json", "m.lyrs"]);
+            assertEq(ran.code, 1, ran.err);
+            assertTrue(
+                ran.out.contains(
+                    "{\"type\":\"test\",\"version\":1,\"name\":\"m.third\",\"outcome\":\"skipped\",\"message\":\"later\"}\n"
+                ),
+                ran.out
+            );
+            assertTrue(ran.out.contains("\"panic\":\"LYS-RT0008\""), ran.out);
+            assertTrue(
+                ran.out.endsWith(
+                    "{\"type\":\"tests\",\"version\":1,\"passed\":1,\"failed\":2,\"skipped\":1}\n"
+                ),
+                ran.out
+            );
+        }
+    );
+}
+
+@Test
+fn aTimeoutOrAnExitFailsTheTestAndTheInstanceIsMadeAnew(): void {
+    inDir(
+        (dir) => {
+            put(
+                dir,
+                "m.lyrs",
+                [
+                    "import std.test { Test }",
+                    "println(\"top\")",
+                    "@Test { timeout = 1 }",
+                    "fn loops() { while (true) { } }",
+                    "@Test { timeout = 1 }",
+                    "fn sleeps() { sleep(Duration.ofMillis(60000)) }",
+                    "@Test",
+                    "fn leaves() { exit(3) }",
+                    "@Test",
+                    "fn waits() {",
+                    "    let c = Channel<int>.new(0)",
+                    "    let _ = c.recv()",
+                    "}",
+                    "@Test",
+                    "fn last() { }",
+                ]
+            );
+            let ran = run(dir, ["test", "m.lyrs"]);
+            assertEq(ran.code, 1, ran.err);
+            assertEq(
+                unframed(ran.out),
+                "top\nFAIL  m.loops\n      timed out after 1 s\ntop\nFAIL  m.sleeps\n      timed out after 1 s\ntop\nFAIL  m.leaves\n      called exit(3)\ntop\nFAIL  m.waits\n      panic [LYS-RT0018]: deadlock: every task waits, and nothing can wake one\nok    m.last\n\n5 tests: 1 passed, 4 failed, 0 skipped\n"
+            );
+        }
+    );
+}
+
+@Test
+fn aSubtestIsToldAndTheTestGoesOnAndFailsAtItsEnd(): void {
+    inDir(
+        (dir) => {
+            put(
+                dir,
+                "m.lyrs",
+                [
+                    "import std.test { Test, assertEq, subtest }",
+                    "@Test",
+                    "fn parts() {",
+                    "    subtest(\"one\") { assertEq(1, 1) }",
+                    "    subtest(\"two\") { assertEq(1, 2) }",
+                    "    subtest(\"three\") { throw Exception { text = \"boom\" } }",
+                    "    subtest(\"four\") { subtest(\"deep\") { println(\"deep\") } }",
+                    "    println(\"after\")",
+                    "}",
+                    "@Test",
+                    "fn next() { }",
+                ]
+            );
+            let ran = run(dir, ["test", "m.lyrs"]);
+            assertEq(ran.code, 1, ran.err);
+            assertEq(
+                unframed(ran.out),
+                "ok    m.parts/one\nFAIL  m.parts/two\n      panic [LYS-RT0008]: got 1, expected 2\nFAIL  m.parts/three\n      error: boom\ndeep\nok    m.parts/four/deep\nok    m.parts/four\nafter\nFAIL  m.parts\n      2 subtests failed\nok    m.next\n\n2 tests: 1 passed, 1 failed, 0 skipped\n"
+            );
+        }
+    );
+}
+
+@Test
+fn aPackagesTestsAreThoseOfSrcAndTestsAndReachIt(): void {
+    inDir(
+        (dir) => {
+            try! createDirAll(f"{dir}/src");
+            try! createDirAll(f"{dir}/tests");
+            put(dir, "lyric-script.toml", ["[package]", "name = \"app\"", "version = \"0.1.0\""]);
+            put(
+                dir,
+                "src/math.lyrs",
+                [
+                    "import std.test { Test, assertEq }",
+                    "fn two(): int = 2",
+                    "@Test",
+                    "fn inSrc() { assertEq(two(), 2) }",
+                ]
+            );
+            put(dir, "tests/help.lyrs", ["fn three(): int = 3"]);
+            put(
+                dir,
+                "tests/math.lyrs",
+                [
+                    "import std.test { Test, assertEq }",
+                    "import app.math { two }",
+                    "import help",
+                    "@Test",
+                    "fn inTests() { assertEq(two() + help.three(), 5) }",
+                ]
+            );
+            put(dir, "other.lyrs", ["import std.test { Test }", "@Test", "fn notOfThePackage() { }"]);
+            let lines = "ok    src.math.inSrc\nok    tests.math.inTests\n\n2 tests: 2 passed, 0 failed, 0 skipped\n";
+            let ran = run(dir, ["test"]);
+            assertEq(ran.code, 0, ran.err);
+            assertEq(ran.out, lines);
+            // from a folder below, the same files under the same names
+            let below = run(f"{dir}/src", ["test"]);
+            assertEq(below.out, lines, below.err);
+        }
+    );
+}
+
+@Test
+fn theRightsOfAllFilesAreAskedForAtOnce(): void {
+    inDir(
+        (dir) => {
+            put(
+                dir,
+                "a.lyrs",
+                [
+                    "import std.test { Test }",
+                    "import std.fs { exists }",
+                    "@Test",
+                    "fn t() { println(f\"{exists(\"nothing\")}\") }",
+                ]
+            );
+            put(
+                dir,
+                "b.lyrs",
+                ["import std.test { Test }", "import std.os", "@Test", "fn t() { let _ = os.args() }"]
+            );
+            let refused = run(dir, ["test", "."]);
+            assertEq(refused.code, 2);
+            assertEq(refused.out, "");
+            assertTrue(refused.err.contains("the right 'file' was not given"), refused.err);
+            assertTrue(refused.err.contains("the right 'os' was not given"), refused.err);
+            assertTrue(refused.err.contains("lyric-script test --allow file,os"), refused.err);
+            let given = run(dir, ["test", "--allow", "file,os", "."]);
+            assertEq(given.code, 0, given.err);
+            assertEq(run(dir, ["test", "-A", "."]).code, 0);
+        }
+    );
+}
+
+@Test
+fn aProgramThatDoesNotCompileEndsTheRunBeforeAnyTest(): void {
+    inDir(
+        (dir) => {
+            put(dir, "a.lyrs", ["import std.test { Test }", "@Test", "fn t() { }"]);
+            put(
+                dir,
+                "b.lyrs",
+                [
+                    "import std.test { Test }",
+                    "struct S {",
+                    "    @Test",
+                    "    fn m() { }",
+                    "}",
+                    "@Test",
+                    "fn a(x: int) { }",
+                    "@Test",
+                    "fn b(): int = 1",
+                    "@Test",
+                    "fn c<T>() { }",
+                ]
+            );
+            let ran = run(dir, ["test", "."]);
+            assertEq(ran.code, 2);
+            assertEq(ran.out, "");
+            assertTrue(ran.err.contains("LYS-SEM0065"), ran.err);
+            assertEq(ran.err.split("LYS-SEM0941").toArray().length(), 4, ran.err);
+            put(dir, "c.lyrs", ["@Test", "fn t() { }"]);
+            let noImport = run(dir, ["test", "c.lyrs"]);
+            assertEq(noImport.code, 2);
+            assertTrue(noImport.err.contains("import std.test { Test }"), noImport.err);
+        }
+    );
+}
+
+@Test
+fn aCommandLineThatDoesNotFitEndsWith2(): void {
+    inDir(
+        (dir) => {
+            let outside = run(dir, ["test"]);
+            assertEq(outside.code, 2);
+            assertTrue(outside.err.contains("LYS-CLI0016"), outside.err);
+            assertTrue(run(dir, ["test", "gone.lyrs"]).err.contains("LYS-CLI0003"));
+            assertTrue(run(dir, ["test", "--nope"]).err.contains("LYS-CLI0004"));
+            assertTrue(run(dir, ["test", "--filter"]).err.contains("LYS-CLI0016"));
+            let help = run(dir, ["test", "--help"]);
+            assertEq(help.code, 0);
+            assertTrue(help.out.contains("test [FILE|FOLDER"), help.out);
+        }
+    );
+}
+
+@Test
+fn aRunIsNotChangedByTheTestsOfItsScript(): void {
+    inDir(
+        (dir) => {
+            put(dir, "m.lyrs", mixed);
+            let ran = run(dir, ["run", "m.lyrs"]);
+            assertEq(ran.code, 0, ran.err);
+            assertEq(ran.out, "top\n");
+            assertEq(ran.err, "");
+        }
+    );
+}

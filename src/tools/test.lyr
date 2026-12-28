@@ -1,0 +1,685 @@
+//! `lyric-script test`: the files that hold tests are found, each compiled as a program of its own,
+//! and each of its `@Test` functions is called on the file's instance under its own deadline. The
+//! command line (`cli.lyr`) says the diagnostics and decides on the rights; here is the rest.
+import std.collections { List, Set };
+import std.core { StringBuilder };
+import std.fs { DirEntry, absolute, exists, readDir, readText };
+import std.io { println };
+import std.path { join, normalize, parent, relative };
+import std.time { Duration };
+import lyric_script.compiler.ast { Attribute, Decl, FnDecl, Item };
+import lyric_script.compiler.checker { ProgramUnit, checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.mainform { commandLineEntry };
+import lyric_script.compiler.parser { parse };
+import lyric_script.compiler.typed { DataAttribute, Program, TExpr };
+import lyric_script.loader { LoadOptions, Loaded, loadProgram };
+import lyric_script.package { manifestName };
+import lyric_script.stack { onOwnStack };
+import lyric_script.stdsrc { isPreludeModule };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    Instance,
+    InstancePhase,
+    ScriptError,
+    ScriptPanic,
+    execute,
+    instanceOf,
+};
+import lyric_script.vm.module { Boundary, Callable, Module, check };
+import lyric_script.vm.value { Value };
+
+/// A file that may hold tests: its path, and the name its tests are told under.
+struct TestFile {
+    path: string,
+    label: string,
+}
+
+/// What the paths of a command line name: the files that may hold tests, or why there are none.
+struct Found {
+    files: TestFile[] = [],
+    /// A path that is not there.
+    missing: ?string = null,
+    /// No path was named and no package is above the current folder.
+    noPackage: bool = false,
+}
+
+/// The files of `paths`, a folder's `.lyrs` files at every depth; without a path those of the
+/// `src/` and `tests/` of the package above the current folder. A file is told under its path below
+/// that package, else below the current folder, with dots, without its ending.
+fn testFiles(paths: string[]): Found {
+    var named = paths;
+    var base = ".";
+    let root = packageAbove();
+    if (let r = root) {
+        base = r;
+    }
+    if (paths.length() == 0) {
+        if (root == null) {
+            return Found { noPackage = true };
+        }
+        let folders = List<string>.new();
+        for (top in ["src", "tests"]) {
+            let folder = if (base == ".") top else join(base, top);
+            if (exists(folder)) {
+                folders.push(folder);
+            }
+        }
+        named = folders.toArray();
+    }
+    let files = List<string>.new();
+    for (p in named) {
+        if (!exists(p)) {
+            return Found { missing = p };
+        }
+        if (isFolder(p)) {
+            below(p, files);
+        } else {
+            files.push(p);
+        }
+    }
+    let seen = Set<string>.new();
+    let out = List<TestFile>.new();
+    for (f in files) {
+        let path = slashed(normalize(f));
+        if (seen.contains(path)) {
+            continue;
+        }
+        seen.insert(path);
+        if (mayHoldTests(path)) {
+            out.push(TestFile { path = path, label = labelOf(path, base) });
+        }
+    }
+    return Found { files = out.toArray() };
+}
+
+// the nearest folder from the current one upward with a manifest, as a path from here
+fn packageAbove(): ?string {
+    var dir = try? absolute(".");
+    var shown = ".";
+    var up = 0;
+    while (up < 64) {
+        let at = dir;
+        if (at == null) {
+            return null;
+        }
+        if (exists(join(at, manifestName))) {
+            return shown;
+        }
+        let next = parent(at);
+        if (next == at) {
+            return null;
+        }
+        dir = next;
+        shown = if (shown == ".") ".." else shown + "/..";
+        up += 1;
+    }
+    return null;
+}
+
+fn isFolder(path: string): bool {
+    try {
+        let _ = readDir(path);
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+// the `.lyrs` files below `folder`, in the order of their names; what begins with a dot is left out
+fn below(folder: string, out: List<string>): void {
+    let entries = List<DirEntry>.new();
+    try {
+        for (e in readDir(folder)) {
+            entries.push(e);
+        }
+    } catch (_) {
+        return;
+    }
+    let sorted = entries.toArray();
+    var i = 1;
+    while (i < sorted.length()) {
+        let x = sorted[i];
+        var k = i - 1;
+        while (k >= 0 && sorted[k].name > x.name) {
+            sorted[k + 1] = sorted[k];
+            k -= 1;
+        }
+        sorted[k + 1] = x;
+        i += 1;
+    }
+    for (e in sorted) {
+        if (e.name.startsWith(".")) {
+            continue;
+        }
+        if (e.isDir) {
+            below(e.path, out);
+        } else if (e.name.endsWith(".lyrs")) {
+            out.push(e.path);
+        }
+    }
+}
+
+fn slashed(path: string): string {
+    return path.replace("\\", "/");
+}
+
+fn labelOf(path: string, base: string): string {
+    var shown = path;
+    var from = try? absolute(base);
+    var to = try? absolute(path);
+    if (let a = from) {
+        if (let b = to) {
+            if (let r = relative(a, b)) {
+                shown = slashed(r);
+            }
+        }
+    }
+    // a file that is not below the base is told by its path as named
+    if (shown.startsWith("..")) {
+        shown = path;
+    }
+    if (shown.endsWith(".lyrs")) {
+        shown = shown[0..shown.length() - 5].toString();
+    }
+    return shown.replace("/", ".");
+}
+
+// whether the file is compiled for its tests: it imports std.test, or a function carries an
+// attribute of the name `Test`; one that cannot be read or parsed is, so that it is said
+fn mayHoldTests(path: string): bool {
+    let text = try? readText(path);
+    if (text == null) {
+        return true;
+    }
+    if (!text.contains("Test") && !text.contains("std.test")) {
+        return false;
+    }
+    return onOwnStack(() => declaresTests(text), () => true);
+}
+
+fn declaresTests(text: string): bool {
+    let parsed = parse(text, 0, "", false);
+    if (parsed.errors.length() > 0) {
+        return true;
+    }
+    for (item in parsed.module.items) {
+        match (item) {
+            .Decl(.Import(im)) => {
+                if (im.path.length() >= 2 && im.path[0] == "std" && im.path[1] == "test") {
+                    return true;
+                }
+            }
+            .Decl(.Fn(f)) => {
+                if (marked(f)) {
+                    return true;
+                }
+            }
+            .Decl(.Type(t)) => {
+                for (m in t.methods) {
+                    if (marked(m)) {
+                        return true;
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+    return false;
+}
+
+fn marked(f: FnDecl): bool {
+    for (a in f.attributes) {
+        if (a.name == "Test" || a.name.endsWith(".Test")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A test: its function, what its attribute says, and the name it is told under.
+struct TestFn {
+    name: string,
+    function: int,
+    skip: string,
+    timeout: int,
+    line: int,
+}
+
+/// A file compiled for its tests.
+class Suite {
+    path: string,
+    module: Module,
+    tests: TestFn[],
+    // the functions of std.test the runner calls
+    begin: int,
+    failed: int,
+}
+
+/// The suite of a program that was compiled without an error: its tests in the order of the text,
+/// those `filter` names; `null` where it holds none.
+fn suiteOf(file: TestFile, loaded: Loaded, filter: ?string): ?Suite {
+    return onOwnStack(
+        () => suiteHere(file, loaded, filter),
+        () => {
+            let none: ?Suite = null;
+            return none;
+        }
+    );
+}
+
+fn suiteHere(file: TestFile, l: Loaded, filter: ?string): ?Suite {
+    let imported = List<ProgramUnit>.new();
+    for (k in l.order) {
+        if (k != 0) {
+            imported.push(
+                ProgramUnit {
+                    name = l.names[k],
+                    module = l.parses[k].module,
+                    file = k,
+                    submodules = l.subs[k],
+                    package = l.pkgOf[k],
+                    prelude = isPreludeModule(l.names[k]),
+                }
+            );
+        }
+    }
+    let checked = checkModule(
+        l.parses[0].module,
+        imported.toArray(),
+        l.collections,
+        l.numbers,
+        l.bytes
+    );
+    if (checked.errors.length() > 0) {
+        return null;
+    }
+    let program = checked.program;
+    let found = List<TestFn>.new();
+    var k = 0;
+    while (k < program.functions.length()) {
+        let f = program.functions[k];
+        if (f.file == "" && f.owner < 0) {
+            if (let t = testOf(program, k, f"{file.label}.{f.name}", f.line)) {
+                if (filter == null || t.name.contains(filter)) {
+                    found.push(t);
+                }
+            }
+        }
+        k += 1;
+    }
+    if (found.length() == 0) {
+        return null;
+    }
+    let tests = found.toArray();
+    var i = 1;
+    while (i < tests.length()) {
+        let x = tests[i];
+        var j = i - 1;
+        while (j >= 0 && tests[j].line > x.line) {
+            tests[j + 1] = tests[j];
+            j -= 1;
+        }
+        tests[j + 1] = x;
+        i += 1;
+    }
+    var begin = -1;
+    var failed = -1;
+    var n = 0;
+    while (n < program.functions.length()) {
+        let f = program.functions[n];
+        if (f.file != "" && f.name == "__testBegin") {
+            begin = n;
+        } else if (f.file != "" && f.name == "__testFailed") {
+            failed = n;
+        }
+        n += 1;
+    }
+    let module = generate(program, l.paths[0]);
+    module.rights = l.rights.toArray();
+    if (check(module).length() > 0) {
+        return null;
+    }
+    export(module, tests, begin, failed);
+    return Suite {
+        path = file.path,
+        module = module,
+        tests = tests,
+        begin = begin,
+        failed = failed,
+    };
+}
+
+// what the `@Test` of function `k` says; `null` where it has none
+fn testOf(p: Program, k: int, name: string, line: int): ?TestFn {
+    let attributes = p.attributes.get(f"fn:{k}") ?? [];
+    for (a in attributes) {
+        let info = p.types[a.type];
+        if (info.name != "Test" || (p.modPaths.get(info.mod) ?? "") != "std.test") {
+            continue;
+        }
+        var skip = "";
+        var timeout = 60;
+        match (a.value) {
+            .New(_, values) => {
+                var i = 0;
+                while (i < info.fields.length() && i < values.length()) {
+                    if (info.fields[i].name == "skip") {
+                        match (values[i]) {
+                            .Str(s) => skip = s,
+                            _ => { }
+                        }
+                    } else if (info.fields[i].name == "timeout") {
+                        timeout = intOf(values[i]) ?? timeout;
+                    }
+                    i += 1;
+                }
+            }
+            _ => { }
+        }
+        return TestFn { name = name, function = k, skip = skip, timeout = timeout, line = line };
+    }
+    return null;
+}
+
+// a constant `int`: a literal, or a negated one
+fn intOf(x: TExpr): ?int {
+    return match (x) {
+        .Int(n) => n,
+        .Unary(_, v, _) => match (v.value) {
+            .Int(n) => -n,
+            _ => null,
+        },
+        _ => null,
+    };
+}
+
+// the names the runner calls the tests by, which no script can write
+fn testName(k: int): string {
+    return f"<test {k}>";
+}
+
+let beginName: string = "<begin>";
+
+let failedName: string = "<failed>";
+
+// makes the tests and the two functions of std.test functions the runner may call
+fn export(module: Module, tests: TestFn[], begin: int, failed: int): void {
+    let exports = List<Callable>.new();
+    for (x in module.exports) {
+        exports.push(x);
+    }
+    var k = 0;
+    while (k < tests.length()) {
+        exports.push(
+            Callable {
+                name = testName(k),
+                function = tests[k].function,
+                params = [],
+                result = Boundary.Void,
+            }
+        );
+        k += 1;
+    }
+    if (begin >= 0 && failed >= 0) {
+        exports.push(
+            Callable {
+                name = beginName,
+                function = begin,
+                params = [Boundary.Str, Boundary.Bool],
+                result = Boundary.Void,
+            }
+        );
+        exports.push(
+            Callable { name = failedName, function = failed, params = [], result = Boundary.Int }
+        );
+    }
+    module.exports = exports.toArray();
+}
+
+/// What a run of tests counted.
+class Tally {
+    json: bool,
+    var passed: int = 0,
+    var failed: int = 0,
+    var skipped: int = 0,
+
+    /// The last line: the counts, or that there was no test.
+    fn summary(): void {
+        let count = this.passed + this.failed + this.skipped;
+        if (this.json) {
+            println(
+                "{\"type\":\"tests\",\"version\":1,\"passed\":"
+                    + f"{this.passed}"
+                    + ",\"failed\":"
+                    + f"{this.failed}"
+                    + ",\"skipped\":"
+                    + f"{this.skipped}"
+                    + "}"
+            );
+        } else if (count == 0) {
+            println("no test found");
+        } else {
+            let noun = if (count == 1) "test" else "tests";
+            println(
+                f"\n{count} {noun}: {this.passed} passed, {this.failed} failed, {this.skipped} skipped"
+            );
+        }
+    }
+
+    mut fn pass(name: string): void {
+        this.passed += 1;
+        if (this.json) {
+            println(event(name, "passed", "", ""));
+        } else {
+            println(f"ok    {name}");
+        }
+    }
+
+    mut fn skip(name: string, why: string): void {
+        this.skipped += 1;
+        if (this.json) {
+            println(event(name, "skipped", why, ""));
+        } else {
+            println(f"skip  {name}: {why}");
+        }
+    }
+
+    mut fn fail(name: string, why: Failure): void {
+        this.failed += 1;
+        if (this.json) {
+            let all = if (why.trace.length() == 0) why.detail
+                else why.detail + "\n" + why.trace.join("\n");
+            println(event(name, "failed", all, why.code));
+            return;
+        }
+        println(f"FAIL  {name}");
+        println("      " + why.detail.replace("\n", "\n      "));
+        for (frame in why.trace) {
+            println(f"        {frame}");
+        }
+    }
+}
+
+/// Why a test failed: the cause, a panic's code, and the frames.
+struct Failure {
+    detail: string,
+    code: string = "",
+    trace: string[] = [],
+}
+
+fn event(name: string, outcome: string, message: string, code: string): string {
+    let out = StringBuilder.new();
+    out.appendStr("{\"type\":\"test\",\"version\":1,\"name\":");
+    quoted(out, name);
+    out.appendStr(f",\"outcome\":\"{outcome}\"");
+    if (message != "") {
+        out.appendStr(",\"message\":");
+        quoted(out, message);
+    }
+    if (code != "") {
+        out.appendStr(",\"panic\":");
+        quoted(out, code);
+    }
+    out.appendChar('}');
+    return out.toString();
+}
+
+fn quoted(out: StringBuilder, s: string): void {
+    out.appendChar('"');
+    for (c in s.chars()) {
+        if (c == '"') {
+            out.appendStr("\\\"");
+        } else if (c == '\\') {
+            out.appendStr("\\\\");
+        } else if (c == '\n') {
+            out.appendStr("\\n");
+        } else if (c == '\r') {
+            out.appendStr("\\r");
+        } else if (c == '\t') {
+            out.appendStr("\\t");
+        } else if ((c as uint32) < 0x20) {
+            let code = (c as uint32) as int;
+            let digits = "0123456789abcdef";
+            out.appendStr("\\u00");
+            out.appendStr(digits[code / 16..code / 16 + 1].toString());
+            out.appendStr(digits[code % 16..code % 16 + 1].toString());
+        } else {
+            out.appendChar(c);
+        }
+    }
+    out.appendChar('"');
+}
+
+fn errorOf(e: ScriptError): Failure {
+    var detail = f"error: {e.message}";
+    for (cause in e.causes) {
+        detail = detail + f"\n  caused by: {cause}";
+    }
+    for (s in e.suppressed) {
+        detail = detail + f"\n  suppressed: {s}";
+    }
+    return Failure { detail = detail, trace = e.trace };
+}
+
+fn panicOf(p: ScriptPanic): Failure {
+    return Failure { detail = f"panic [{p.code}]: {p.message}", code = p.code, trace = p.trace };
+}
+
+// why a call did not end well, `null` where it did
+fn failureOf(r: CallResult, timeout: int): ?Failure {
+    return match (r) {
+        .Ok(_) => null,
+        .Error(e) => errorOf(e),
+        .Panic(p) => panicOf(p),
+        .Suspended => Failure { detail = f"timed out after {timeout} s" },
+        .Exit(code) => Failure { detail = f"called exit({code})" },
+        .Aborted | .Stale => Failure { detail = "the call was ended" },
+    };
+}
+
+/// What a suite's instance is given: the file scopes and the scopes of `net` of the run's grants.
+struct Given {
+    scopes: ?string[] = null,
+    net: ?string[] = null,
+}
+
+/// The instance of a suite, its top level run: the instance, or why the top level failed.
+class Started {
+    inst: ?Instance = null,
+    why: ?Failure = null,
+}
+
+fn started(suite: Suite, given: Given): Started {
+    let argv = [suite.path];
+    // an entry whose `main` takes parameters reads its command line first; a test run gives none
+    for (f in suite.module.functions) {
+        if (f.name == commandLineEntry) {
+            match (execute(suite.module, commandLineEntry, [], -1, argv, given.scopes)) {
+                .Void => { }
+                _ => {
+                    return Started {
+                        why = Failure {
+                            detail = "the file's `main` takes arguments, and a test run gives it none",
+                        },
+                    };
+                }
+            }
+        }
+    }
+    let inst = instanceOf(suite.module, argv, given.scopes, [], null, given.net, true, true);
+    let r = try! inst.init(Budget { });
+    if (let why = failureOf(r, 0)) {
+        inst.close();
+        return Started { why = why with { detail = f"the file's top level failed: {why.detail}" } };
+    }
+    return Started { inst = inst };
+}
+
+/// Runs the tests of `suite` in the order of the text: its top level first, then each test as a
+/// call of the instance under its deadline. An instance a test ended — a timeout, an `exit` — is
+/// made anew for the tests left.
+fn runSuite(suite: Suite, given: Given, tally: Tally): void {
+    var inst: ?Instance = null;
+    var broken: ?Failure = null;
+    var k = 0;
+    while (k < suite.tests.length()) {
+        let t = suite.tests[k];
+        let at = k;
+        k += 1;
+        if (t.skip != "") {
+            tally.skip(t.name, t.skip);
+            continue;
+        }
+        if (broken == null && inst == null) {
+            let s = started(suite, given);
+            inst = s.inst;
+            broken = s.why;
+        }
+        if (let why = broken) {
+            tally.fail(t.name, why);
+            continue;
+        }
+        var i = inst!;
+        if (suite.begin >= 0 && suite.failed >= 0) {
+            let _ = try! i.call(beginName, [Value.Str(t.name), Value.Bool(tally.json)], Budget { });
+        }
+        var budget = Budget { };
+        if (t.timeout > 0) {
+            let seconds = if (t.timeout > 1000000000) 1000000000 else t.timeout;
+            budget = Budget { deadline = Duration.ofMillis(seconds * 1000) };
+        }
+        var why = failureOf(try! i.call(testName(at), [], budget), t.timeout);
+        if (i.phase() == InstancePhase.Suspended) {
+            try? i.abort();
+        }
+        if (i.phase() != InstancePhase.Ready) {
+            i.close();
+            inst = null;
+        } else if (why == null && suite.failed >= 0) {
+            match (try! i.call(failedName, [], Budget { })) {
+                .Ok(v) => {
+                    match (v) {
+                        .Int(n) => {
+                            if (n > 0) {
+                                let noun = if (n == 1) "subtest" else "subtests";
+                                why = Failure { detail = f"{n} {noun} failed" };
+                            }
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
+        }
+        if (let w = why) {
+            tally.fail(t.name, w);
+        } else {
+            tally.pass(t.name);
+        }
+    }
+    if (let i = inst) {
+        i.close();
+    }
+}

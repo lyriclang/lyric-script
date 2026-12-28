@@ -9,13 +9,13 @@ The pieces are fenced blocks; the first word of the info string says what a bloc
     lyrs                a whole script. It is run, and its standard output is the `output` block
                         that follows, or nothing. Options: allow=R, args="a b", exit=N.
     lyrs file=NAME      a file of the chapter. It is checked; a `console` block after it names it,
-                        unless it is marked `module`.
+                        unless it is marked `module`: it names the file, or runs in its folder.
     lyrs part           a fragment. It is checked, after the text of a `<!-- context ... -->`
                         comment right above it, if there is one.
     output              what the `lyrs` block before it prints.
     console             lines `$ lyric-script ...` (or `lys`), each followed by all it writes, on
                         both streams. Options: exit=N, stdin=FILE, cwd=DIR.
-    text file=NAME      a file of the chapter, also `toml file=NAME`.
+    text file=NAME      a file of the chapter, also `toml file=NAME`, which must parse.
     json                must parse.
     lyric from=P#NAME   host code: the lines of the file P between `[guide: NAME]` and
     c from=P#NAME       `[/guide: NAME]`, the common indentation taken off.
@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -216,8 +217,7 @@ class Chapter:
                     name = block.options.get("file")
                     if name and "module" not in block.flags:
                         later = blocks[index + 1 :]
-                        stem = Path(name).name
-                        if not any(b.lang == "console" and stem in b.body for b in later):
+                        if not any(runs(b, name) for b in later):
                             self.fail(block, f"no console block after it runs {name}")
                 elif block.lang == "output":
                     before = blocks[index - 1] if index else None
@@ -226,6 +226,8 @@ class Chapter:
                 elif block.lang == "console":
                     self.console(block)
                 elif block.lang in ("text", "toml") and "file" in block.options:
+                    if block.lang == "toml":
+                        tomllib.loads(block.body)
                     self.write(block.options["file"], block.body)
                 elif block.lang == "json":
                     json.loads(block.body)
@@ -237,6 +239,14 @@ class Chapter:
                     self.fail(block, f"a block '{block.lang}' that nothing checks")
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 self.fail(block, str(error))
+
+
+def runs(block, name):
+    """Whether a console block runs the file: it names it, or runs in the folder it is in."""
+    if block.lang != "console":
+        return False
+    folder = block.options.get("cwd")
+    return Path(name).name in block.body or bool(folder and name.startswith(folder + "/"))
 
 
 def slug(heading):

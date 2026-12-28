@@ -343,6 +343,9 @@ struct Decorated {
     key: string,
 }
 
+/// The attribute of an enum that a later release may add variants to (09 At).
+let growMark: string = "NonExhaustive";
+
 /// The target markers of std.reflect (S10d).
 let targetMarkers: string[] = [
     "OnFunction",
@@ -699,6 +702,8 @@ class Checker {
     // the keys of what is `internal`: its package's alone (07 V2, S5b); each module's package
     var internalKeys: Set<string> = Set<string>.new(),
     var modPkg: Map<int, int> = Map<int, int>.new(),
+    // the enum for whose later variants the last check of coverage found no arm
+    var grown: string = "",
     // each module's submodules, by its file (S5a2)
     var submodules: Map<int, Names> = Map<int, Names>.new(),
     // a `pub import`'s names: the key under the passing module to the key it passes on
@@ -7129,6 +7134,10 @@ class Checker {
         }
         this.declareAnswers(index, e.answers);
         this.declareStatics(index, e.statics);
+        // read here, before any body is checked; `attributesOf` says what is wrong with the mark
+        for (a in e.attributes) {
+            info.growable = info.growable || a.name == growMark;
+        }
         let variants = List<string>.new();
         let payloads = List<FieldInfo[]>.new();
         let named = List<bool>.new();
@@ -7277,7 +7286,11 @@ class Checker {
 
     mut fn enumAttributes(e: EnumDecl): void {
         let index = this.typeIndex.get(this.q(e.name)) ?? -1;
-        this.attributesOf(e.attributes, Decorated { site = AttrSite.Type, key = f"type:{index}" });
+        this.attributesOf(
+            e.attributes,
+            Decorated { site = AttrSite.Type, key = f"type:{index}" },
+            onEnum: true
+        );
         var v = 0;
         for (variant in e.variants) {
             this.attributesOf(
@@ -7469,18 +7482,21 @@ class Checker {
         attrs: Attribute[],
         decorated: Decorated,
         host: bool = false,
-        top: ?FnDecl = null
+        top: ?FnDecl = null,
+        onEnum: bool = false
     ): void {
         let seen = Set<string>.new();
         let data = List<DataAttribute>.new();
         for (a in attrs) {
             // the list's names in a module of the host are the compiler's: the loader reads the
             // rights there before any type is known
-            let listed = a.name == "Requires" || a.name == "Migrate";
+            let listed = a.name == "Requires"
+                || a.name == "Migrate"
+                || (onEnum && a.name == growMark);
             var found: ?int = null;
             if (!listed) {
                 found = this.typeInScope(a.name, a.span);
-            } else if (!this.inHost(a.span)) {
+            } else if (!(onEnum && a.name == growMark) && !this.inHost(a.span)) {
                 found = this.attributeStruct(a.name, a.span);
             }
             let one = if (found != null) f"type {found}" else a.name;
@@ -7501,6 +7517,7 @@ class Checker {
             match (a.name) {
                 "Requires" => this.requiresAttribute(a, host),
                 "Migrate" => this.migrateAttribute(a, top),
+                "NonExhaustive" => this.growAttribute(a, onEnum),
                 _ => this.errorHelp(
                     "LYS-SEM0011",
                     f"there is no attribute '@{a.name}'",
@@ -8014,6 +8031,14 @@ class Checker {
     }
 
     /// `@Requires("right")`, which stands in a module of the host alone (S8f2).
+    mut fn growAttribute(a: Attribute, onEnum: bool): void {
+        if (!onEnum) {
+            this.error("LYS-SEM0065", f"'@{a.name}' stands only on an `enum`", a.span);
+        } else if (a.args.length() > 0) {
+            this.error("LYS-SEM0094", f"'@{a.name}' takes no arguments", a.span);
+        }
+    }
+
     mut fn requiresAttribute(a: Attribute, host: bool): void {
         // the arguments of an attribute the list names; one it does not is refused once
         for (x in a.args) {
@@ -13212,15 +13237,32 @@ class Checker {
                 closed = closed || irrefutable(arm.pattern);
             }
         }
+        this.grown = "";
         let missing = this.uncovered(rows.toArray(), [t]);
         if (missing != null) {
             this.errorHelp(
                 "LYS-SEM0050",
                 f"this match does not cover every value: no arm takes {this.showSpace(missing[0], t)}",
-                "add an arm for it, or one with '_'",
+                if (this.grown == "") "add an arm for it, or one with '_'"
+                    else f"a later release may add a variant to '{this.grown}', which is marked '@{growMark}': write an arm with '_'",
                 at
             );
         }
+    }
+
+    /// Whether the enum `i` may gain variants as the current module sees it: it is marked, and
+    /// another package declares it. A declaration of the prelude has no file and is std's.
+    mut fn growsHere(i: int): bool {
+        let info = this.types[i];
+        let base = if (info.template >= 0) this.types[info.template] else info;
+        if (!base.growable) {
+            return false;
+        }
+        return this.packageAt(info.mod) != this.packageAt(this.mod);
+    }
+
+    mut fn packageAt(m: int): int {
+        return if (m < 0) stdPackage else this.pkgOf(m);
     }
 
     /// The types a match over a clause's set takes, kept to check against the set once it is
@@ -13399,7 +13441,9 @@ class Checker {
     /// `null` and a value, one for a tuple, a struct or a class; -1 for an open type.
     mut fn ctorCount(t: Ty): int {
         return match (t) {
+            // one more than are named: the variant a later release may add
             .Named(i) => if (this.types[i].kind == .Enum) this.types[i].variants.length()
+                + (if (this.growsHere(i)) 1 else 0)
                 else if (this.types[i].kind
                     == .Interface) (if (this.types[i].sealed) this.conformers(i).length() else -1)
                     else 1,
@@ -13509,11 +13553,24 @@ class Checker {
             while (used.contains(c)) {
                 c += 1;
             }
-            let parts = List<Space>.new();
-            for (_ in this.ctorParts(t, c)) {
-                parts.push(Space.Any);
+            // past the last variant stands the one not yet written: any value, as `_` writes it
+            var later = false;
+            match (t) {
+                .Named(i) => {
+                    if (this.types[i].kind == .Enum && c >= this.types[i].variants.length()) {
+                        later = true;
+                        this.grown = this.types[i].name;
+                    }
+                }
+                _ => { }
             }
-            head = Space.Ctor(c, parts.toArray());
+            if (!later) {
+                let parts = List<Space>.new();
+                for (_ in this.ctorParts(t, c)) {
+                    parts.push(Space.Any);
+                }
+                head = Space.Ctor(c, parts.toArray());
+            }
         }
         let out = List<Space>.new();
         out.push(head);
@@ -26390,7 +26447,7 @@ fn lyric5AttributeHelp(name: string): ?string {
     if (name == "Layout") {
         return "take it out";
     }
-    for (known in ["Bench", "Deprecated", "Export", "Inline", "NoInline", "NonExhaustive"]) {
+    for (known in ["Bench", "Deprecated", "Export", "Inline", "NoInline"]) {
         if (known == name) {
             return "take it out; the declaration stands without it";
         }

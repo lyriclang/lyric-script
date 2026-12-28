@@ -1,7 +1,9 @@
 // A function of the host that answers later: its call parks the script's task, the host answers
 // through the instance, and the task goes on at the next step, idle or call.
 import std.collections { List };
+import std.task { sleep };
 import std.test { assertEq, assertTrue };
+import std.time { Duration };
 import lyric_script.embed { vmOf };
 import lyric_script.vm.interp {
     Budget,
@@ -265,4 +267,75 @@ fn aCallbackUnderTheHostsFunctionCannotWaitForTheHost(): void {
         "ok LYS-RT0901: a callback the host calls in its function must end there: it would wait"
     );
     assertTrue(!(try! inst.answer(h.waits[0], Value.Int(1))));
+}
+
+let work: string = "fn work(n: int) {\n    var k = 0\n    while (k < n) {\n        k += 1\n    }\n}\n";
+
+@Test
+fn aCoroutineAndATaskScopeWaitForTheHost(): void {
+    let h = held();
+    var inst = loaded(
+        h,
+        "var got = 0\nfn gen(): Coroutine<int> {\n    yield next()\n}\n"
+            + "fn pulled(): int {\n    let c = gen()\n    return c.next()!\n}\n"
+            + "fn run() {\n    using let scope = TaskScope.new()\n    scope.spawn {\n        got = next()\n    }\n}\n"
+            + "fn scoped(): int {\n    run()\n    return got\n}\n"
+    );
+    for ((name, value) in [("pulled", 5), ("scoped", 6)]) {
+        assertEq(told(try! inst.start(name, [], Budget { })), "waiting");
+        assertTrue(try! inst.answer(h.waits[h.waits.length() - 1], Value.Int(value)));
+        assertEq(told(try! inst.step()), f"ok {value}");
+    }
+}
+
+@Test
+fn aDeadlineThatPassesInAHostWaitHaltsWhatGoesOn(): void {
+    let h = held();
+    var inst = loaded(h, work + "fn f(): int {\n    let x = next()\n    work(100000)\n    return x\n}\n");
+    let budget = Budget { deadline = Duration.ofMillis(200) };
+    assertEq(told(try! inst.start("f", [], budget)), "waiting");
+    try! sleep(Duration.ofMillis(300));
+    assertTrue(try! inst.answer(h.waits[0], Value.Int(7)));
+    assertEq(told(try! inst.step()), "suspended");
+    assertEq(told(try! inst.step(Budget { })), "ok 7");
+}
+
+@Test
+fn aCancelledTaskDoesNotWaitForTheHost(): void {
+    let h = held();
+    var inst = loaded(
+        h,
+        "fn f(): string {\n    let t = spawn {\n        next()\n    }\n    t.cancel()\n    try {\n        let _ = t.await()\n    } catch (e: Cancelled) {\n        return \"cancelled\"\n    }\n    return \"ran\"\n}\n"
+    );
+    assertEq(shown(try! inst.call("f", [], Budget { })), "ok cancelled");
+    assertTrue(!(try! inst.answer(h.waits[0], Value.Int(1))));
+}
+
+@Test
+fn whatACallUsedCountsBothSidesOfAWait(): void {
+    let h = held();
+    var inst = loaded(h, work + "fn f(): int {\n    work(100)\n    let x = next()\n    work(100)\n    return x\n}\n");
+    assertEq(told(try! inst.start("f", [], Budget { })), "waiting");
+    let before = inst.spent().fuel;
+    assertTrue(before >= 100);
+    assertTrue(try! inst.answer(h.waits[0], Value.Int(1)));
+    assertEq(told(try! inst.step()), "ok 1");
+    assertTrue(inst.spent().fuel >= before + 100);
+}
+
+@Test
+fn aDetachedTaskThatWaitsAgainAndAgainGoesOn(): void {
+    let h = held();
+    var inst = loaded(
+        h,
+        "var n = 0\nfn go() {\n    spawnDetached {\n        while (true) {\n            n += next()\n        }\n    }\n}\nfn count(): int = n\n"
+    );
+    assertEq(shown(try! inst.call("go", [], Budget { })), "ok");
+    for (k in 0..100) {
+        assertEq(shown(try! inst.idle(Budget { })), "ok");
+        assertEq(h.waits.length(), k + 1);
+        assertTrue(try! inst.answer(h.waits[k], Value.Int(1)));
+        assertEq(shown(try! inst.call("count", [], Budget { })), f"ok {k + 1}");
+        assertEq(shown(try! inst.idle(Budget { })), "ok");
+    }
 }

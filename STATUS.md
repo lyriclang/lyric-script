@@ -709,6 +709,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P77 | **Nothing says what 1.0 promises** (S14a): which changes a 1.x may make. Written in "What 1.0 fixes" below, a chapter of the spec with the slice that builds P76. | S14a |
 | P78 | **Workarounds for faults that Lyric 5.1.1 has fixed still stand** (S10k): lyric#612 (`checker.lyr`, the scopes in a class of their own), #747 (`embed.lyr`), #749 (`checker.lyr`, a comment beside its arm), #745 (`tests/scriptapi.lyr`), #667 (`bench/suite.lyrs`). They cost nothing a user sees. → 1.x, each with a test that the fault is gone. | S10k |
 | P79 | **The bounds on time are not shown to hold** (S10k): measured on a machine at full load, where an empty C program takes 74 ms. A cold `hello` took 30 ms at measurement point 3 (S7k, Linux) and lies 90–95 ms over a warm one here: ≤ 50 ms is open, since the prelude grew; warm ≤ 10 ms, the first instance ≤ 5 ms and a call through the C ABI ≤ 5 µs are open; memory holds (10.9 KiB of 100). Measured again on a quiet machine before 1.0; what then misses is written down as it is, not promised. | S10k |
+| P80 | **A host cannot take what a script prints** (found while cutting S12b): `print` and `std.io`'s streams write to the process's standard streams, whichever program embeds the VM; one with a window, a log or a protocol on those streams has no way to them. An option of the load, `output`, in Lyric 5 and in C → **before 1.0**, with S14a. | S12 |
 | P51 | **(closed, SC0f)** **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **Decided (2026-12-15, the maintainer): Script follows `v5.0.0`**, but a list keeps `indexOf` (its `find` takes a predicate). Slices SC0a–SC0f in plan 14. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |
 
@@ -716,7 +717,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 
 Every open point was read for one question: would settling it after 1.0 break a program that ran?
 
-**Before 1.0:** P76 and P77 (S14a), P79 (measured again). The release build (P31, P46, P48, P58) and P71 closed with S10k.
+**Before 1.0:** P76, P77 and P80 (S14a), P79 (measured again). The release build (P31, P46, P48, P58) and P71 closed with S10k.
 
 **Fixed as it is**, since another answer later would break programs: P2, P3, P10 and P13 (how a line is read), P14 (an interface member that writes no
 `throws` throws what its implementations throw), P17 (tasks, channels and time in the prelude), P24, P27, P30, P32, P35, P39, P40 (`os.envs()` is a list of

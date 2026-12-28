@@ -229,6 +229,8 @@ class Chapter:
                     if block.lang == "toml":
                         tomllib.loads(block.body)
                     self.write(block.options["file"], block.body)
+                elif block.lang == "toml":
+                    tomllib.loads(block.body)
                 elif block.lang == "json":
                     json.loads(block.body)
                 elif block.lang in ("lyric", "c") and "from" in block.options:

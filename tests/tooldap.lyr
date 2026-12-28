@@ -1,15 +1,26 @@
 // `lyric-script dap` (S12b): the protocol's bytes, each request against a script in this process,
 // and sessions with the binary `lyric build` made, a small client of the protocol in this file.
 import std.collections { List };
-import std.fs { absolute, createDir, exists, metadata, readDir, removeAll, tempDir, writeText };
+import std.fs {
+    absolute,
+    copy,
+    createDir,
+    exists,
+    metadata,
+    readDir,
+    removeAll,
+    rename,
+    tempDir,
+    writeText,
+};
 import std.io;
 import std.json { JsonValue, parse };
 import std.net { IpAddr, SocketAddr, TcpListener, TcpStream };
-import std.os { Platform, platform };
+import std.os { Platform, env, platform };
 import std.process { Child, Command, PipeReader, PipeWriter, Stdio };
 import std.task { sleep, spawn, spawnDetached };
 import std.test { assertEq, assertTrue };
-import std.time { Duration };
+import std.time { Duration, Instant };
 import lyric_script.tools.dap { Session, launchOf };
 import lyric_script.tools.dapproc { accepted };
 import lyric_script.tools.dapwire {
@@ -482,6 +493,96 @@ fn aBreakpointInAnImportedModuleStopsAndItsFrameNamesItsFile(): void {
     });
 }
 
+// runs the launched script through a breakpoint on line 2 of each of `files`, below `dir`, in
+// this order; a frame names the file it is of
+fn stopsIn(program: string, dir: string, files: string[]): void {
+    var e = launched(program);
+    for (file in files) {
+        assertEq(e.breakAt(file, "{\"line\":2}"), "2");
+    }
+    let _ = e.ask("configurationDone");
+    for (file in files) {
+        assertEq(e.stop(), "breakpoint");
+        let body = e.ask("stackTrace");
+        let top = member(body, "stackFrames").at(0)!;
+        assertEq(intAt(top, "line") ?? 0, 2);
+        let shown = textAt(member(top, "source"), "path") ?? "";
+        let below = file[dir.length()..file.length()].toString().replace("\\", "/");
+        assertTrue(exists(shown) && shown.replace("\\", "/").endsWith(below), shown);
+        let _ = e.ask("continue");
+    }
+}
+
+@Test
+fn aBreakpointInADependencyAndInASubfolderStops(): void {
+    inDir((dir) => {
+        for (below in [
+            "geo",
+            "geo/src",
+            "script",
+            "script/util",
+            "app",
+            "app/src",
+            "app/src/util",
+        ]) {
+            try! createDir(f"{dir}/{below}");
+        }
+        let _ = put(
+            dir,
+            "geo/lyric-script.toml",
+            ["[package]", "name = \"geo\"", "version = \"1.0.0\""]
+        );
+        let lib = put(
+            dir,
+            "geo/src/lib.lyrs",
+            ["pub fn area(w: int): int {", "    return w * w", "}"]
+        );
+        let shout = ["pub fn shout(s: string): string {", "    return s + \"!\"", "}"];
+        // a script names its dependencies in its frontmatter; its lock beside it
+        let words = put(dir, "script/util/words.lyrs", shout);
+        let _ = put(dir, "script/main.lyrs.lock", []);
+        let script = put(
+            dir,
+            "script/main.lyrs",
+            [
+                "---",
+                "[dependencies]",
+                "geo = { path = \"../geo\" }",
+                "---",
+                "import geo { area }",
+                "import util.words { shout }",
+                "let a = area(3)",
+                "let s = shout(\"a\")",
+            ]
+        );
+        stopsIn(script, dir, [lib, words]);
+        // and a package's program, in its manifest
+        let _ = put(
+            dir,
+            "app/lyric-script.toml",
+            [
+                "[package]",
+                "name = \"app\"",
+                "version = \"1.0.0\"",
+                "[dependencies]",
+                "geo = { path = \"../geo\" }",
+            ]
+        );
+        let own = put(dir, "app/src/util/words.lyrs", shout);
+        let program = put(
+            dir,
+            "app/src/main.lyrs",
+            [
+                "import geo { area }",
+                "import app.util.words { shout }",
+                "let a = area(3)",
+                "let s = shout(\"a\")",
+            ]
+        );
+        stopsIn(program, dir, [lib, own]);
+    });
+}
+
 @Test
 fn theFramesOfTheStandardLibraryHaveNoSource(): void {
     inDir((dir) => {
@@ -812,8 +913,12 @@ class Client {
 }
 
 fn client(dir: string): Client {
+    return clientOf(binary(), dir);
+}
+
+fn clientOf(exe: string, dir: string): Client {
     let child = try! Command {
-        program = binary(),
+        program = exe,
         args = ["dap"],
         cwd = dir,
         env = [("LYRIC_SCRIPT_CONFIG", f"{dir}/config")],
@@ -1008,6 +1113,35 @@ fn anEditorThatIsGoneLeavesNoProcess(): void {
         let after = size(f"{dir}/beat");
         try! sleep(Duration.ofMillis(400));
         assertEq(size(f"{dir}/beat"), after, "it runs no more");
+    });
+}
+
+// The adapter starts the file it was started from: with another program standing there, the
+// debuggee ends before it connects. `sort` says the name it was given on its errors.
+@Test
+fn aDebuggeeThatEndsBeforeItConnectsFailsTheLaunchAtOnce(): void {
+    inDir((dir) => {
+        let windows = platform() == Platform.Windows;
+        let name = if (windows) "adapter.exe" else "adapter";
+        let exe = f"{dir}/{name}";
+        try! copy(binary(), exe);
+        var c = clientOf(exe, dir);
+        let _ = c.ask("initialize");
+        try! rename(exe, f"{dir}/moved");
+        let root = env("SystemRoot") ?? "C:/Windows";
+        let other = if (windows) f"{root}/System32/sort.exe" else "/usr/bin/sort";
+        try! copy(other, exe);
+        let path = put(dir, "a.lyrs", ["let x = 1"]);
+        let start = Instant.now();
+        let seq = c.send("launch", f"{{\"program\":{jsonText(path).show()}}}");
+        let r = c.next("launch", (m) => intAt(m, "request_seq") == seq);
+        assertEq(member(r, "success"), JsonValue.Bool(false));
+        let why = textAt(r, "message") ?? "";
+        assertTrue(why.contains("before it connected"), why);
+        assertTrue(Instant.now().since(start).nanos() < 8000000000, "it waited for the debuggee");
+        assertTrue(c.stderr.contains("dap-debuggee"), c.stderr);
+        let _ = c.ask("disconnect");
+        assertEq(c.leave(), 0);
     });
 }
 

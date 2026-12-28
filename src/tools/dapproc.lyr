@@ -20,7 +20,7 @@ import std.os { Platform, args, env, platform, setEnv };
 import std.process { Child, Command, PipeReader, Stdio };
 import std.task { Channel, Select, sleep, spawnDetached, yieldNow };
 import std.thread { Thread };
-import std.time { Duration };
+import std.time { Duration, Instant };
 import lyric_script.tools.dap { Refused, Session, launchOf };
 import lyric_script.tools.dapwire {
     Framer,
@@ -222,9 +222,14 @@ struct Connected {
     token: string,
 }
 
-/// The first connection to `listener` that shows `secret` within `within`; `null` where none does.
-/// The listener is closed then.
-fn accepted(listener: TcpListener, secret: string, within: Duration): ?Connected {
+/// The first connection to `listener` that shows `secret` within `within`; `null` where none does,
+/// or once `gone` says that who should connect ended. The listener is closed then.
+fn accepted(
+    listener: TcpListener,
+    secret: string,
+    within: Duration,
+    gone: Channel<int> = Channel<int>.new(1)
+): ?Connected {
     let found = Channel<Connected>.new(16);
     spawnDetached {
         var from = listener;
@@ -237,8 +242,16 @@ fn accepted(listener: TcpListener, secret: string, within: Duration): ?Connected
         }
     }
     var out: ?Connected = null;
+    var ended = false;
     try {
-        Select.on(found) { c => out = c; }.timeout(within) { }.run();
+        Select.on(found) { c => out = c; }
+            .on(gone) { _ => ended = true; }
+            .timeout(within) { }
+            .run();
+        if (ended) {
+            // what it sent before it ended may still be on its way
+            Select.on(found) { c => out = c; }.timeout(Duration.ofMillis(100)) { }.run();
+        }
     } catch (_) {
         out = null;
     }
@@ -321,10 +334,7 @@ fn readEditor(events: Channel<Happening>): void {
         }
         try {
             while (true) {
-                var n = 0;
-                unsafe {
-                    n = consoleRead(buffer.address(), 65536);
-                }
+                let n = consoleRead(buffer.address(), 65536);
                 if (n <= 0) {
                     to.send(Happening.EditorGone);
                     return;
@@ -403,10 +413,11 @@ fn readDebuggee(stream: TcpStream, events: Channel<Happening>): void {
     }
 }
 
-fn waitFor(child: Child, events: Channel<Happening>): void {
+fn waitFor(child: Child, events: Channel<Happening>, gone: Channel<int>): void {
     spawnDetached {
         var c = child;
         var to = events;
+        var over = gone;
         var code = 1;
         try {
             code = c.wait().code() ?? 1;
@@ -414,6 +425,7 @@ fn waitFor(child: Child, events: Channel<Happening>): void {
             code = 1;
         }
         try? to.send(Happening.Exited(code));
+        try? over.send(code);
     }
 }
 
@@ -706,12 +718,12 @@ class Adapter {
         this.child = child;
         readPipe(child.stdout!, 0, this.events);
         readPipe(child.stderr!, 1, this.events);
-        waitFor(child, this.events);
-        let found = accepted(listener, secret, Duration.ofMillis(connectMillis));
+        let gone = Channel<int>.new(1);
+        waitFor(child, this.events, gone);
+        let start = Instant.now();
+        let found = accepted(listener, secret, Duration.ofMillis(connectMillis), gone);
         if (found == null) {
-            try? child.kill();
-            this.respond(seq, "launch", false, "the debuggee did not connect");
-            this.done = 0;
+            this.lost(seq, Instant.now().since(start).nanos() < connectMillis * 1000000);
             return;
         }
         this.stream = found.stream;
@@ -721,6 +733,56 @@ class Adapter {
             this.toDebuggee(first);
         }
         this.toDebuggee(message);
+    }
+
+    // a debuggee that ended, or stayed away, before it connected: what it wrote goes out, the
+    // launch fails, and the adapter is as before it
+    mut fn lost(seq: int, early: bool): void {
+        if (let c = this.child) {
+            try? c.kill();
+        }
+        // no marks come: the splitters only hold back half a character
+        let token = Hex.encode(randomBytes(16)[..]);
+        this.splitters = [Splitter.new(token), Splitter.new(token)];
+        var events = this.events;
+        let held = List<Happening>.new();
+        while (this.exit == null || !this.ended[0] || !this.ended[1]) {
+            var next: ?Happening = null;
+            try {
+                Select.on(events) { h => next = h; }
+                    .timeout(Duration.ofMillis(drainMillis)) { }
+                    .run();
+            } catch (_) {
+                next = null;
+            }
+            if (next == null) {
+                break;
+            }
+            match (next) {
+                .Output(_, _) | .OutputEnd(_) | .Exited(_) => {
+                    this.on(next);
+                }
+                _ => {
+                    held.push(next);
+                }
+            }
+        }
+        let code = this.exit ?? 1;
+        this.respond(
+            seq,
+            "launch",
+            false,
+            if (early) f"the debuggee ended before it connected, with exit code {code}"
+                else "the debuggee did not connect"
+        );
+        this.child = null;
+        this.exit = null;
+        this.splitters = [];
+        this.ended[0] = false;
+        this.ended[1] = false;
+        for (h in held) {
+            this.on(h);
+        }
     }
 
     // ------------------------------------------------------------------ to the editor

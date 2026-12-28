@@ -3881,11 +3881,11 @@ Einbettung selbst ist seine Sache. Der Schnitt gilt vor den Zeilen S11 bis S15 o
 | Slice | Inhalt | Prüfung |
 |---|---|---|
 | **S10j Bausteine der Einbettung** ✔ 2026-12-28 | ein Aufruf des Hosts kostet höchstens 5 µs (vorher 6,5, jetzt unter 2); `spent`, `haltedAt`; `cancel` verwirft einen angehaltenen Aufruf und behält die Instanz; eine Host-Funktion lässt ihren Task auf eine spätere Antwort des Hosts warten; `startInvoke`; der Host baut ein Skriptobjekt mit Feldern nach Namen und behält es über ein Neuladen | Unit-Tests, Kapitel 13, ein Beispiel-Host |
-| **S10l Die C-ABI zieht nach** | dieselben Bausteine und das Terminal (P75) für einen Host in C | `tests/c/abi.c`, der C-Beispiel-Host |
+| **S10l Die C-ABI zieht nach** ✔ 2026-12-28 | dieselben Bausteine und das Terminal (P75) für einen Host in C | `tests/c/abi.c`, der C-Beispiel-Host |
 | **S10k Toolchain 5.1.1** | der Wechsel; ein Release-Build in der CI, der die ganze Konformanz besteht (P31, P46, P48, P58); die Messpunkte im Release-Build | CI auf allen vier Zielen |
-| **S11a `test`** | `lyric-script test`: `@Test` in den Dateien eines Pakets oder in genannten, Filter, `--json`, Exit 0/1 | Fälle der Kommandozeile |
-| **S11b `fmt`** | `lyric-script fmt`, `--check`, `--diff`: ein Stil, Kommentare bleiben, zweimal formatiert ist einmal formatiert | die `std/*.lyrs` und alle Beispiele als Prüfmenge |
-| **S11c `explain`** | `explain LYS-…` aus `diagnostics.toml`, ins Programm eingebettet | Fälle |
+| **S11a `test`** ✔ 2026-12-28 | `lyric-script test`: `@Test` in den Dateien eines Pakets oder in genannten, Filter, `--json`, Exit 0/1 | Fälle der Kommandozeile |
+| **S11b `fmt`** ✔ 2026-12-28 | `lyric-script fmt`, `--check`, `--diff`: ein Stil, Kommentare bleiben, zweimal formatiert ist einmal formatiert | die `std/*.lyrs` und alle Beispiele als Prüfmenge |
+| **S11c `explain`** ✔ 2026-12-28 | `explain LYS-…` aus `diagnostics.toml`, ins Programm eingebettet | Fälle |
 | **S12a Haltepunkte in der VM** | die Einbettungs-API hält an Datei und Zeile, geht Schritt für Schritt, zeigt Rahmen, Namen und Werte; ohne Debugger kostet es nichts Messbares | Unit-Tests, Kapitel 13 |
 | **S12b `dap`** | `lyric-script dap`: das Debug-Protokoll über die Standardströme, auf S12a | ein Testclient, ein gängiger Editor |
 | **S13a Archive** | je Tier-1-Ziel ein Archiv mit `lyric-script` und `lys`, `SHA256SUMS`, gebaut von der CI am Tag | herunterladen, entpacken, `hello` läuft |

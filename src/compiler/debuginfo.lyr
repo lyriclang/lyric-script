@@ -1,0 +1,204 @@
+//! What a module compiled for debugging says beside its code (S12a): the types a debugger reads
+//! values by, the files statements are of, and, while a function is generated, which of its locals
+//! are bound where.
+import std.collections { List, Map };
+import lyric_script.compiler.typed { Program, Ty, sigOf, slotsOf };
+import lyric_script.vm.module { DebugKind, DebugType };
+
+/// The tables of the debug section as they grow: one entry for each type, however often named.
+class DebugTables {
+    p: Program,
+    files: List<string> = List<string>.new(),
+    types: List<DebugType> = List<DebugType>.new(),
+    ids: Map<string, int> = Map<string, int>.new(),
+
+    static fn new(p: Program): DebugTables {
+        return DebugTables { p = p };
+    }
+
+    /// The place of `file` among the statement files.
+    mut fn file(name: string): int {
+        var k = 0;
+        while (k < this.files.length()) {
+            if (this.files[k] == name) {
+                return k;
+            }
+            k += 1;
+        }
+        this.files.push(name);
+        return k;
+    }
+
+    /// The entry of the values of type `t`, which the source writes as `shown`, its type
+    /// parameters named by `params`. The two differ in a shared copy alone.
+    mut fn id(t: Ty, shown: Ty, params: string[]): int {
+        let text = sigOf(shown, this.p, params);
+        let key = f"{t.debug()}\u{0}{text}";
+        let known = this.ids.get(key);
+        if (known != null) {
+            return known;
+        }
+        // the place first: a type may hold itself
+        let at = this.types.length();
+        this.ids.insert(key, at);
+        let (ns, nr) = slotsOf(t, this.p.types);
+        this.types.push(DebugType { text = text, kind = DebugKind.Other, ns = ns, nr = nr });
+        let parts = List<int>.new();
+        var names: string[] = [];
+        var kind = DebugKind.Other;
+        match (t) {
+            .Int => kind = .Int,
+            .Float => kind = .Float,
+            .Bool => kind = .Bool,
+            .Char => kind = .Char,
+            .Str => kind = .Str,
+            .Optional(e) => {
+                kind = .Optional;
+                let written = match (shown) {
+                    .Optional(x) => x.value,
+                    _ => e.value,
+                };
+                parts.push(this.id(e.value, written, params));
+            }
+            .List(e) => {
+                kind = .List;
+                let written = match (shown) {
+                    .List(x) => x.value,
+                    _ => e.value,
+                };
+                parts.push(this.id(e.value, written, params));
+            }
+            .Map(k, v) => {
+                kind = .Map;
+                parts.push(this.id(k.value, k.value, params));
+                parts.push(this.id(v.value, v.value, params));
+            }
+            .Tuple(tt) => {
+                kind = .Tuple;
+                var k = 0;
+                for (e in tt.elements) {
+                    let written = match (shown) {
+                        .Tuple(st) => st.elements[k],
+                        _ => e,
+                    };
+                    parts.push(this.id(e, written, params));
+                    k += 1;
+                }
+            }
+            .Cell(inner) => {
+                let held = match (shown) {
+                    .Cell(x) => x.value,
+                    _ => shown,
+                };
+                let of = this.id(inner.value, held, params);
+                this.ids.insert(key, of);
+                return of;
+            }
+            .Named(i) => {
+                let info = this.p.types[i];
+                if (info.kind == .Enum && !info.payload) {
+                    kind = .Enum;
+                    names = info.variants;
+                } else if (this.p.map >= 0
+                    && info.template == this.p.map
+                    && info.args.length() == 2) {
+                    kind = .Map;
+                    parts.push(this.id(info.args[0], info.args[0], params));
+                    parts.push(this.id(info.args[1], info.args[1], params));
+                } else if (info.host == "" && !info.vmHeld) {
+                    kind = .Object;
+                }
+            }
+            // a value of a type parameter says itself what it is, where it is a reference
+            .Param(_) | .Assoc(_, _, _) => {
+                if (nr == 1 && ns == 0) {
+                    kind = .Object;
+                }
+            }
+            _ => { }
+        }
+        this.types[at] = DebugType {
+            text = text,
+            kind = kind,
+            ns = ns,
+            nr = nr,
+            parts = parts.toArray(),
+            names = names,
+        };
+        return at;
+    }
+}
+
+/// The locals of a function being generated that are bound at the instruction it stands at, and
+/// the ranges of those that were. A local is bound from its first write to the end of its block.
+class Bindings {
+    // the locals bound now, in the order they were, and the instruction each was bound at
+    live: List<int> = List<int>.new(),
+    since: List<int> = List<int>.new(),
+    // the locals declared without a value and still in their blocks: bound where a statement
+    // finds them assigned
+    declared: List<int> = List<int>.new(),
+    /// The ranges closed: the local, from which instruction, to which.
+    ranges: List<(int, int, int)> = List<(int, int, int)>.new(),
+
+    /// Local `id` has its value from instruction `at` on.
+    mut fn bind(id: int, at: int): void {
+        for (x in this.live) {
+            if (x == id) {
+                return;
+            }
+        }
+        this.live.push(id);
+        this.since.push(at);
+    }
+
+    mut fn declare(id: int): void {
+        this.declared.push(id);
+    }
+
+    /// A statement begins at instruction `at`, the locals in `unassigned` not yet assigned.
+    mut fn statement(unassigned: int[], at: int): void {
+        for (id in this.declared) {
+            var open = false;
+            for (x in unassigned) {
+                open = open || x == id;
+            }
+            if (!open) {
+                this.bind(id, at);
+            }
+        }
+    }
+
+    /// Where a block begins: what `leave` takes to end what was bound since.
+    mut fn enter(): (int, int) {
+        return (this.live.length(), this.declared.length());
+    }
+
+    /// The block `mark` entered ends at instruction `at`.
+    mut fn leave(mark: (int, int), at: int): void {
+        let (live, declared) = mark;
+        while (this.live.length() > live) {
+            let id = this.live[this.live.length() - 1];
+            let from = this.since[this.since.length() - 1];
+            this.live.pop();
+            this.since.pop();
+            if (at > from) {
+                this.ranges.push((id, from, at));
+            }
+        }
+        while (this.declared.length() > declared) {
+            this.declared.pop();
+        }
+    }
+}
+
+/// Whether a local's name is one the source wrote: none the compiler made.
+fn writtenName(name: string): bool {
+    if (name == "" || name == "_" || name.startsWith("__") || name.startsWith("<")) {
+        return false;
+    }
+    for (c in name.chars()) {
+        return !(c >= '0' && c <= '9');
+    }
+    return false;
+}

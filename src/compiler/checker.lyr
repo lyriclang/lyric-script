@@ -150,6 +150,8 @@ struct EntryForm {
     shown: bool = false,
     // `lyric-script test`: the statements of the top level run, `fn main` is not called
     tests: bool = false,
+    // S12a: for a debugger, which marks where each statement of the script begins
+    debug: bool = false,
 }
 
 /// The offset of the entry's last item where it is an expression statement, else -1.
@@ -264,6 +266,7 @@ fn checkModule(
         c.bindStdNames(imported);
     }
     c.testing = entry.tests;
+    c.debug = entry.debug;
     c.checkMain(module);
     c.checkDataAttributes(module);
     c.writeCodecs();
@@ -648,6 +651,9 @@ class Checker {
     var showAt: int = -1,
     // the entry is read for its tests: `fn main` is not called
     var testing: bool = false,
+    var debug: bool = false,
+    // the files of the script's own modules, asked once
+    var own: ?Set<int> = null,
     // the interface methods' slots given so far
     var slotCount: int = 0,
     // the slots of the members generic of their own: no table answers a call of one (P72)
@@ -891,6 +897,7 @@ class Checker {
 
     mut fn program(): Program {
         return Program {
+            debug = this.debug,
             types = this.types.toArray(),
             functions = this.functions.toArray(),
             globals = this.globals.toArray(),
@@ -8902,7 +8909,8 @@ class Checker {
         let start = this.entryMain(body);
         // the top level ends once every task it spawned ended (07 End): its join, the code made
         // for it where a task is spawned at all
-        let last = if (body.length() > 0) stmtLine(body[body.length() - 1]) else info.line;
+        let end = lastStmt(body.toArray());
+        let last = if (end >= 0) stmtLine(body[end]) else info.line;
         body.push(TStmt.TopEnd(last));
         if (start != null) {
             let (call, line) = start;
@@ -8921,6 +8929,7 @@ class Checker {
             body.push(TStmt.Join(last));
         }
         info.body = body.toArray();
+        info.names = this.ctx.localNames.toArray();
         info.locals = this.ctx.locals.toArray();
         info.boxed = this.ctx.boxed.toArray();
     }
@@ -9603,6 +9612,7 @@ class Checker {
         this.enterFn(k, decl, false);
         this.ctx.fixes = fixes;
         info.body = this.fnBody(k, decl);
+        info.names = this.ctx.localNames.toArray();
         info.locals = this.ctx.locals.toArray();
         info.boxed = this.ctx.boxed.toArray();
         if (info.typeParams.length() > 0) {
@@ -9929,6 +9939,11 @@ class Checker {
         info.locals = locals.toArray();
         info.boxed = generic.boxed;
         info.env = generic.env;
+        info.names = generic.names;
+        info.captureNames = generic.captureNames;
+        if (this.debug) {
+            this.shownTypes(info, generic, a);
+        }
         let caps = List<CaptureInfo>.new();
         for (c in generic.captures) {
             caps.push(CaptureInfo { ty = this.subst(c.ty, a), isCell = c.isCell });
@@ -10248,6 +10263,7 @@ class Checker {
     mut fn specStmt(s: TStmt, a: Ty[]): TStmt {
         return match (s) {
             .Join(_) | .TopEnd(_) => s,
+            .Step(l, f, u, o, b) => TStmt.Step(l, f, u, o, this.specStmts(b, a)),
             .Yield(v, c, d, l) => TStmt.Yield(this.specOpt(v, a), c, d, l),
             .Expr(e, l) => TStmt.Expr(this.specExpr(e, a), l),
             .SetLocal(id, e, l) => TStmt.SetLocal(id, this.specExpr(e, a), l),
@@ -11743,10 +11759,12 @@ class Checker {
                 }
                 // a value of no type is run, then nothing returned (S7d2: it was dropped since S2d)
                 if (typeOf(value) == .Void) {
-                    body.push(TStmt.Expr(value, decl.span.line));
+                    body.push(this.marked(spanOf(e), [], false, TStmt.Expr(value, decl.span.line)));
                     body.push(TStmt.Return(null, decl.span.line));
                 } else {
-                    body.push(TStmt.Return(value, decl.span.line));
+                    body.push(
+                        this.marked(spanOf(e), [], false, TStmt.Return(value, decl.span.line))
+                    );
                 }
             }
             // an interface's abstract member: never run, its conformer's runs
@@ -11939,6 +11957,10 @@ class Checker {
     /// rest (an `if` whose one branch never comes out).
     mut fn stmtList(stmts: Stmt[]): TStmt[] {
         let out = List<TStmt>.new();
+        // an empty block is a scope all the same: what a desugaring binds in it ends with it
+        if (this.debug && stmts.length() == 0) {
+            out.push(TStmt.Step(0, "", [], false, []));
+        }
         var k = 0;
         while (k < stmts.length()) {
             // the script's code: each statement of it its module's
@@ -11953,8 +11975,9 @@ class Checker {
                     return out.toArray();
                 }
                 .Using(name, written, value, at) => {
+                    let unbound = this.unbound();
                     let (bind, close) = this.usingLet(name, written, value, at);
-                    out.push(bind);
+                    out.push(this.marked(at, unbound, false, bind));
                     out.push(this.deferred(close, stmts, k + 1, at));
                     return out.toArray();
                 }
@@ -12080,12 +12103,96 @@ class Checker {
     // --- statements ------------------------------------------------------------------------------
 
     mut fn stmt(s: Stmt): TStmt {
+        let unbound = this.unbound();
         let out = this.numbered(s);
         // nothing follows a statement that never comes out: it adds nothing to what is assigned
         if (leaves(out)) {
             this.ctx.unassigned = Set<int>.new();
         }
-        return out;
+        // a block, an import and a defer are no statement a run stops at
+        return match (s) {
+            .Block(_, _) | .Import(_) | .Defer(_, _) | .Using(_, _, _, _) => out,
+            .While(_, _, _, _) | .WhileLet(_, _, _, _, _) | .DoWhile(_, _, _, _) | .For(_, _, _, _, _) => this.marked(
+                stmtSpan(s),
+                unbound,
+                true,
+                out
+            ),
+            _ => this.marked(stmtSpan(s), unbound, false, out),
+        };
+    }
+
+    // --- for a debugger (S12a) -------------------------------------------------------------------
+
+    /// Whether a run may stop in the code of file `file`: the program is compiled for debugging,
+    /// and the module is the script's own or a package's.
+    mut fn stops(file: int): bool {
+        if (!this.debug) {
+            return false;
+        }
+        var own = this.own;
+        if (own == null) {
+            own = this.ownMods();
+            this.own = own;
+        }
+        return own!.contains(fileModule(file));
+    }
+
+    // the locals declared and not assigned on every way to here
+    mut fn unbound(): int[] {
+        let out = List<int>.new();
+        if (this.debug) {
+            for (id in this.ctx.unassigned) {
+                out.push(id);
+            }
+        }
+        return out.toArray();
+    }
+
+    /// `out`, marked as the statement that begins at `at`; `out` itself where no run stops there.
+    mut fn marked(at: Span, unbound: int[], isLoop: bool, out: TStmt): TStmt {
+        if (!this.stops(at.file)) {
+            return out;
+        }
+        return TStmt.Step(at.line, this.fileText(fileModule(at.file)), unbound, isLoop, [out]);
+    }
+
+    /// Where a value stands alone, the value of a block or of an arm, its mark, appended to what
+    /// runs before it.
+    mut fn markValue(before: List<TStmt>, at: Span): void {
+        if (this.stops(at.file)) {
+            let file = this.fileText(fileModule(at.file));
+            before.push(TStmt.Step(at.line, file, this.unbound(), false, []));
+        }
+    }
+
+    // a copy's locals as the source writes them: where a type argument is shared, the parameter's
+    // name rather than the `Any` that stands for it in the copy
+    mut fn shownTypes(info: FnInfo, generic: FnInfo, a: Ty[]): void {
+        let params = generic.typeParams;
+        if (params.length() != a.length()) {
+            return;
+        }
+        let written = List<Ty>.new();
+        let names = List<string>.new();
+        var shares = false;
+        var k = 0;
+        while (k < a.length()) {
+            let shared = a[k] == Ty.Named(this.anyIndex);
+            shares = shares || shared;
+            written.push(if (shared) Ty.Param(k) else a[k]);
+            names.push(params[k].name);
+            k += 1;
+        }
+        if (!shares) {
+            return;
+        }
+        let shown = List<Ty>.new();
+        for (t in generic.locals) {
+            shown.push(this.subst(t, written.toArray()));
+        }
+        info.shown = shown.toArray();
+        info.shownParams = names.toArray();
     }
 
     /// The statement `s` checked; where it is a `let` or a `var` at the top of an own module of the
@@ -12975,6 +13082,7 @@ class Checker {
         let binds = List<TStmt[]>.new();
         let guards = List<?TExpr>.new();
         let bodies = List<TExpr>.new();
+        let marked = List<bool>.new();
         for (arm in arms) {
             this.ctx.unassigned = before;
             this.pushScope();
@@ -12990,8 +13098,20 @@ class Checker {
             if (written != null) {
                 guard = this.condition(written);
             }
+            // an arm that is an expression is a place to stop of its own
+            var marks = false;
+            match (arm.body) {
+                .Block(_, _) => { }
+                _ => {
+                    marks = this.stops(spanOf(arm.body).file);
+                    if (!isStmt) {
+                        this.markValue(sets, spanOf(arm.body));
+                    }
+                }
+            }
             let body = this.expr(arm.body, if (isStmt) null else expected);
             this.popScope();
+            marked.push(marks);
             // an arm that never comes out adds nothing to what is assigned after the match
             after = after.union(this.reached(body));
             tests.push(test);
@@ -13029,11 +13149,11 @@ class Checker {
         var rest = TExpr.Unreachable(rt);
         var k = arms.length() - 1;
         while (k >= 0) {
-            let body = if (isStmt) TExpr.Block(
-                [TStmt.Expr(bodies[k], at.line)],
-                boxE(TExpr.Unit),
-                Ty.Void
-            )
+            var run = TStmt.Expr(bodies[k], at.line);
+            if (isStmt && marked[k]) {
+                run = this.marked(spanOf(arms[k].body), [], false, run);
+            }
+            let body = if (isStmt) TExpr.Block([run], boxE(TExpr.Unit), Ty.Void)
                 else this.coerce(bodies[k], rt, spanOf(arms[k].body));
             let taken = TExpr.Block(binds[k], boxE(body), rt);
             var cond = tests[k];
@@ -19349,19 +19469,26 @@ class Checker {
         this.pushScope();
         let out = List<TStmt>.new();
         var value = TExpr.Unit;
+        var valueAt: ?Span = null;
+        var unboundAt: int[] = [];
         var k = 0;
         for (s in b.stmts) {
             let last = k == b.stmts.length() - 1;
             k += 1;
             if (last) {
                 match (s) {
-                    .Expr(e, _) => {
+                    .Expr(e, at) => {
+                        let unbound = this.unbound();
                         value = this.expr(e, expected);
+                        valueAt = at;
+                        unboundAt = unbound;
                         continue;
                     }
                     .If(cond, then, otherwise, at) => {
                         if (otherwise != null) {
+                            unboundAt = this.unbound();
                             value = this.ifStmtValue(cond, then, otherwise.value, expected, at);
+                            valueAt = at;
                             continue;
                         }
                     }
@@ -19371,6 +19498,12 @@ class Checker {
             out.push(this.stmt(s));
         }
         this.popScope();
+        if (let at = valueAt) {
+            if (this.stops(at.file)) {
+                let file = this.fileText(fileModule(at.file));
+                out.push(TStmt.Step(at.line, file, unboundAt, false, []));
+            }
+        }
         let stmts = out.toArray();
         // what never comes out of its statements gives no value: it is worth `never`, as in
         // `let x = if (c) { return 1 } else { 2 }` and as the last arm of a lambda (S7g4)
@@ -22067,9 +22200,10 @@ class Checker {
                 let want = rt ?? Ty.Void;
                 if (want == .Void) {
                     // `() => say()`: the call runs, and the lambda gives nothing
-                    stmts.push(TStmt.Expr(v, at.line));
+                    stmts.push(this.marked(spanOf(body), [], false, TStmt.Expr(v, at.line)));
                 } else {
-                    stmts.push(TStmt.Return(this.coerce(v, want, spanOf(body)), at.line));
+                    let result = TStmt.Return(this.coerce(v, want, spanOf(body)), at.line);
+                    stmts.push(this.marked(spanOf(body), [], false, result));
                 }
             }
         }
@@ -22083,6 +22217,14 @@ class Checker {
         }
         this.endCtxImports();
         info.body = stmts.toArray();
+        info.names = this.ctx.localNames.toArray();
+        if (this.debug) {
+            let captured = List<string>.new();
+            for (c in this.ctx.captures) {
+                captured.push(c.name);
+            }
+            info.captureNames = captured.toArray();
+        }
         info.locals = this.ctx.locals.toArray();
         info.boxed = this.ctx.boxed.toArray();
         let infos = List<CaptureInfo>.new();
@@ -24891,19 +25033,35 @@ fn isConstantArg(x: Expr): bool {
 
 /// Whether every path through the statements ends: in a `return`, or a `loop` without a break.
 fn endsAll(stmts: TStmt[]): bool {
-    if (stmts.length() == 0) {
-        return false;
+    let k = lastStmt(stmts);
+    return k >= 0 && ends(stmts[k]);
+}
+
+/// The place of the last statement of `stmts`, past the marks a debugger's program holds; -1
+/// where there is none.
+fn lastStmt(stmts: TStmt[]): int {
+    var k = stmts.length() - 1;
+    while (k >= 0) {
+        match (stmts[k]) {
+            .Step(_, _, _, _, inner) => {
+                if (inner.length() > 0) {
+                    return k;
+                }
+            }
+            _ => {
+                return k;
+            }
+        }
+        k -= 1;
     }
-    return ends(stmts[stmts.length() - 1]);
+    return -1;
 }
 
 /// Whether control never comes out of the end of `stmts` to what follows them: they return,
 /// break, continue or give `never` (Lyric 5 §3.2 rule 3, §7.1 rule 5).
 fn leavesAll(stmts: TStmt[]): bool {
-    if (stmts.length() == 0) {
-        return false;
-    }
-    return leaves(stmts[stmts.length() - 1]);
+    let k = lastStmt(stmts);
+    return k >= 0 && leaves(stmts[k]);
 }
 
 fn leaves(s: TStmt): bool {
@@ -24913,6 +25071,7 @@ fn leaves(s: TStmt): bool {
         .Block(stmts, _) => leavesAll(stmts),
         // the defer runs on the way and goes on as the body does
         .Finally(body, _, _, _, _, _, _) => leavesAll(body),
+        .Step(_, _, _, _, inner) => leavesAll(inner),
         // an error no clause takes leaves it too
         .Try(body, _, _, clauses, _) => {
             var all = leavesAll(body);
@@ -24932,6 +25091,7 @@ fn ends(s: TStmt): bool {
         .Block(stmts, _) => endsAll(stmts),
         .Expr(e, _) => typeOf(e) == .Never,
         .Finally(body, _, _, _, _, _, _) => endsAll(body),
+        .Step(_, _, _, _, inner) => endsAll(inner),
         .Try(body, _, _, clauses, _) => {
             var all = endsAll(body);
             for (c in clauses) {

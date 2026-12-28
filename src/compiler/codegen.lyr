@@ -7,6 +7,7 @@
 //! convention). Loops are rotated: the test stands after the body, so a turn costs one jump.
 import std.collections { List, Map, Set };
 import lyric_script.compiler.ast { BinaryOp };
+import lyric_script.compiler.debuginfo { Bindings, DebugTables, writtenName };
 import lyric_script.compiler.typed {
     concatAll,
     ListOp,
@@ -37,6 +38,9 @@ import lyric_script.compiler.typed {
 import lyric_script.vm.module {
     Boundary,
     Callable,
+    DebugField,
+    DebugInfo,
+    DebugObject,
     FieldDecl,
     FnBoundary,
     GlobalDecl,
@@ -49,6 +53,7 @@ import lyric_script.vm.module {
     handlerShield,
     HostDecl,
     HostStruct,
+    LocalDecl,
     MigrateDecl,
     Module,
     ReturnKind,
@@ -78,9 +83,12 @@ fn generate(p: Program, name: string): Module {
     let functions = List<Function>.new();
     // the functions of the host's modules, numbered in their order (S8f2)
     let hosts = List<HostDecl>.new();
+    // S12a: what a debugger reads, where the program was checked for one
+    let tables: ?DebugTables = if (p.debug) DebugTables.new(p) else null;
     var k = 0;
     while (k < p.functions.length()) {
         let g = FnGen.new(p, layout, k);
+        g.tables = tables;
         let f = p.functions[k];
         if (f.host != "") {
             g.host = hosts.length();
@@ -136,7 +144,13 @@ fn generate(p: Program, name: string): Module {
     for (e in reflect) {
         e.pool = all;
     }
+    // the state's types and the objects' fields, after the functions named theirs
+    var info: ?DebugInfo = null;
+    if (let t = tables) {
+        info = debugInfo(p, layout, t);
+    }
     return Module {
+        debug = info,
         name = name,
         functions = functions.toArray(),
         types = all,
@@ -155,6 +169,87 @@ fn generate(p: Program, name: string): Module {
         shapes = shapesOf(p, layout),
         migrates = migratesOf(p),
     };
+}
+
+/// S12a: the debug section: the types of the state table, the fields of every object a type of the
+/// program makes, and what the functions named while they were generated.
+fn debugInfo(p: Program, layout: Placement, tables: DebugTables): DebugInfo {
+    // the state table's, in its order
+    let globals = List<int>.new();
+    for (g in p.globals) {
+        if (g.mod >= 0 && p.ownMods.contains(g.mod)) {
+            globals.push(tables.id(g.ty, g.ty, []));
+        }
+    }
+    let objects = List<DebugObject>.new();
+    var i = 0;
+    for (t in p.types) {
+        if (layout.boxType[i] >= 0) {
+            // an interface value of a scalar, a string, a list: the box stands for its value
+            var held = Ty.Unknown;
+            if (let shape = t.shape) {
+                held = shape;
+            } else if (t.kind == .Enum) {
+                held = Ty.Named(i);
+            } else if (!t.vmHeld) {
+                held = match (t.name) {
+                    "int" => Ty.Int,
+                    "float" => Ty.Float,
+                    "bool" => Ty.Bool,
+                    "char" => Ty.Char,
+                    "string" => Ty.Str,
+                    _ => if (t.args.length() == 1 && t.name.startsWith("List<")) Ty.List(
+                        Box<Ty> { value = t.args[0] }
+                    )
+                        else Ty.Unknown,
+                };
+            }
+            if (held != .Unknown) {
+                let field = DebugField {
+                    name = "v",
+                    type = tables.id(held, held, []),
+                    s = 0,
+                    r = 0,
+                };
+                objects.push(
+                    DebugObject { desc = layout.boxType[i], fields = [field], boxed = true }
+                );
+            }
+        } else if (layout.moduleType[i] >= 0) {
+            objects.push(debugObject(layout.moduleType[i], t.fields, layout.fieldLoc[i], tables));
+        } else if (t.kind == .Enum && t.payload) {
+            var k = 0;
+            for (fields in t.variantFields) {
+                let desc = layout.variantType[i][k];
+                objects.push(debugObject(desc, fields, layout.variantLoc[i][k], tables));
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return DebugInfo {
+        files = tables.files.toArray(),
+        types = tables.types.toArray(),
+        objects = objects.toArray(),
+        globals = globals.toArray(),
+    };
+}
+
+fn debugObject(desc: int, fields: FieldInfo[], locs: Loc[], tables: DebugTables): DebugObject {
+    let out = List<DebugField>.new();
+    var k = 0;
+    for (f in fields) {
+        out.push(
+            DebugField {
+                name = f.name,
+                type = tables.id(f.ty, f.ty, []),
+                s = locs[k].s,
+                r = locs[k].r,
+            }
+        );
+        k += 1;
+    }
+    return DebugObject { desc = desc, fields = out.toArray() };
 }
 
 /// S10d d2: the reflection section: an entry on each descriptor of each type the checker asked
@@ -1444,6 +1539,11 @@ class FnGen {
     var host: int = -1,
     // whether that function of the host declares errors it throws (S8f3b)
     var hostThrows: bool = false,
+    // S12a, in a module compiled for debugging: its tables, the locals bound so far, and the file
+    // of the loop's statement whose test is still to be marked, -1 for none
+    var tables: ?DebugTables = null,
+    bound: Bindings = Bindings { },
+    var testFile: int = -1,
 
     static fn new(p: Program, layout: Placement, index: int): FnGen {
         return FnGen {
@@ -1544,7 +1644,107 @@ class FnGen {
             retR = if (returns == .Slots) retR else 0,
             handlers = this.handlers.toArray(),
             file = info.file,
+            locals = this.locals(info, paramCount),
         };
+    }
+
+    /// S12a: the locals a debugger reads in this function: the parameters and the captures over
+    /// all of it, the others over the ranges they are bound in. None where no run stops in it.
+    mut fn locals(info: FnInfo, paramCount: int): LocalDecl[] {
+        let out = List<LocalDecl>.new();
+        var stops = false;
+        for (x in this.code) {
+            stops = stops || x.op == .Stmt;
+        }
+        if (!stops) {
+            return out.toArray();
+        }
+        let end = this.code.length();
+        // what the body itself bound lasts to the function's end
+        this.bound.leave((0, 0), end);
+        if (info.env) {
+            var k = 0;
+            for (c in info.captures) {
+                if (k < info.captureNames.length() && writtenName(info.captureNames[k])) {
+                    let t = match (c.ty) {
+                        .Cell(inner) => inner.value,
+                        _ => c.ty,
+                    };
+                    let at = this.layout.captureLoc[this.index][k];
+                    out.push(
+                        LocalDecl {
+                            name = info.captureNames[k],
+                            type = this.tables!.id(t, t, info.shownParams),
+                            s = at.s,
+                            r = at.r,
+                            boxed = c.isCell,
+                            captured = true,
+                            from = 0,
+                            to = end,
+                        }
+                    );
+                }
+                k += 1;
+            }
+        }
+        // the receiver and the parameters are the first locals
+        let ranges = List<(int, int, int)>.new();
+        var id = 0;
+        while (id < paramCount) {
+            ranges.push((id, 0, end));
+            id += 1;
+        }
+        for (x in this.bound.ranges) {
+            let (bound, _, _) = x;
+            if (bound >= paramCount) {
+                ranges.push(x);
+            }
+        }
+        for (x in ranges) {
+            let (local, from, to) = x;
+            if (local >= info.names.length()
+                || !writtenName(info.names[local])
+                || has(info.descParams, local)) {
+                continue;
+            }
+            let t = info.locals[local];
+            let shown = if (local < info.shown.length()) info.shown[local] else t;
+            out.push(
+                LocalDecl {
+                    name = info.names[local],
+                    type = this.tables!.id(t, shown, info.shownParams),
+                    s = this.localLoc[local].s,
+                    r = this.localLoc[local].r,
+                    boxed = this.isBoxed(local),
+                    captured = false,
+                    from = from,
+                    to = to,
+                }
+            );
+        }
+        return out.toArray();
+    }
+
+    // S12a: local `id` has its value from here on
+    mut fn binds(id: int): void {
+        if (this.tables != null) {
+            this.bound.bind(id, this.here());
+        }
+    }
+
+    // S12a: the mark of a loop's test, on the loop's line, so that each turn stops there
+    mut fn markTest(file: int, line: int): void {
+        if (file >= 0) {
+            this.line = line;
+            this.emit(Op.Stmt, file, 0, 0);
+        }
+    }
+
+    // the file of the test to be marked, taken by the loop it is of
+    mut fn takeTest(): int {
+        let file = this.testFile;
+        this.testFile = -1;
+        return file;
     }
 
     /// The body of a function of the host's module (S8f2): its number in the register after the
@@ -1803,14 +2003,46 @@ class FnGen {
     // --- statements ------------------------------------------------------------------------------
 
     mut fn stmts(list: TStmt[]): void {
+        // S12a: a list with marks is a block of the source: what it binds ends with it
+        var block = false;
+        if (this.tables != null) {
+            for (s in list) {
+                match (s) {
+                    .Step(_, _, _, _, _) => block = true,
+                    _ => { }
+                }
+            }
+        }
+        let mark = this.bound.enter();
         for (s in list) {
             this.stmt(s);
+        }
+        if (block) {
+            this.bound.leave(mark, this.here());
         }
     }
 
     mut fn stmt(s: TStmt): void {
         let m = this.mark();
         match (s) {
+            // S12a: where a run may stop, before the statement
+            .Step(line, file, unassigned, isLoop, inner) => {
+                if (line > 0) {
+                    this.line = line;
+                    this.bound.statement(unassigned, this.here());
+                    let at = this.tables!.file(file);
+                    this.emit(Op.Stmt, at, 0, 0);
+                    if (isLoop) {
+                        this.testFile = at;
+                    }
+                }
+                for (x in inner) {
+                    this.stmt(x);
+                }
+                if (line > 0 && isLoop) {
+                    this.testFile = -1;
+                }
+            }
             // the top level's end (07 End): every task awaited, the first that failed thrown
             // again — where the program spawns at all
             // S6b: the value to the context that pulled; the coroutine parks (Lyric 5 10 §1 rule 2)
@@ -1870,11 +2102,15 @@ class FnGen {
                 } else {
                     this.into(e, this.localLoc[id]);
                 }
+                this.binds(id);
             }
             .DeclareLocal(id, line) => {
                 this.line = line;
                 if (this.isBoxed(id)) {
                     this.newBox(id, this.p.functions[this.index].locals[id]);
+                }
+                if (this.tables != null) {
+                    this.bound.declare(id);
                 }
             }
             .SetGlobal(g, e, line) => {
@@ -1902,10 +2138,12 @@ class FnGen {
             // the block, then the test: a `continue` goes to the test (07 §1 rule 5)
             .DoWhile(body, c, line) => {
                 this.line = line;
+                let marked = this.takeTest();
                 let top = this.here();
                 let loop = this.openLoop(nowhere);
                 this.stmts(body);
                 let test = this.here();
+                this.markTest(marked, line);
                 this.line = line;
                 let back = this.jumpWhen(c, true);
                 if (back >= 0) {
@@ -1915,11 +2153,13 @@ class FnGen {
             }
             .While(c, body, line) => {
                 this.line = line;
+                let marked = this.takeTest();
                 let toTest = this.emit(Op.Jump, 0, 0, 0);
                 let top = this.here();
                 let loop = this.openLoop(nowhere);
                 this.stmts(body);
                 let test = this.here();
+                this.markTest(marked, line);
                 this.line = line;
                 let back = this.jumpWhen(c, true);
                 if (back >= 0) {
@@ -1930,6 +2170,7 @@ class FnGen {
             }
             .ForRange(id, from, to, inclusive, body, line) => {
                 this.line = line;
+                let marked = this.takeTest();
                 let i = this.localLoc[id].s;
                 this.into(from, this.localLoc[id]);
                 let limit = this.tempS();
@@ -1942,13 +2183,17 @@ class FnGen {
                     let skip = this.emit(Op.JumpIfNot, t, 0, 0);
                     let top = this.here();
                     let loop = this.openLoop(nowhere);
+                    let scope = this.bound.enter();
+                    this.binds(id);
                     this.stmts(body);
                     let next = this.here();
+                    this.markTest(marked, line);
                     this.line = line;
                     this.emit(Op.EqI, t, i, limit);
                     let done = this.emit(Op.JumpIf, t, 0, 0);
                     this.emit(Op.AddImm, i, i, 1);
                     this.emit(Op.Jump, top, 0, 0);
+                    this.bound.leave(scope, this.here());
                     this.patch(skip, this.here());
                     this.patch(done, this.here());
                     this.closeLoop(loop, next);
@@ -1956,12 +2201,16 @@ class FnGen {
                     let toTest = this.emit(Op.Jump, 0, 0, 0);
                     let top = this.here();
                     let loop = this.openLoop(nowhere);
+                    let scope = this.bound.enter();
+                    this.binds(id);
                     this.stmts(body);
                     let next = this.here();
                     this.line = line;
                     this.emit(Op.AddImm, i, i, 1);
                     this.patch(toTest, this.here());
+                    this.markTest(marked, line);
                     this.emit(Op.JumpLtI, i, limit, top);
+                    this.bound.leave(scope, this.here());
                     this.closeLoop(loop, next);
                 }
             }
@@ -2392,9 +2641,16 @@ class FnGen {
             }
             .Assign(place, op, value, t) => this.assign(place, op, value.value, t, dst),
             .If(_, _, _, _) => this.ifChain(e, dst),
+            // S12a: an expression binds no name past its end, the value included
             .Block(list, value, _) => {
-                this.stmts(list);
+                let scope = this.bound.enter();
+                for (s in list) {
+                    this.stmt(s);
+                }
                 this.to(value.value, dst);
+                if (this.tables != null) {
+                    this.bound.leave(scope, this.here());
+                }
             }
             .Loop(list, _) => {
                 let top = this.here();

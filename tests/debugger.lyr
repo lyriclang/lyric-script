@@ -1,0 +1,151 @@
+// A script loaded for debugging (S12a; spec 13 rule 17): what the compiler puts into the module,
+// that it changes nothing the script does, and the tables a debugger reads.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.compiler.checker { EntryForm };
+import lyric_script.embed { compileLoaded, vmOf };
+import lyric_script.loader { loadProgram };
+import lyric_script.vm.asm { disassemble };
+import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.module { DebugInfo, Function, Module, check };
+import lyric_script.vm.value { Value };
+
+fn compiled(source: string, debug: bool): Module {
+    let c = compileLoaded(loadProgram("t.lyrs", source), EntryForm { debug = debug });
+    assertEq(c.faults.length(), 0);
+    assertTrue(c.module != null, "it compiled");
+    return c.module!;
+}
+
+fn named(m: Module, name: string): Function {
+    for (f in m.functions) {
+        if (f.name == name) {
+            return f;
+        }
+    }
+    assertTrue(false, f"no function {name}");
+    return m.functions[0];
+}
+
+// the lines of the statements of `f`, in the order of its code
+fn stops(f: Function): string {
+    let out = List<string>.new();
+    var pc = 0;
+    while (pc < f.code.length()) {
+        if (f.code[pc].op == .Stmt) {
+            out.push(f"{f.lines[pc]}");
+        }
+        pc += 1;
+    }
+    return out.toArray().join(" ");
+}
+
+fn namesOf(f: Function): string {
+    let out = List<string>.new();
+    for (l in f.locals) {
+        out.push(l.name);
+    }
+    return out.toArray().join(" ");
+}
+
+let sample: string = """
+pub fn f(n: int): int {
+    var sum = 0
+    // a comment
+    for (i in 0..n) {
+        sum += i
+    }
+    while (sum > 100) {
+        sum -= 100
+    }
+    return sum
+}
+pub fn g(n: int) = f(n) + 1
+""";
+
+@Test
+fn aStatementIsMarkedOnlyWithTheOption(): void {
+    let plain = compiled(sample, false);
+    assertTrue(plain.debug == null, "no section");
+    for (f in plain.functions) {
+        assertEq(stops(f), "");
+        assertEq(f.locals.length(), 0);
+    }
+    let m = compiled(sample, true);
+    // each loop's test is marked too, on the loop's line
+    assertEq(stops(named(m, "f")), "2 4 5 4 7 8 7 10");
+    assertEq(stops(named(m, "g")), "12");
+    assertEq(namesOf(named(m, "f")), "n i sum");
+    // the standard library's functions have none
+    for (f in m.functions) {
+        if (f.file.startsWith("std/")) {
+            assertEq(stops(f), "");
+        }
+    }
+}
+
+@Test
+fn theSectionPassesTheCheckAndTheRoundTrip(): void {
+    let m = compiled(sample, true);
+    assertEq(check(m).length(), 0);
+    let text = disassemble(m);
+    assertTrue(text.contains("    stmt 0\n"), "the statements");
+    assertTrue(text.contains("# local sum"), "the locals");
+    let vm = vmOf();
+    let bytes = try! vm.compile("t.lyrs", sample, true);
+    let inst = try! vm.loadTrusted(bytes);
+    try! inst.init(Budget { });
+    assertEq(intOf(try! inst.call("f", [Value.Int(20)], Budget { })), 90);
+}
+
+@Test
+fn anIndexOutOfRangeIsRefused(): void {
+    let m = compiled(sample, true);
+    let info = m.debug!;
+    // a section without its files: every `stmt` names none
+    m.debug = DebugInfo {
+        files = [],
+        types = info.types,
+        objects = info.objects,
+        globals = info.globals,
+    };
+    assertTrue(check(m).length() > 0, "no file");
+    // and without its types: no local has one
+    m.debug = DebugInfo { files = info.files, types = [], objects = [], globals = [] };
+    assertTrue(check(m).length() > 0, "no type");
+    m.debug = null;
+    assertTrue(check(m).length() > 0, "no section");
+}
+
+fn intOf(o: CallResult): int {
+    return match (o) {
+        .Ok(.Int(i)) => i,
+        _ => -999999,
+    };
+}
+
+// programs whose meaning hangs on how a block ends, which a mark must not count for
+let meanings: string[] = [
+    "fn g(x: int) = x + 1\npub fn f(): int {\n    let a = g(0)\n    return { let b = a\n        b * 3 }\n}\n",
+    "pub fn f(): int {\n    var x: int\n    if (true) {\n        x = 4\n    } else {\n        return 0\n    }\n    return x\n}\n",
+    "fn g(n: int): int {\n    match (n) {\n        0 => { return 1 }\n        _ => { return g(n - 1) * 2 }\n    }\n}\npub fn f() = g(4)\n",
+    "pub fn f(): int {\n    let h = (x: int) => {\n        let y = x * 2\n        y + 1\n    }\n    return h(match (h(1)) {\n        3 => 10\n        _ => 0\n    })\n}\n",
+    "pub fn f(): int {\n    var n = 0\n    for (i in 0..5) {}\n    for (x in [1, 2, 3]) {\n        n += x\n    }\n    do {\n        n += 1\n    } while (n < 10)\n    return n\n}\n",
+    "pub fn f(): int {\n    var n = 1\n    let v = {\n        defer { n += 1 }\n        n * 10\n    }\n    if (let y = [v].get(0)) {\n    }\n    return v + n\n}\n",
+];
+
+fn answer(source: string, debug: bool): int {
+    let vm = vmOf();
+    let inst = try! vm.load("t.lyrs", source, [], false, null, false, debug);
+    try! inst.init(Budget { });
+    return intOf(try! inst.call("f", [], Budget { }));
+}
+
+@Test
+fn marksChangeNothingAScriptDoes(): void {
+    for (source in meanings) {
+        let plain = answer(source, false);
+        assertTrue(plain != -999999, source);
+        assertEq(answer(source, true), plain);
+    }
+}

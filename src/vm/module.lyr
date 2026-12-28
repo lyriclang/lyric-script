@@ -183,6 +183,84 @@ pub class Function :: [Identity] {
     /// The file of an imported module's function, relative to the root, which its frames name;
     /// empty for the entry's (S5a2).
     file: string = "",
+    /// Where the module was compiled for debugging (`Module.debug`), the locals a debugger reads;
+    /// empty for a function no run stops in.
+    locals: LocalDecl[] = [],
+}
+
+/// A name of a function as a debugger reads it: its type by its place in `DebugInfo.types`, and
+/// its slots, from register `s` and `r`. A captured `var`, or one a lambda captures, is `boxed`:
+/// one reference to its box. A `captured` name is a capture of the function value in reference
+/// register 0, and `s` and `r` are its slots there. Bound from instruction `from` up to before
+/// `to`; of two of one name the one bound later shadows the other.
+pub struct LocalDecl :: [Debug] {
+    pub name: string,
+    pub type: int,
+    pub s: int,
+    pub r: int,
+    pub boxed: bool,
+    pub captured: bool,
+    pub from: int,
+    pub to: int,
+}
+
+/// What a debugger takes a value of a type for: how to read its slots. `Object` is a reference
+/// that says itself what it is, `Other` one of which only the type is told.
+pub enum DebugKind :: [Equatable] {
+    Int,
+    Float,
+    Bool,
+    Char,
+    Str,
+    /// An enum of no payloads, whose value is its variant's number; `names` its variants.
+    Enum,
+    Object,
+    /// `parts` its value.
+    Optional,
+    /// `parts` its element.
+    List,
+    /// `parts` its key and its value.
+    Map,
+    /// `parts` its elements.
+    Tuple,
+    Other,
+}
+
+/// A type as a debugger shows it: its canonical text, its kind and the slots of a value. An entry
+/// may name itself among its parts, so nothing follows them to their end.
+pub struct DebugType :: [Debug] {
+    pub text: string,
+    pub kind: DebugKind,
+    pub ns: int,
+    pub nr: int,
+    pub parts: int[] = [],
+    pub names: string[] = [],
+}
+
+/// A field as a debugger reads it: its name, its type and its slots in its object.
+pub struct DebugField :: [Debug] {
+    pub name: string,
+    pub type: int,
+    pub s: int,
+    pub r: int,
+}
+
+/// The fields of the objects of one descriptor, `desc` its place among the module's types. A
+/// `boxed` one holds one value, which it stands for.
+pub struct DebugObject :: [Debug] {
+    pub desc: int,
+    pub fields: DebugField[],
+    pub boxed: bool = false,
+}
+
+/// What a module compiled for debugging holds beside its code.
+pub struct DebugInfo :: [Debug] {
+    /// The files of the statements `stmt a` names by their places, `""` for the entry.
+    pub files: string[],
+    pub types: DebugType[],
+    pub objects: DebugObject[],
+    /// The type of each entry of `Module.state`.
+    pub globals: int[],
 }
 
 /// A compiled module: its functions, the object types they create, and how many scalar and
@@ -223,6 +301,8 @@ pub class Module :: [Identity] {
     /// S10d d2: what `std.reflect` says of the types, each entry that of the descriptors that
     /// name it; empty for a program that asks of none.
     var reflect: ReflectType[] = [],
+    /// What a debugger reads; `null` for a module that was not compiled for it.
+    var debug: ?DebugInfo = null,
 }
 
 /// A top-level `let` or `var` of the script (S9a): its name — that of the binding, `module.path.`
@@ -409,7 +489,106 @@ pub fn check(module: Module): CheckError[] {
     }
     checkTables(module, errors);
     checkReflect(module, errors);
+    checkDebug(module, errors);
     return errors.toArray();
+}
+
+/// Every index of the debug section, and of the instructions and the locals that name it, is one
+/// of what it points into: also for bytecode the host trusts, which nothing else checks.
+pub fn checkDebug(module: Module, errors: List<CheckError>): void {
+    let info = module.debug;
+    let files = if (info != null) info.files.length() else 0;
+    for (f in module.functions) {
+        var pc = 0;
+        while (pc < f.code.length()) {
+            if (f.code[pc].op == .Stmt && (f.code[pc].a as int) >= files) {
+                errors.push(
+                    CheckError { function = f.name, pc = pc, message = "a statement of no file" }
+                );
+            }
+            pc += 1;
+        }
+        let types = if (info != null) info.types.length() else 0;
+        for (l in f.locals) {
+            let right = l.type >= 0
+                && l.type < types
+                && l.from >= 0
+                && l.from <= l.to
+                && l.to <= f.code.length()
+                && l.s >= 0
+                && l.r >= 0;
+            var fits = right;
+            if (right && l.captured) {
+                fits = f.refs > 0;
+            } else if (right) {
+                if (let d = info) {
+                    let t = d.types[l.type];
+                    let ns = if (l.boxed) 0 else t.ns;
+                    let nr = if (l.boxed) 1 else t.nr;
+                    fits = slotsFit(l.s, ns, f.scalars) && slotsFit(l.r, nr, f.refs);
+                }
+            }
+            if (!fits) {
+                errors.push(
+                    CheckError {
+                        function = f.name,
+                        pc = -1,
+                        message = f"the local '{l.name}' does not fit its function",
+                    }
+                );
+            }
+        }
+    }
+    if (info == null) {
+        return;
+    }
+    let n = info.types.length();
+    var right = info.globals.length() == module.state.length();
+    for (t in info.globals) {
+        right = right && t >= 0 && t < n;
+    }
+    for (t in info.types) {
+        right = right && t.ns >= 0 && t.nr >= 0 && kindFits(t.kind, t.parts.length());
+        for (p in t.parts) {
+            right = right && p >= 0 && p < n;
+        }
+    }
+    for (o in info.objects) {
+        right = right && o.desc >= 0 && o.desc < module.types.length();
+        if (!right) {
+            break;
+        }
+        let d = module.types[o.desc];
+        right = !o.boxed || o.fields.length() == 1;
+        for (x in o.fields) {
+            right = right && x.type >= 0 && x.type < n;
+            if (!right) {
+                break;
+            }
+            let t = info.types[x.type];
+            right = slotsFit(x.s, t.ns, d.scalarFields.length())
+                && slotsFit(x.r, t.nr, d.refFields.length());
+        }
+    }
+    if (!right) {
+        errors.push(
+            CheckError {
+                function = "debug",
+                pc = -1,
+                message = "the debug section names what the module has none of",
+            }
+        );
+    }
+}
+
+// whether a type of `kind` has `parts` parts
+fn kindFits(kind: DebugKind, parts: int): bool {
+    return match (kind) {
+        .Optional | .List => parts == 1,
+        .Map => parts == 2,
+        .Tuple => true,
+        _ => parts == 0,
+    };
 }
 
 /// S10d d2: every place an entry of the reflection section names is one of the module: a

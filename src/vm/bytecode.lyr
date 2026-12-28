@@ -7,6 +7,11 @@ import std.core { variants };
 import lyric_script.vm.module {
     Boundary,
     Callable,
+    DebugField,
+    DebugInfo,
+    DebugKind,
+    DebugObject,
+    DebugType,
     FieldDecl,
     FnBoundary,
     GlobalDecl,
@@ -17,6 +22,7 @@ import lyric_script.vm.module {
     ReflectField,
     ReflectType,
     TypeRef,
+    checkDebug,
     checkReflect,
     kindModule,
     CheckError,
@@ -24,6 +30,7 @@ import lyric_script.vm.module {
     Handler,
     HostDecl,
     HostStruct,
+    LocalDecl,
     Module,
     RightUse,
     ReturnKind,
@@ -148,6 +155,17 @@ fn encode(module: Module, format: int, version: string, sourceHash: string): uin
             w.word(h.kind);
         }
         w.text(f.file);
+        // the debugger's (S12a): nothing for a function of a module not compiled for it
+        w.word(f.locals.length());
+        for (l in f.locals) {
+            w.text(l.name);
+            w.word(l.type);
+            w.word(l.s);
+            w.word(l.r);
+            w.byte((if (l.boxed) 1 else 0) | (if (l.captured) 2 else 0));
+            w.word(l.from);
+            w.word(l.to);
+        }
     }
     // the functions a host may call, with the types at their boundary (S8a3)
     w.word(module.exports.length());
@@ -235,7 +253,137 @@ fn encode(module: Module, format: int, version: string, sourceHash: string): uin
         w.text(h.sig);
     }
     writeReflect(w, module);
+    writeDebug(w, module);
     return w.out.toArray();
+}
+
+// the debug section (S12a): a byte says whether there is one
+fn writeDebug(w: Writer, module: Module): void {
+    let info = module.debug;
+    if (info == null) {
+        w.byte(0);
+        return;
+    }
+    w.byte(1);
+    w.texts(info.files);
+    w.word(info.types.length());
+    for (t in info.types) {
+        w.text(t.text);
+        w.byte(kindNumber(t.kind));
+        w.word(t.ns);
+        w.word(t.nr);
+        w.word(t.parts.length());
+        for (p in t.parts) {
+            w.word(p);
+        }
+        w.texts(t.names);
+    }
+    w.word(info.objects.length());
+    for (o in info.objects) {
+        w.word(o.desc);
+        w.byte(if (o.boxed) 1 else 0);
+        w.word(o.fields.length());
+        for (f in o.fields) {
+            w.text(f.name);
+            w.word(f.type);
+            w.word(f.s);
+            w.word(f.r);
+        }
+    }
+    w.word(info.globals.length());
+    for (t in info.globals) {
+        w.word(t);
+    }
+}
+
+// the kinds of a `DebugType` as they are written, each at its number
+let debugKinds: DebugKind[] = [
+    DebugKind.Int,
+    DebugKind.Float,
+    DebugKind.Bool,
+    DebugKind.Char,
+    DebugKind.Str,
+    DebugKind.Enum,
+    DebugKind.Object,
+    DebugKind.Optional,
+    DebugKind.List,
+    DebugKind.Map,
+    DebugKind.Tuple,
+    DebugKind.Other,
+];
+
+fn kindNumber(kind: DebugKind): int {
+    var k = 0;
+    while (k < debugKinds.length() && debugKinds[k] != kind) {
+        k += 1;
+    }
+    return k;
+}
+
+fn readDebug(r: Reader): ?DebugInfo throws NotOurs {
+    if (try r.byte() == 0) {
+        return null;
+    }
+    let files = try r.texts();
+    let types = List<DebugType>.new();
+    var nt = try r.word();
+    while (nt > 0) {
+        let text = try r.text();
+        let kind = try r.byte();
+        if (kind >= debugKinds.length()) {
+            throw NotOurs { reason = "a kind of type the debugger does not have" };
+        }
+        let ns = try r.word();
+        let nr = try r.word();
+        let parts = try readWords(r);
+        let names = try r.texts();
+        types.push(
+            DebugType {
+                text = text,
+                kind = debugKinds[kind],
+                ns = ns,
+                nr = nr,
+                parts = parts,
+                names = names,
+            }
+        );
+        nt -= 1;
+    }
+    let objects = List<DebugObject>.new();
+    var no = try r.word();
+    while (no > 0) {
+        let desc = try r.word();
+        let boxed = try r.byte() == 1;
+        let fields = List<DebugField>.new();
+        var nf = try r.word();
+        while (nf > 0) {
+            let name = try r.text();
+            let type = try r.word();
+            let s = try r.word();
+            let rr = try r.word();
+            fields.push(DebugField { name = name, type = type, s = s, r = rr });
+            nf -= 1;
+        }
+        objects.push(DebugObject { desc = desc, fields = fields.toArray(), boxed = boxed });
+        no -= 1;
+    }
+    let globals = try readWords(r);
+    return DebugInfo {
+        files = files,
+        types = types.toArray(),
+        objects = objects.toArray(),
+        globals = globals,
+    };
+}
+
+fn readWords(r: Reader): int[] throws NotOurs {
+    let out = List<int>.new();
+    var n = try r.word();
+    while (n > 0) {
+        out.push(try r.word());
+        n -= 1;
+    }
+    return out.toArray();
 }
 
 /// S10d d2: the reflection section: its names once each, the entries, and which descriptor names
@@ -793,6 +941,30 @@ fn decode(
             k -= 1;
         }
         let file = try r.text();
+        let locals = List<LocalDecl>.new();
+        var nl = try r.word();
+        while (nl > 0) {
+            let lname = try r.text();
+            let ltype = try r.word();
+            let ls = try r.word();
+            let lr = try r.word();
+            let flags = try r.byte();
+            let from = try r.word();
+            let to = try r.word();
+            locals.push(
+                LocalDecl {
+                    name = lname,
+                    type = ltype,
+                    s = ls,
+                    r = lr,
+                    boxed = (flags & 1) != 0,
+                    captured = (flags & 2) != 0,
+                    from = from,
+                    to = to,
+                }
+            );
+            nl -= 1;
+        }
         functions.push(
             Function {
                 name = fname,
@@ -809,6 +981,7 @@ fn decode(
                 retR = retR,
                 handlers = handlers.toArray(),
                 file = file,
+                locals = locals.toArray(),
             }
         );
         n -= 1;
@@ -978,6 +1151,7 @@ fn decode(
         nhooks -= 1;
     }
     let reflect = try readReflect(r, types.toArray());
+    let debug = try readDebug(r);
     if (!r.atEnd()) {
         throw NotOurs { reason = "bytes after the module" };
     }
@@ -1000,11 +1174,16 @@ fn decode(
         shapes = shapes.toArray(),
         migrates = migrates.toArray(),
         reflect = reflect,
+        debug = debug,
     };
     let errors = List<CheckError>.new();
     checkReflect(module, errors);
     if (errors.length() > 0) {
         throw NotOurs { reason = "a reflection section that does not fit its module" };
+    }
+    checkDebug(module, errors);
+    if (errors.length() > 0) {
+        throw NotOurs { reason = "a debug section that does not fit its module" };
     }
     return module;
 }

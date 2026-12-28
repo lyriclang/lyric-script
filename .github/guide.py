@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Checks docs/guide: every piece of code runs, and the links resolve.
+
+    python .github/guide.py <lyric-script binary> [chapter.md ...]
+    python .github/guide.py --links <file or folder> ...
+
+The pieces are fenced blocks; the first word of the info string says what a block is.
+
+    lyrs                a whole script. It is run, and its standard output is the `output` block
+                        that follows, or nothing. Options: allow=R, args="a b", exit=N.
+    lyrs file=NAME      a file of the chapter. It is checked; a `console` block after it names it,
+                        unless it is marked `module`.
+    lyrs part           a fragment. It is checked, after the text of a `<!-- context ... -->`
+                        comment right above it, if there is one.
+    output              what the `lyrs` block before it prints.
+    console             lines `$ lyric-script ...` (or `lys`), each followed by all it writes, on
+                        both streams. Options: exit=N, stdin=FILE, cwd=DIR.
+    text file=NAME      a file of the chapter, also `toml file=NAME`.
+    json                must parse.
+    lyric from=P#NAME   host code: the lines of the file P between `[guide: NAME]` and
+    c from=P#NAME       `[/guide: NAME]`, the common indentation taken off.
+
+The files of a chapter share one folder, made new and removed afterwards, with its own bytecode
+cache and trust list.
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GUIDE = ROOT / "docs" / "guide"
+
+FENCE = re.compile(r"^(`{3,})[ \t]*(.*)$")
+
+
+class Block:
+    def __init__(self, info, line, body, context):
+        words = shlex.split(info)
+        self.lang = words[0] if words else ""
+        self.options = {}
+        self.flags = set()
+        for word in words[1:]:
+            if "=" in word:
+                key, value = word.split("=", 1)
+                self.options[key] = value
+            else:
+                self.flags.add(word)
+        self.line = line
+        self.body = body
+        self.context = context
+
+
+def blocks_of(text):
+    lines = text.split("\n")
+    found = []
+    context = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.strip() == "<!-- context":
+            context = []
+            i += 1
+            while lines[i].strip() != "-->":
+                context.append(lines[i])
+                i += 1
+            i += 1
+            continue
+        match = FENCE.match(line)
+        if not match:
+            if line.strip():
+                context = []
+            i += 1
+            continue
+        fence, info = match.group(1), match.group(2)
+        start = i + 1
+        i += 1
+        while i < len(lines) and lines[i] != fence:
+            i += 1
+        if i == len(lines):
+            raise SystemExit(f"a fence opened at line {start} is not closed")
+        body = "".join(l + "\n" for l in lines[start:i])
+        found.append(Block(info, start, body, "".join(l + "\n" for l in context)))
+        context = []
+        i += 1
+    return found
+
+
+def region(path, name):
+    """The lines of a source file between its two markers."""
+    lines = (ROOT / path).read_text(encoding="utf-8").split("\n")
+    begin = [i for i, l in enumerate(lines) if f"[guide: {name}]" in l]
+    end = [i for i, l in enumerate(lines) if f"[/guide: {name}]" in l]
+    if len(begin) != 1 or len(end) != 1 or end[0] <= begin[0]:
+        raise ValueError(f"{path} has no one region '{name}'")
+    inside = [l for l in lines[begin[0] + 1 : end[0]] if "[guide: " not in l and "[/guide: " not in l]
+    return textwrap.dedent("".join(l + "\n" for l in inside))
+
+
+class Chapter:
+    def __init__(self, binary, path, folder):
+        self.binary = binary
+        self.path = path
+        self.folder = Path(folder)
+        self.env = dict(os.environ)
+        self.env["LYRIC_SCRIPT_CACHE"] = str(self.folder / ".cache")
+        self.env["LYRIC_SCRIPT_CONFIG"] = str(self.folder / ".config")
+        for name in ("NO_COLOR", "FORCE_COLOR"):
+            self.env.pop(name, None)
+        self.failures = []
+        self.ran = 0
+
+    def fail(self, block, said):
+        self.failures.append(f"{self.path.name}:{block.line}: {said}")
+
+    def write(self, name, body):
+        target = self.folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body.encode("utf-8"))
+
+    def start(self, arguments, cwd=None, stdin=b"", merge=False):
+        done = subprocess.run(
+            [self.binary, *arguments],
+            cwd=cwd or self.folder,
+            env=self.env,
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge else subprocess.PIPE,
+            timeout=120,
+        )
+        said = done.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+        errors = "" if merge else done.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+        return done.returncode, said, errors
+
+    def same(self, block, what, wanted, got):
+        if wanted.rstrip("\n") != got.rstrip("\n"):
+            self.fail(block, f"{what} differs\n--- the guide\n{wanted}--- the run\n{got}---")
+
+    def script(self, block, following):
+        name = block.options.get("file")
+        if "part" in block.flags:
+            self.write("part.lyrs", block.context + block.body)
+            code, said, errors = self.start(["check", "part.lyrs"])
+            self.ran += 1
+            if code != 0 or said or errors:
+                self.fail(block, f"the part does not compile cleanly (exit {code})\n{said}{errors}")
+            return
+        if name:
+            self.write(name, block.body)
+            code, said, errors = self.start(["check", name])
+            self.ran += 1
+            if code != 0 or said or errors:
+                self.fail(block, f"{name} does not compile cleanly (exit {code})\n{said}{errors}")
+            return
+        self.write("snippet.lyrs", block.body)
+        arguments = ["run"]
+        if "allow" in block.options:
+            arguments += ["--allow", block.options["allow"]]
+        arguments += ["snippet.lyrs", *shlex.split(block.options.get("args", ""))]
+        code, said, errors = self.start(arguments)
+        self.ran += 1
+        wanted = int(block.options.get("exit", "0"))
+        if code != wanted or errors:
+            self.fail(block, f"exit {code}, expected {wanted}\n{errors}")
+        output = following.body if following is not None and following.lang == "output" else ""
+        self.same(block, "the output", output, said)
+
+    def console(self, block):
+        commands = []
+        for line in block.body.rstrip("\n").split("\n"):
+            if line.startswith("$ "):
+                commands.append((line[2:], []))
+            elif commands:
+                commands[-1][1].append(line)
+            else:
+                self.fail(block, "a console block starts with a command")
+                return
+        cwd = self.folder / block.options.get("cwd", ".")
+        for index, (command, output) in enumerate(commands):
+            words = shlex.split(command)
+            stdin = b""
+            if "stdin" in block.options:
+                stdin = (cwd / block.options["stdin"]).read_bytes()
+            if len(words) > 2 and words[-2] == "<":
+                stdin = (cwd / words[-1]).read_bytes()
+                words = words[:-2]
+            if words[0] not in ("lyric-script", "lys"):
+                self.fail(block, f"only lyric-script and lys are run, not '{words[0]}'")
+                return
+            code, said, _ = self.start(words[1:], cwd=cwd, stdin=stdin, merge=True)
+            self.ran += 1
+            last = index == len(commands) - 1
+            wanted = int(block.options.get("exit", "0")) if last else 0
+            if code != wanted:
+                self.fail(block, f"'{command}' exits with {code}, expected {wanted}\n{said}")
+            self.same(block, f"what '{command}' writes", "".join(l + "\n" for l in output), said)
+
+    def check(self):
+        blocks = blocks_of(self.path.read_text(encoding="utf-8"))
+        for index, block in enumerate(blocks):
+            following = blocks[index + 1] if index + 1 < len(blocks) else None
+            try:
+                if block.lang == "lyrs":
+                    self.script(block, following)
+                    name = block.options.get("file")
+                    if name and "module" not in block.flags:
+                        later = blocks[index + 1 :]
+                        stem = Path(name).name
+                        if not any(b.lang == "console" and stem in b.body for b in later):
+                            self.fail(block, f"no console block after it runs {name}")
+                elif block.lang == "output":
+                    before = blocks[index - 1] if index else None
+                    if not (before and before.lang == "lyrs" and not before.flags and "file" not in before.options):
+                        self.fail(block, "an output block follows a script that is run")
+                elif block.lang == "console":
+                    self.console(block)
+                elif block.lang in ("text", "toml") and "file" in block.options:
+                    self.write(block.options["file"], block.body)
+                elif block.lang == "json":
+                    json.loads(block.body)
+                elif block.lang in ("lyric", "c") and "from" in block.options:
+                    path, name = block.options["from"].split("#")
+                    self.ran += 1
+                    self.same(block, f"the piece from {path}", block.body, region(path, name))
+                else:
+                    self.fail(block, f"a block '{block.lang}' that nothing checks")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                self.fail(block, str(error))
+
+
+def slug(heading):
+    """The anchor GitHub gives a heading."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading).strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
+
+
+def prose(text):
+    """The lines outside fenced blocks."""
+    fence = None
+    for line in text.split("\n"):
+        match = FENCE.match(line)
+        if fence is None and match:
+            fence = match.group(1)
+        elif fence is not None and line == fence:
+            fence = None
+        elif fence is None:
+            yield line
+
+
+def anchors(path):
+    seen = {}
+    found = set()
+    for line in prose(path.read_text(encoding="utf-8")):
+        match = re.match(r"^#{1,6}\s+(.*)$", line)
+        if match:
+            name = slug(match.group(1))
+            count = seen.get(name, 0)
+            seen[name] = count + 1
+            found.add(f"{name}-{count}" if count else name)
+    return found
+
+
+def check_links(paths):
+    files = []
+    for path in paths:
+        path = Path(path)
+        files += sorted(path.rglob("*.md")) if path.is_dir() else [path]
+    failures = []
+    checked = 0
+    for path in files:
+        text = "\n".join(prose(path.read_text(encoding="utf-8")))
+        text = re.sub(r"`[^`\n]*`", "``", text)
+        for target in re.findall(r"\]\(([^()\s]+)\)", text):
+            if re.match(r"^[a-z]+:", target):
+                continue
+            checked += 1
+            name, _, anchor = target.partition("#")
+            linked = (path.parent / name).resolve() if name else path.resolve()
+            if not linked.exists():
+                failures.append(f"{path}: no file for the link '{target}'")
+            elif anchor and anchor not in anchors(linked):
+                failures.append(f"{path}: no heading for the link '{target}'")
+    return checked, failures
+
+
+def main(argv):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if len(argv) >= 2 and argv[0] == "--links":
+        checked, failures = check_links(argv[1:])
+        print("\n".join(failures + [f"links: {checked} checked, {len(failures)} broken"]))
+        return 1 if failures else 0
+    if not argv:
+        print(__doc__)
+        return 2
+    binary = str(Path(argv[0]).resolve())
+    chapters = [Path(a).resolve() for a in argv[1:]] or sorted(GUIDE.glob("*.md"))
+    failures = []
+    ran = 0
+    for path in chapters:
+        folder = tempfile.mkdtemp(prefix="lys-guide-")
+        try:
+            chapter = Chapter(binary, path, folder)
+            chapter.check()
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        failures += chapter.failures
+        ran += chapter.ran
+        print(f"{path.name}: {chapter.ran} pieces, {len(chapter.failures)} failed")
+    links, broken = check_links([ROOT / "README.md", *chapters])
+    failures += broken
+    for failure in failures:
+        print(failure)
+    print(f"guide: {ran} pieces run, {links} links, {len(failures)} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

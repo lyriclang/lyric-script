@@ -143,3 +143,16 @@ Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it 
 - New diagnostics: `LYS-CLI0013` (a hook that does not fit the old version), `0014` (a misplaced `--reload` or
   `--watch`), `0015` (an instance that takes no reload now).
 - The example hosts in `examples/hosts` reload a mod and keep its counter.
+
+### Tools (milestone S11)
+
+- `lyric-script test` runs the `@Test` functions of a package's `src/` and `tests/`, or of the files and folders
+  named: `--filter TEXT`, `--json`, and the rights of the scripts as `run` gives them. `@Test` takes a reason to
+  skip and a timeout, `subtest` tells the parts of a test apart. Each file is a program of its own; a panic, an
+  `exit` or the end of its time fails one test, and the others run.
+- `lyric-script fmt` puts sources in one form without options of style; `--check` names the files that differ,
+  `--diff` shows the changes, `-` formats standard input. Comments stay, and a text that would not say the same as
+  its source is not written.
+- `lyric-script explain LYS-SEM0941` says what a diagnostic's code means, without a code it lists them all.
+- New diagnostics: `LYS-CLI0016` (a command line that does not fit `test`, `fmt` or `explain`), `0017` (a file the
+  formatter leaves), `LYS-SEM0941` (a test that takes or gives something).

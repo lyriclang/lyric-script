@@ -1,9 +1,10 @@
 //! `lyric-script fmt`: the one form of a source (spec 14 rule 12). The formatter works on the
 //! tokens with the trivia between them and keeps the author's line breaks: it sets each line's
-//! indentation, the space between its tokens and the blank lines, and breaks a line that is too
-//! long at a list's commas. Nothing inside a token changes. What it wrote is read again before it
+//! indentation, the space between its tokens and the blank lines, breaks a line that is too long
+//! at a list's commas, and joins `else`, `catch` and a lone `{` to the line before. What the
+//! tokens do not tell it takes from the parser. Nothing inside a token changes. What it wrote is read again before it
 //! is taken: the same tokens, syntax tree and comments, and the same form a second time.
-import std.collections { List };
+import std.collections { List, Set };
 import std.core { StringBuilder };
 import lyric_script.compiler.diagnostic { Diagnostic };
 import lyric_script.compiler.lexer { Scanner, continuesAfter, continuesBefore };
@@ -33,6 +34,7 @@ fn formatSource(source: string): Formatted {
 struct Liberties {
     semicolons: bool,
     breaks: bool,
+    joins: bool,
 }
 
 fn formatHere(source: string): Formatted {
@@ -41,13 +43,17 @@ fn formatHere(source: string): Formatted {
         return Formatted { errors = before.errors };
     }
     let ladder = [
-        Liberties { semicolons = true, breaks = true },
-        Liberties { semicolons = false, breaks = true },
-        Liberties { semicolons = true, breaks = false },
-        Liberties { semicolons = false, breaks = false },
+        Liberties { semicolons = true, breaks = true, joins = true },
+        Liberties { semicolons = false, breaks = true, joins = true },
+        Liberties { semicolons = true, breaks = false, joins = true },
+        Liberties { semicolons = true, breaks = true, joins = false },
+        Liberties { semicolons = false, breaks = false, joins = true },
+        Liberties { semicolons = false, breaks = true, joins = false },
+        Liberties { semicolons = true, breaks = false, joins = false },
+        Liberties { semicolons = false, breaks = false, joins = false },
     ];
     for (liberties in ladder) {
-        let out = render(source, liberties);
+        let out = render(source, before, liberties);
         if (out == source) {
             return Formatted { text = out };
         }
@@ -56,7 +62,7 @@ fn formatHere(source: string): Formatted {
             && after.tree == before.tree
             && same(after.tokens, before.tokens)
             && same(after.comments, before.comments)
-            && render(out, liberties) == out) {
+            && render(out, after, liberties) == out) {
             return Formatted { text = out };
         }
     }
@@ -69,6 +75,12 @@ struct Reading {
     tree: string = "",
     tokens: string[] = [],
     comments: string[] = [],
+    /// Where the parser read a token as an operator between two operands.
+    operators: Set<int> = Set<int>.new(),
+    /// The branches of the `if`s where a value stands.
+    branches: (int, int)[] = [],
+    /// Where the arms of the `match`es begin.
+    arms: Set<int> = Set<int>.new(),
 }
 
 fn readingOf(source: string): Reading {
@@ -95,7 +107,18 @@ fn readingOf(source: string): Reading {
         }
         k += 1;
     }
+    let operators = Set<int>.new();
+    for (at in parsed.operators) {
+        operators.insert(at);
+    }
+    let arms = Set<int>.new();
+    for (at in parsed.arms) {
+        arms.insert(at);
+    }
     return Reading {
+        arms = arms,
+        operators = operators,
+        branches = parsed.branches,
         tree = unnumbered(showModule(parsed.module)),
         tokens = tokens.toArray(),
         comments = comments.toArray(),
@@ -163,6 +186,8 @@ struct Atom {
     gap: string = "",
     /// Its column in the source, from 0, in characters.
     column: int = 0,
+    /// Its byte offset in the source; -1 for one the formatter adds.
+    start: int = -1,
 }
 
 // the tokens of `source` but the line ends, and the comments between them
@@ -279,15 +304,11 @@ fn atomsOf(source: string): Atom[] {
                 breaks = breaks,
                 gap = gap,
                 column = column,
+                start = t.start,
             }
         );
-        var lines = 0;
         for (c in text.chars()) {
-            column += 1;
-            if (c == '\n') {
-                column = 0;
-                lines += 1;
-            }
+            column = if (c == '\n') 0 else column + 1;
         }
         at = t.end;
         breaks = if (t.kind == .Frontmatter) 1 else 0;
@@ -318,28 +339,31 @@ struct Line {
 struct Frame {
     /// The indentation of the line it was opened on; -4 for the file.
     indent: int,
-    /// Of the line a continuation inside it goes on from: its indentation here and in the source.
+    /// The indentation of the line a continuation inside it goes on from.
     anchor: int,
-    anchorColumn: int,
     /// Whether that line begins a declaration or a statement with a block of its own.
     header: bool = false,
 }
 
-fn render(source: string, liberties: Liberties): string {
+fn render(source: string, reading: Reading, liberties: Liberties): string {
     let atoms = atomsOf(source);
-    let lines = linesOf(atoms, liberties.semicolons);
+    var lines = linesOf(atoms, liberties.semicolons);
+    if (liberties.joins) {
+        lines = joinedUp(lines);
+    }
     let eol = lineEnd(source);
     let out = StringBuilder.new();
     if (source.startsWith("\u{feff}")) {
         out.appendStr("\u{feff}");
     }
-    let layout = Layout {
+    let layout = Printer {
         out = out,
         eol = eol,
         breaks = liberties.breaks,
+        reading = reading,
         frames = List<Frame>.new(),
     };
-    layout.frames.push(Frame { indent = -4, anchor = 0, anchorColumn = 0 });
+    layout.frames.push(Frame { indent = -4, anchor = 0 });
     // the lines still to write, the next one last: a line that is broken comes back as several
     let todo = List<Line>.new();
     var k = lines.length() - 1;
@@ -394,6 +418,56 @@ fn linesOf(atoms: Atom[], semicolons: bool): Line[] {
     return out.toArray();
 }
 
+// `else` and `catch` after a `}`, and a `{` alone on its line, go up to the line before, where no
+// comment stands between
+fn joinedUp(lines: Line[]): Line[] {
+    let out = List<Line>.new();
+    for (line in lines) {
+        let head = line.atoms[0];
+        if (out.length() > 0 && !head.comment) {
+            let above = out[out.length() - 1].atoms;
+            let last = above[above.length() - 1];
+            var join = false;
+            if (!last.comment) {
+                if (head.text == "else" || head.text == "catch") {
+                    join = last.kind == .RBrace;
+                } else if (head.kind == .LBrace && alone(line)) {
+                    join = !isOpener(last.kind)
+                        && last.kind != .RBrace
+                        && last.kind != .Comma
+                        && last.kind != .Semi;
+                }
+            }
+            if (join) {
+                let atoms = List<Atom>.new();
+                for (a in above) {
+                    atoms.push(a);
+                }
+                for (k in 0..line.atoms.length()) {
+                    atoms.push(if (k == 0) line.atoms[k] with { gap = " " } else line.atoms[k]);
+                }
+                out[out.length() - 1] = Line {
+                    atoms = atoms.toArray(),
+                    blank = out[out.length() - 1].blank,
+                };
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    return out.toArray();
+}
+
+// whether nothing but comments follows the line's first token
+fn alone(line: Line): bool {
+    for (k in 1..line.atoms.length()) {
+        if (!line.atoms[k].comment) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // a line of comments, held until the code after it says where it stands
 struct Held {
     line: Line,
@@ -401,10 +475,11 @@ struct Held {
     under: int,
 }
 
-class Layout {
+class Printer {
     out: StringBuilder,
     eol: string,
     breaks: bool,
+    reading: Reading,
     frames: List<Frame>,
     held: List<Held> = List<Held>.new(),
     var started: bool = false,
@@ -416,6 +491,14 @@ class Layout {
 
     mut fn top(): Frame {
         return this.frames[this.frames.length() - 1];
+    }
+
+    // whether the last token written opened a bracket
+    mut fn opened(): bool {
+        if (let before = this.last) {
+            return isOpener(before.kind);
+        }
+        return false;
     }
 
     mut fn emit(indent: int, text: string, blank: bool): void {
@@ -464,7 +547,9 @@ class Layout {
             } else {
                 this.trailingFrom = -1;
             }
-            this.held.push(Held { line = line, under = under });
+            // no blank line stands behind an opening bracket
+            let blank = line.blank && !(this.held.length() == 0 && this.opened());
+            this.held.push(Held { line = Line { atoms = atoms, blank = blank }, under = under });
             return;
         }
         // the closers a line begins with take it back to where their openers stand
@@ -475,10 +560,10 @@ class Layout {
             closers += 1;
         }
         let head = atoms[first];
-        let column = atoms[0].column;
         var indent = 0;
         var continued = false;
-        if (closers == 0) {
+        // an arm of a `match` is its own line, also one that begins with `.` behind a block
+        if (closers == 0 && !this.reading.arms.contains(head.start)) {
             if (let before = this.last) {
                 // a declaration's list of interfaces goes on after a `,` too
                 continued = goesOn(before, head) || before.kind == .Comma && this.top().header;
@@ -501,8 +586,7 @@ class Layout {
             if (continued && frame.header && (head.kind == .Gt || head.kind == .Shr)) {
                 indent = frame.anchor;
             } else if (continued) {
-                let offset = column - frame.anchorColumn;
-                indent = frame.anchor + (if (offset > 0) offset else 4);
+                indent = frame.anchor + 4;
             } else {
                 indent = frame.indent + 4;
             }
@@ -510,17 +594,15 @@ class Layout {
         if (indent < 0) {
             indent = 0;
         }
-        let text = joined(atoms);
+        let text = joined(atoms, this.reading.operators);
         // a string over lines is no long line
         if (this.breaks && !text.contains("\n") && indent + text.charCount() > width) {
-            let parts = broken(line);
+            let parts = broken(line, this.reading.branches);
             if (parts.length() > 0) {
                 // the frames as they stood, for the parts to open anew
                 if (closers > 0) {
                     for (_ in 0..closers) {
-                        this.frames.push(
-                            Frame { indent = indent, anchor = indent, anchorColumn = column }
-                        );
+                        this.frames.push(Frame { indent = indent, anchor = indent });
                     }
                 }
                 var k = parts.length() - 1;
@@ -531,6 +613,8 @@ class Layout {
                 return;
             }
         }
+        // no blank line stands behind an opening bracket or before a closing one
+        let behind = this.held.length() == 0 && this.opened();
         this.flush(indent);
         if (closers == 0 && !continued) {
             let at = this.frames.length() - 1;
@@ -538,11 +622,10 @@ class Layout {
             this.frames[at] = Frame {
                 indent = frame.indent,
                 anchor = indent,
-                anchorColumn = column,
                 header = opensBlock(head.text),
             };
         }
-        this.emit(indent, text, line.blank);
+        this.emit(indent, text, line.blank && closers == 0 && !behind);
         // a block whose header goes over lines is the statement's, not the last line's
         var ofHeader = -1;
         if (continued && this.top().header && head.text != "else" && head.kind != .Dot) {
@@ -565,7 +648,7 @@ class Layout {
                     } else if (a.kind == .LBrace && closed >= 0) {
                         from = closed;
                     }
-                    this.frames.push(Frame { indent = from, anchor = from, anchorColumn = column });
+                    this.frames.push(Frame { indent = from, anchor = from });
                 } else if (isCloser(a.kind) && k >= first + closers && this.frames.length() > 1) {
                     if (let f = this.frames.pop()) {
                         closed = f.indent;
@@ -620,6 +703,10 @@ fn goesOn(before: Atom, head: Atom): bool {
         line = 0,
         column = 0,
     };
+    // what stands after a `,` or an opening bracket is an element, whatever it begins with
+    if (before.kind == .Comma || isOpener(before.kind)) {
+        return false;
+    }
     if (head.text == "else" || head.text == "catch") {
         // `}` and then `else` on its own line is the statement's next part, not its continuation
         return before.kind != .RBrace;
@@ -627,26 +714,19 @@ fn goesOn(before: Atom, head: Atom): bool {
     if (!isCloser(head.kind) && continuesBefore(token, head.text)) {
         return true;
     }
-    if (before.kind == .Comma || isOpener(before.kind)) {
-        return false;
-    }
     let last = Token { kind = before.kind, start = 0, end = 0, line = 0, column = 0 };
     return continuesAfter(last);
 }
 
 // the line broken at the commas of its first list, one element a line with a comma after each;
 // empty where it holds no list to break
-fn broken(line: Line): Line[] {
+fn broken(line: Line, branches: (int, int)[]): Line[] {
     let atoms = line.atoms;
     let n = atoms.length();
     var open = 0;
     // the braces the place is inside of: a list in one stays
     var braces = 0;
     while (open < n) {
-        // a list behind an `if` is a branch of a value, and `extend<…> (A, B)` a type: they stay
-        if (atoms[open].text == "if") {
-            break;
-        }
         let k = atoms[open].kind;
         if (!atoms[open].comment && k == .LBrace) {
             braces += 1;
@@ -654,7 +734,12 @@ fn broken(line: Line): Line[] {
             braces -= 1;
         }
         let type = open > 0 && atoms[open - 1].kind == .Gt && atoms[open].gap != "";
-        if (!atoms[open].comment && braces <= 0 && !type && (k == .LParen || k == .LBracket)) {
+        // a list in a branch of a value `if` stays, and `extend<…> (A, B)` is a type
+        if (!atoms[open].comment
+            && braces <= 0
+            && !type
+            && !within(atoms[open].start, branches)
+            && (k == .LParen || k == .LBracket)) {
             var depth = 0;
             var close = -1;
             var inner = false;
@@ -684,6 +769,15 @@ fn broken(line: Line): Line[] {
         open += 1;
     }
     return [];
+}
+
+fn within(at: int, ranges: (int, int)[]): bool {
+    for ((from, to) in ranges) {
+        if (at >= from && at < to) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn split(line: Line, open: int, close: int, commas: int[]): Line[] {
@@ -720,12 +814,12 @@ fn partOf(atoms: Atom[], from: int, to: int, column: int, blank: bool): Line {
 }
 
 // the atoms of a line with the space between them
-fn joined(atoms: Atom[]): string {
+fn joined(atoms: Atom[], operators: Set<int>): string {
     let out = StringBuilder.new();
     var k = 0;
     while (k < atoms.length()) {
         if (k > 0) {
-            out.appendStr(between(atoms, k));
+            out.appendStr(between(atoms, k, operators));
         }
         out.appendStr(atoms[k].text);
         k += 1;
@@ -762,6 +856,10 @@ fn spacedAlways(k: TokenKind): bool {
     };
 }
 
+fn isRange(k: TokenKind): bool {
+    return k == .DotDot || k == .DotDotEq;
+}
+
 // the operators that are also signs, marks or brackets elsewhere
 fn spacedAsBinary(k: TokenKind): bool {
     return match (k) {
@@ -772,7 +870,7 @@ fn spacedAsBinary(k: TokenKind): bool {
 }
 
 // what stands between `atoms[k - 1]` and `atoms[k]`
-fn between(atoms: Atom[], k: int): string {
+fn between(atoms: Atom[], k: int, operators: Set<int>): string {
     let a = atoms[k - 1];
     let b = atoms[k];
     let kept = if (b.gap == "") "" else " ";
@@ -790,6 +888,61 @@ fn between(atoms: Atom[], k: int): string {
         _ => { }
     }
     if (b.kind == .Colon) {
+        return "";
+    }
+    // the operators the parser read: a range's holds to its ends, every other stands free
+    if (operators.contains(b.start)) {
+        return if (isRange(b.kind)) "" else " ";
+    }
+    if (operators.contains(a.start)) {
+        return if (isRange(a.kind)) "" else " ";
+    }
+    // a `<` or `>` that compares nothing brackets types
+    if (b.kind == .Lt && (a.kind == .Ident || a.text == "extend")) {
+        return "";
+    }
+    // two `>` written apart stay apart: together they are another token
+    if (a.kind == .Gt && (b.kind == .Gt || b.kind == .Shr)) {
+        return kept;
+    }
+    if (a.kind == .Lt || b.kind == .Gt || b.kind == .Shr) {
+        return "";
+    }
+    // a `?` stands before its type, `?int`, and behind a `try`
+    if (b.kind == .Question) {
+        if (a.text == "try") {
+            return "";
+        }
+        if (a.kind == .Gt) {
+            return " ";
+        }
+    }
+    if (a.kind == .Question && !(k >= 2 && atoms[k - 2].text == "try")) {
+        return "";
+    }
+    // the ends of a range pattern and `..rest` hold to the `..`
+    if (isRange(b.kind) && endsOperand(a)) {
+        return "";
+    }
+    if (isRange(a.kind) && !spacedAlways(b.kind) && b.kind != .RBrace) {
+        return "";
+    }
+    // a sign holds to its operand, but not to a second sign
+    // (a binary `-` or `+` is among the parser's operators, above)
+    if (a.kind == .Minus || a.kind == .Plus) {
+        // a number written apart from its sign stays apart: `-1` is a literal, `- 1` an operation
+        if ((b.kind == .Int || b.kind == .Float) && b.gap != "") {
+            return " ";
+        }
+        if (b.kind != .Minus && b.kind != .Plus && b.kind != .MinusMinus && b.kind != .PlusPlus) {
+            return "";
+        }
+    }
+    if ((b.kind == .Dot || b.kind == .QuestionDot) && (a.kind == .Ident || a.kind == .RBracket)) {
+        return "";
+    }
+    if (b.kind == .LBracket
+        && (a.kind == .Ident && a.text != "throws" && a.text != "by" || a.kind == .RBracket)) {
         return "";
     }
     match (a.kind) {
@@ -826,13 +979,16 @@ fn between(atoms: Atom[], k: int): string {
     if (spacedAlways(a.kind) || spacedAlways(b.kind)) {
         return " ";
     }
-    // `a+b` and `a- b` are spaced; `-1` after a `)` may be a sign, so it stays as written
-    if (spacedAsBinary(b.kind) && endsOperand(a)) {
-        let after = if (k + 1 < atoms.length()) atoms[k + 1].gap else " ";
-        return if (b.gap != "" && after == "") kept else " ";
+    // the `|` of patterns and the `&` of bounds; a sign after a `)` stays as written
+    if (spacedAsBinary(b.kind) && endsOperand(a) && b.kind != .Minus && b.kind != .Plus) {
+        return " ";
     }
-    if (spacedAsBinary(a.kind) && k >= 2 && endsOperand(atoms[k - 2])) {
-        return if (a.gap == "" || b.gap != "") " " else "";
+    if (spacedAsBinary(a.kind)
+        && a.kind != .Minus
+        && a.kind != .Plus
+        && k >= 2
+        && endsOperand(atoms[k - 2])) {
+        return " ";
     }
     if (b.kind == .LParen) {
         if (a.text == "if"

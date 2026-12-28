@@ -21,12 +21,14 @@ static const Budget unlimited = { -1, -1, -1 };
 /* the game's world */
 static int64_t score = 0;
 
+/* [guide: c-module] */
 static const char *gameModule =
     "fn say(text: string)\n"
     "fn add(points: int): int\n"
     "fn score(): int\n"
     "@Requires(\"cheats\")\n"
     "fn setScore(n: int)\n";
+/* [/guide: c-module] */
 
 static const char *eventsModule =
     "fn hold(f: fn(int) -> int): void\n"
@@ -132,7 +134,11 @@ static const char *keeper1 =
     "pub fn knock(d: Door) {\n"
     "    d.knocks += 1\n"
     "}\n"
-    "pub fn greet(): string = \"hello \" + ask(\"who is there?\")\n"
+    "pub fn greet(): string {\n"
+    "    let who = ask(\"who is there?\")\n"
+    "    println(f\"greeting {who}\")\n"
+    "    return \"hello \" + who\n"
+    "}\n"
     "pub fn patrol() {\n"
     "    defer {\n"
     "        say(\"patrol over\")\n"
@@ -170,6 +176,7 @@ static int64_t intValue(int64_t n) {
     return v;
 }
 
+/* [guide: c-functions] */
 /* host.game.say: the mod's line in the game's log */
 static int64_t say(void *userdata, int64_t call, int64_t *args, int64_t count) {
     char text[256];
@@ -181,7 +188,9 @@ static int64_t say(void *userdata, int64_t call, int64_t *args, int64_t count) {
     lyrs_void(&v);
     return v;
 }
+/* [/guide: c-functions] */
 
+/* [guide: c-add] */
 static int64_t add(void *userdata, int64_t call, int64_t *args, int64_t count) {
     int64_t points = 0;
     (void)userdata, (void)call, (void)count;
@@ -189,6 +198,7 @@ static int64_t add(void *userdata, int64_t call, int64_t *args, int64_t count) {
     score += points;
     return intValue(score);
 }
+/* [/guide: c-add] */
 
 static int64_t getScore(void *userdata, int64_t call, int64_t *args, int64_t count) {
     (void)userdata, (void)call, (void)args, (void)count;
@@ -203,6 +213,7 @@ static int64_t setScore(void *userdata, int64_t call, int64_t *args, int64_t cou
     return v;
 }
 
+/* [guide: c-hold] */
 /* host.events.hold: the game keeps the callback the mod gives it */
 static int64_t kept = 0;
 
@@ -213,7 +224,9 @@ static int64_t hold(void *userdata, int64_t call, int64_t *args, int64_t count) 
     lyrs_void(&v);
     return v;
 }
+/* [/guide: c-hold] */
 
+/* [guide: c-ask] */
 /* host.events.ask: the game does not know yet; it answers the wait later */
 static int64_t question = 0;
 
@@ -222,7 +235,9 @@ static int64_t ask(void *userdata, int64_t call, int64_t *args, int64_t count) {
     lyrs_call_park(call, &question);
     return 0;
 }
+/* [/guide: c-ask] */
 
+/* [guide: c-show] */
 /* how a call ended, as the game shows it */
 static void show(const char *what, int64_t r) {
     int64_t kind = -1, v = 0, n = 0;
@@ -241,6 +256,7 @@ static void show(const char *what, int64_t r) {
     }
     lyrs_release(r);
 }
+/* [/guide: c-show] */
 
 /* the text a value holds, in a buffer of the caller's */
 static const char *textOf(int64_t v, char *buf, size_t size) {
@@ -284,6 +300,7 @@ static void callKept(const char *label, int64_t cb, int64_t inst) {
     lyrs_release(r);
 }
 
+/* [guide: c-reload] */
 /* reloads the mod with `source`: the report of a reload that took place, or why none did */
 static void reloadMod(int64_t inst, const char *what, const char *source) {
     int64_t reload = 0, n = 0;
@@ -304,6 +321,7 @@ static void reloadMod(int64_t inst, const char *what, const char *source) {
     printf("reload %s: %s\n%s\n", what, applied ? "applied" : "not applied", buf);
     lyrs_release(reload);
 }
+/* [/guide: c-reload] */
 
 /* the close of S9: a mod is reloaded while it runs and keeps its state */
 static void reloadScene(int64_t vm) {
@@ -357,22 +375,34 @@ static void showField(int64_t inst, int64_t object, const char *name) {
     lyrs_release(v);
 }
 
+/* [guide: c-output] */
+/* what the mod prints comes here, stream 1 the output and 2 the errors */
+static void scriptOut(void *userdata, int64_t stream, uint8_t *bytes, int64_t count) {
+    (void)userdata, (void)stream;
+    printf("script: %.*s", (int)count, (const char *)bytes);
+}
+/* [/guide: c-output] */
+
 static void keeperScene(int64_t vm) {
     int64_t options = 0, inst = 0, r = 0, v = 0, done = 0, answer = 0, door = 0, reload = 0;
     bool waited = false;
     char buf[64];
     printf("\nkeeper:\n");
+    /* [guide: c-options] */
     lyrs_options_new(&options);
     lyrs_options_seed(options, 7);
+    lyrs_options_output(options, scriptOut, NULL);
     if (lyrs_vm_load(vm, "keeper.lyrs", keeper1, options, &inst) != LYR_OK) {
         printf("the keeper mod: %s\n", failure());
         return;
     }
     lyrs_release(options);
+    /* [/guide: c-options] */
     lyrs_instance_init(inst, unlimited, &r);
     lyrs_release(r);
 
     /* giving up: the loop is halted, its defer runs, the mod stays */
+    /* [guide: c-cancel] */
     Budget little = { 1000, -1, -1 };
     lyrs_instance_call(inst, "patrol", NULL, 0, little, &r);
     show("patrol()", r);
@@ -381,8 +411,10 @@ static void keeperScene(int64_t vm) {
     lyrs_result_kind(r, &kind);
     printf("cancel: %s\n", kind == 0 ? "given up" : "not given up");
     lyrs_release(r);
+    /* [/guide: c-cancel] */
 
     /* answering later: the call waits until the game answers */
+    /* [guide: c-answer] */
     lyrs_instance_start(inst, "greet", NULL, 0, unlimited, &done);
     printf("greet(): %s\n", done == 0 ? "waiting" : "done");
     lyrs_str((uint8_t *)"Ada", 3, &answer);
@@ -394,8 +426,10 @@ static void keeperScene(int64_t vm) {
     printf("greet() = %s\n", textOf(v, buf, sizeof buf));
     lyrs_release(v);
     lyrs_release(done);
+    /* [/guide: c-answer] */
 
     /* an object the game made and holds, over a reload */
+    /* [guide: c-objects] */
     const char *names[1] = { "name" };
     int64_t name = 0;
     lyrs_str((uint8_t *)"north", 5, &name);
@@ -415,6 +449,7 @@ static void keeperScene(int64_t vm) {
     showField(inst, door, "color");
     lyrs_instance_release_object(inst, door);
     lyrs_release(door);
+    /* [/guide: c-objects] */
     lyrs_release(inst);
 }
 
@@ -422,6 +457,7 @@ int main(void) {
     if (lyr_init(NULL) != LYR_OK) {
         return 1;
     }
+    /* [guide: c-register] */
     int64_t vm = 0, inst = 0, r = 0;
     lyrs_vm_new(NULL, &vm);
     if (lyrs_vm_host(vm, "game", gameModule) != LYR_OK) {
@@ -435,7 +471,9 @@ int main(void) {
     lyrs_vm_host(vm, "events", eventsModule);
     lyrs_vm_implement(vm, "events", "hold", hold, NULL);
     lyrs_vm_implement(vm, "events", "ask", ask, NULL);
+    /* [/guide: c-register] */
 
+    /* [guide: c-load] */
     if (lyrs_vm_load(vm, "mod.lyrs", mod, 0, &inst) != LYR_OK) {
         printf("the mod: %s\n", failure());
         return 1;
@@ -451,12 +489,15 @@ int main(void) {
         show(what, r);
         lyrs_release(arg);
     }
+    /* [/guide: c-load] */
+    /* [guide: c-halt] */
     Budget little = { 100000, -1, -1 };
     lyrs_instance_call(inst, "spin", NULL, 0, little, &r);
     show("spin()", r);
     lyrs_instance_abort(inst, &r);
     show("abort", r);
     lyrs_release(inst);
+    /* [/guide: c-halt] */
 
     int64_t cheater = 0;
     if (lyrs_vm_load(vm, "cheat.lyrs", cheat, 0, &cheater) != LYR_OK) {

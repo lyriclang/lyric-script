@@ -1,0 +1,132 @@
+//! The files of `lyric-script fmt`: which they are, and what is written, listed or shown of them.
+//! The command line (`cli.lyr`) reads its options and says the faults.
+import std.collections { List, Set };
+import std.fs { canonicalize, exists, readText, remove, rename, writeText };
+import std.io { IoError, eprintln, print, println, stdin };
+import std.os { pid };
+import std.path { join, normalize };
+import lyric_script.compiler.render { SourceLines, renderText };
+import lyric_script.tools.diff { unified };
+import lyric_script.tools.fmt { formatSource };
+import lyric_script.tools.test { below, isFolder, packageAbove, slashed };
+
+/// What a command line's paths name: the sources, or why there are none.
+struct Sources {
+    files: string[] = [],
+    missing: ?string = null,
+    noPackage: bool = false,
+}
+
+/// The files of `paths`, a folder's `.lyrs` files at every depth; without a path those of the
+/// `src/` and `tests/` of the package above the current folder.
+fn sourcesOf(paths: string[]): Sources {
+    var named = paths;
+    if (paths.length() == 0) {
+        let root = packageAbove();
+        if (root == null) {
+            return Sources { noPackage = true };
+        }
+        let folders = List<string>.new();
+        for (top in ["src", "tests"]) {
+            let folder = if (root == ".") top else join(root, top);
+            if (exists(folder)) {
+                folders.push(folder);
+            }
+        }
+        named = folders.toArray();
+    }
+    let found = List<string>.new();
+    for (p in named) {
+        if (p != "-" && !exists(p)) {
+            return Sources { missing = p };
+        }
+        if (p != "-" && isFolder(p)) {
+            below(p, found);
+        } else {
+            found.push(p);
+        }
+    }
+    let seen = Set<string>.new();
+    let files = List<string>.new();
+    for (f in found) {
+        let path = if (f == "-") f else slashed(normalize(f));
+        if (!seen.contains(path)) {
+            seen.insert(path);
+            files.push(path);
+        }
+    }
+    return Sources { files = files.toArray() };
+}
+
+/// Formats each file. `check` names the files that differ and `diff` shows the changes, neither
+/// writes; without both each changed file is written in place and named. Standard input, `-`, is
+/// written to standard output. 2 where a file could not be read, written or formatted; else 1
+/// where `check` found a difference.
+fn formatFiles(files: string[], check: bool, diff: bool): int {
+    var failed = false;
+    var differs = false;
+    for (path in files) {
+        let shown = if (path == "-") "<stdin>" else path;
+        var text = "";
+        try {
+            text = if (path == "-") stdin().readToString() else readText(path);
+        } catch (e) {
+            eprintln(f"error[LYS-CLI0003]: cannot read '{shown}': {e.message()}");
+            failed = true;
+            continue;
+        }
+        let result = formatSource(text);
+        let out = result.text;
+        if (out == null) {
+            failed = true;
+            if (result.refused) {
+                eprintln(
+                    f"error[LYS-CLI0017]: '{shown}' is left as it is: the formatted text would not say the same"
+                );
+                eprintln(
+                    "  = help: this is a fault of the formatter; please report it with the file"
+                );
+            } else {
+                let lines = SourceLines.of(text);
+                for (d in result.errors) {
+                    eprintln(renderText(d, "error", shown, lines));
+                }
+            }
+            continue;
+        }
+        let changed = out != text;
+        differs = differs || changed;
+        if (diff) {
+            print(unified(shown, text, out));
+        } else if (check) {
+            if (changed) {
+                println(shown);
+            }
+        } else if (path == "-") {
+            print(out);
+        } else if (changed) {
+            try {
+                replace(path, out);
+                println(shown);
+            } catch (e) {
+                eprintln(f"error[LYS-CLI0003]: cannot write '{shown}': {e.message()}");
+                failed = true;
+            }
+        }
+    }
+    return if (failed) 2 else if (check && differs) 1 else 0;
+}
+
+// the file's new text, written beside it and renamed into its place: a reader never sees half of it,
+// and a link stays one
+fn replace(path: string, text: string): void throws IoError {
+    let target = try canonicalize(path);
+    let partial = f"{target}.{pid()}.tmp";
+    try {
+        writeText(partial, text);
+        rename(partial, target);
+    } catch (e) {
+        try? remove(partial);
+        throw e;
+    }
+}

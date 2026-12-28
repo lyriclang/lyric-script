@@ -3880,7 +3880,7 @@ Einbettung selbst ist seine Sache. Der Schnitt gilt vor den Zeilen S11 bis S15 o
 
 | Slice | Inhalt | Prüfung |
 |---|---|---|
-| **S10j Bausteine der Einbettung** | ein Aufruf des Hosts kostet höchstens 5 µs (vorher 6,5, jetzt unter 2); `spent`, `haltedAt`; `cancel` verwirft einen angehaltenen Aufruf und behält die Instanz; eine Host-Funktion lässt ihren Task auf eine spätere Antwort des Hosts warten; `startInvoke`; der Host baut ein Skriptobjekt mit Feldern nach Namen und behält es über ein Neuladen | Unit-Tests, Kapitel 13, ein Beispiel-Host |
+| **S10j Bausteine der Einbettung** ✔ 2026-12-28 | ein Aufruf des Hosts kostet höchstens 5 µs (vorher 6,5, jetzt unter 2); `spent`, `haltedAt`; `cancel` verwirft einen angehaltenen Aufruf und behält die Instanz; eine Host-Funktion lässt ihren Task auf eine spätere Antwort des Hosts warten; `startInvoke`; der Host baut ein Skriptobjekt mit Feldern nach Namen und behält es über ein Neuladen | Unit-Tests, Kapitel 13, ein Beispiel-Host |
 | **S10l Die C-ABI zieht nach** | dieselben Bausteine und das Terminal (P75) für einen Host in C | `tests/c/abi.c`, der C-Beispiel-Host |
 | **S10k Toolchain 5.1.1** | der Wechsel; ein Release-Build in der CI, der die ganze Konformanz besteht (P31, P46, P48, P58); die Messpunkte im Release-Build | CI auf allen vier Zielen |
 | **S11a `test`** | `lyric-script test`: `@Test` in den Dateien eines Pakets oder in genannten, Filter, `--json`, Exit 0/1 | Fälle der Kommandozeile |

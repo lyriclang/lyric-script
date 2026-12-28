@@ -176,7 +176,10 @@ From 1.0.0 on every release has an archive for Linux (x64, arm64), Windows (x64)
 - `lyric-script explain LYS-SEM0941` says what a diagnostic's code means, without a code it lists them all.
 - New diagnostics: `LYS-CLI0016` (a command line that does not fit `test`, `fmt` or `explain`), `0017` (a file the
   formatter leaves), `LYS-SEM0941` (a test that takes or gives something).
+
+### Tools (milestone S12)
+
 - A host debugs a script: `Vm.load(…, debug = true)`, then `Instance.debugger()` with breakpoints by file and line,
   steps into, over and out, `pause`, and the frames, variables, globals and parts of a value. A stop halts the
-  call as a budget does; `Halt.Stop`, 4 from `lyrs_instance_halted_by` in C. Without the option the bytecode is as
+  call as a budget does; `Halt.Stop`. The C API does not debug yet. Without the option the bytecode is as
   before, but for its format number.

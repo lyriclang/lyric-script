@@ -1,6 +1,6 @@
 // A script loaded for debugging (S12a; spec 13 rule 17): what the compiler puts into the module,
 // that it changes nothing the script does, and the tables a debugger reads.
-import std.collections { List };
+import std.collections { List, Map };
 import std.fs { removeAll, tempDir, writeText };
 import std.task { sleep };
 import std.thread { Thread };
@@ -800,5 +800,337 @@ fn aStepGoesThroughClosuresGenericsDefersCatchesAndCoroutines(): void {
             + "step t.lyrs:20, step t.lyrs:24, step t.lyrs:25, step t.lyrs:9, step t.lyrs:27, step t.lyrs:29, "
             + "step t.lyrs:30, step t.lyrs:2, step t.lyrs:31, step t.lyrs:30, step t.lyrs:3, "
             + "step t.lyrs:31, step t.lyrs:30, step t.lyrs:33, 117"
+    );
+}
+
+let sliced: string = """
+fn slow(): int {
+    var n = 0
+    while (n < 50) {
+        n += 1
+    }
+    return n
+}
+pub fn f(): int {
+    let a = slow()
+    return a
+}
+""";
+
+@Test
+fn aStepGoesOnOverABudgetsHaltsWithResume(): void {
+    let (inst, d) = atLine(sliced, 9);
+    let _ = try! d.resume(Budget { fuel = 5 }, .Over);
+    var halts = 0;
+    while (inst.haltedBy() == Halt.Fuel && halts < 1000) {
+        assertEq(where(d), "");
+        halts += 1;
+        let _ = try! inst.resume(Budget { fuel = 5 });
+    }
+    assertTrue(halts > 2, f"{halts} halts");
+    assertEq(where(d), "step t.lyrs:10");
+    // behind the stop nothing is under way
+    assertEq(intOf(try! inst.resume(Budget { })), 50);
+}
+
+@Test
+fn aStepGoesOnOverABudgetsHaltsWithStep(): void {
+    let (inst, d) = debugged(sliced);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [9]);
+    let _ = try! inst.start("f", [], Budget { });
+    assertEq(where(d), "break t.lyrs:9");
+    let _ = try! d.resume(Budget { fuel = 5 }, .Over);
+    var halts = 0;
+    while (inst.haltedBy() == Halt.Fuel && halts < 1000) {
+        halts += 1;
+        let _ = try! inst.step(Budget { fuel = 5 });
+    }
+    assertTrue(halts > 2, f"{halts} halts");
+    assertEq(where(d), "step t.lyrs:10");
+    match (try! inst.step(Budget { })) {
+        .Done(.Ok(.Int(n))) => assertEq(n, 50),
+        _ => assertTrue(false, "the call did not end"),
+    }
+    assertEq(where(d), "");
+}
+
+let escapes: string = """
+pub fn f(): int {
+    let line = '\\n'
+    let single = '\\''
+    let back = '\\\\'
+    let bell = '\\u{7}'
+    let text = "a\\u{1}b\\u{7f}\\u{2028}"
+    return 0
+}
+""";
+
+@Test
+fn aCharAndAControlCharacterAreEscaped(): void {
+    let (inst, d) = atLine(escapes, 7);
+    let vars = try! d.variables(0);
+    assertEq(find(vars, "line").text, "'\\n'");
+    assertEq(find(vars, "single").text, "'\\''");
+    assertEq(find(vars, "back").text, "'\\\\'");
+    assertEq(find(vars, "bell").text, "'\\u{7}'");
+    assertEq(find(vars, "text").text, "\"a\\u{1}b\\u{7f}\\u{2028}\"");
+}
+
+// a host whose function `apply` calls the callback it is given with 3
+fn applying(): Vm {
+    let vm = vmOf();
+    try! vm.host("ui", "fn apply(f: fn(int) -> int): int\n");
+    try! vm.implement("ui", "apply", (caller, args) => {
+        match (args[0]) {
+            .Callback(cb) => match (try! caller.invoke(cb, [Value.Int(3)])) {
+                .Ok(v) => v,
+                _ => Value.Int(-1),
+            },
+            _ => Value.Int(-2),
+        }
+    });
+    return vm;
+}
+
+let callback: string = """
+import host.ui { apply }
+fn twice(n: int): int {
+    return n * 2
+}
+pub fn f(): int {
+    return apply((x: int) => twice(x))
+}
+pub fn g(): int {
+    return twice(4)
+}
+""";
+
+@Test
+fn aCallbackIsNotStoppedInAndTheNextCallIs(): void {
+    let vm = applying();
+    let inst = try! vm.load("t.lyrs", callback, [], false, null, false, true);
+    let d = try! inst.debugger();
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [3]);
+    d.pause();
+    let _ = d.breakAt("t.lyrs", [3]);
+    let r = call(inst, "f");
+    // the pause takes the call's own statement, never one of the callback
+    assertEq(where(d), "pause t.lyrs:6");
+    assertEq(walk(d, r, .On), "pause t.lyrs:6, 6");
+    let again = call(inst, "g");
+    assertEq(walk(d, again, .On), "break t.lyrs:3, 8");
+}
+
+let made: string = """
+var made = 0
+fn next(): int {
+    made += 1
+    return made
+}
+pub class Item {
+    var count: int = next()
+}
+pub fn count(i: Item): int = i.count
+pub fn g(): int {
+    return next()
+}
+""";
+
+@Test
+fn aDefaultThatCreateRunsIsNotStoppedInAndTheNextCallIs(): void {
+    let (inst0, d) = debugged(made);
+    var inst = inst0;
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [3]);
+    let item = try! inst.create("Item", Map<string, Value>.new(), Budget { });
+    assertEq(where(d), "");
+    let o = match (item) {
+        .Ok(.Object(o)) => o,
+        _ => panic("no object"),
+    };
+    assertEq(intOf(try! inst.call("count", [Value.Object(o)], Budget { })), 1);
+    let again = call(inst, "g");
+    assertEq(walk(d, again, .On), "break t.lyrs:3, 2");
+}
+
+let before: string = """
+fn twice(n: int): int {
+    return n * 2
+}
+struct Cfg {
+    a: int
+}
+var cfg = Cfg { a = 1 }
+var score = 5
+pub fn f() = twice(cfg.a)
+""";
+
+let after: string = """
+fn twice(n: int): int {
+    return n * 2
+}
+struct Cfg {
+    a: int
+    b: int = twice(20)
+}
+var cfg = Cfg { a = 1 }
+var score: float = 0.0
+@Migrate
+fn score(old: int): float = twice(old) as float
+pub fn f() = twice(cfg.a) + cfg.b + score as int
+""";
+
+@Test
+fn whatAReloadRunsIsNotStoppedInAndTheNextCallIs(): void {
+    let vm = vmOf();
+    var inst = try! vm.load("t.lyrs", before, [], false, null, false, true);
+    let d = try! inst.debugger();
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [2]);
+    try! vm.reload(inst, "t.lyrs", after, Budget { });
+    assertEq(where(d), "");
+    let r = call(inst, "f");
+    assertEq(walk(d, r, .On), "break t.lyrs:2, 52");
+}
+
+let later: string = """
+pub fn f(): int {
+    var x: int
+    let a = 1
+    x = a + 1
+    return x
+}
+""";
+
+@Test
+fn aNameNotAssignedYetIsNotAVariable(): void {
+    let (inst, d) = atLine(later, 3);
+    assertTrue(!shownVars(try! d.variables(0)).contains("x:"), shownVars(try! d.variables(0)));
+    let _ = try! d.resume(Budget { }, .Over);
+    assertTrue(!shownVars(try! d.variables(0)).contains("x:"), shownVars(try! d.variables(0)));
+    let _ = try! d.resume(Budget { }, .Over);
+    assertEq(where(d), "step t.lyrs:5");
+    assertEq(find(try! d.variables(0), "x").text, "2");
+}
+
+let siblings: string = """
+fn f(): int {
+    let a = 1
+    return a
+}
+fn h(): int {
+    let b = 2
+    return b
+}
+fn g(x: int, y: int): int {
+    return x + y
+}
+pub fn run(): int {
+    let v = g(f(), h())
+    return v
+}
+""";
+
+@Test
+fn aStepOutOfAnEndingFrameStopsInItsSiblingAndOutGoesPast(): void {
+    let (inst, d) = debugged(siblings);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [3]);
+    let _ = call(inst, "run");
+    let _ = d.breakAt("t.lyrs", []);
+    let _ = try! d.resume(Budget { }, .Over);
+    assertEq(where(d), "step t.lyrs:6");
+    let _ = try! d.resume(Budget { }, .On);
+    let _ = d.breakAt("t.lyrs", [3]);
+    let _ = call(inst, "run");
+    let _ = d.breakAt("t.lyrs", []);
+    let _ = try! d.resume(Budget { }, .Out);
+    assertEq(where(d), "step t.lyrs:14");
+    assertEq(intOf(try! d.resume(Budget { }, .On)), 3);
+}
+
+// each loop turns three times; its line stops as it is entered and at every test
+let loops: (string, string)[] = [
+    (
+        "while",
+        "pub fn f(): int {\n    var n = 0\n    while (n < 3) {\n        n += 1\n    }\n    return n\n}\n"
+    ),
+    (
+        "while let name",
+        "var left = 3\nfn take(): ?int {\n    if (left == 0) {\n        return null\n    }\n    left -= 1\n    return 1\n}\npub fn f(): int {\n    var n = 0\n    while (let x = take()) {\n        n += x\n    }\n    return n\n}\n"
+    ),
+    (
+        "while let pattern",
+        "var left = 3\nfn take(): ?(int, int) {\n    if (left == 0) {\n        return null\n    }\n    left -= 1\n    return (1, 0)\n}\npub fn f(): int {\n    var n = 0\n    while (let (x, y) = take()) {\n        n += x + y\n    }\n    return n\n}\n"
+    ),
+    (
+        "do",
+        "pub fn f(): int {\n    var n = 0\n    do {\n        n += 1\n    } while (n < 3)\n    return n\n}\n"
+    ),
+    (
+        "..",
+        "pub fn f(): int {\n    var n = 0\n    for (i in 0..3) {\n        n += 1\n    }\n    return n\n}\n"
+    ),
+    (
+        "..=",
+        "pub fn f(): int {\n    var n = 0\n    for (i in 1..=3) {\n        n += 1\n    }\n    return n\n}\n"
+    ),
+    (
+        "list",
+        "pub fn f(): int {\n    var n = 0\n    for (x in [1, 1, 1]) {\n        n += x\n    }\n    return n\n}\n"
+    ),
+    (
+        "map",
+        "import std.collections { Map };\npub fn f(): int {\n    let m = Map<int, int>.new()\n    m[1] = 1\n    m[2] = 1\n    m[3] = 1\n    var n = 0\n    for ((k, v) in m) {\n        n += v\n    }\n    return n\n}\n"
+    ),
+    (
+        "coroutine",
+        "fn three(): Coroutine<int> {\n    yield 1\n    yield 1\n    yield 1\n}\npub fn f(): int {\n    var n = 0\n    for (x in three()) {\n        n += x\n    }\n    return n\n}\n"
+    ),
+    (
+        "iterable with a loop",
+        "pub fn f(): int {\n    var n = 0\n    for (x in {\n        var l = [1]\n        for (i in 0..2) {\n            l.push(1)\n        }\n        l\n    }) {\n        n += x\n    }\n    return n\n}\n"
+    ),
+];
+
+@Test
+fn eachKindOfLoopStopsOnItsLineEveryTurn(): void {
+    let out = List<string>.new();
+    for ((name, source) in loops) {
+        let lines = source.split("\n");
+        var line = 0;
+        // the outermost loop of `f` is the first one behind its head
+        var inside = false;
+        var k = 0;
+        for (l in lines) {
+            k += 1;
+            if (l.startsWith("pub fn f")) {
+                inside = true;
+            }
+            if (inside
+                && line == 0
+                && (l.startsWith("    while")
+                    || l.startsWith("    for")
+                    || l.startsWith("    do"))) {
+                line = k;
+            }
+        }
+        let (inst, d) = debugged(source);
+        try! inst.init(Budget { });
+        let _ = d.breakAt("t.lyrs", [line]);
+        var r = call(inst, "f");
+        var count = 0;
+        while (where(d) != "" && count < 20) {
+            count += 1;
+            r = try! d.resume(Budget { }, .On);
+        }
+        out.push(f"{name}: {count} {intOf(r)}");
+    }
+    assertEq(
+        out.toArray().join("\n"),
+        "while: 4 3\nwhile let name: 4 3\nwhile let pattern: 4 3\ndo: 4 3\n..: 4 3\n..=: 4 3\n"
+            + "list: 4 3\nmap: 4 3\ncoroutine: 4 3\niterable with a loop: 5 3"
     );
 }

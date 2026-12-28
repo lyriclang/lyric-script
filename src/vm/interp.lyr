@@ -117,18 +117,24 @@ import lyric_script.vm.packing {
 import lyric_script.vm.module {
     Boundary,
     Callable,
+    FieldDecl,
     FnBoundary,
     Function,
     GlobalDecl,
     Handler,
+    handlerCatch,
+    handlerDefer,
+    handlerShield,
     HostDecl,
     Module,
     TypeDesc,
+    TypeShape,
 };
 import lyric_script.vm.value {
     Callback,
     HostFailure,
     MapValue,
+    ObjectRef,
     Value,
     bitsOf,
     fits,
@@ -408,6 +414,19 @@ fn onOwnTask(job: fn() -> Outcome): Outcome {
 
 /// A task of the script (07 N4, 11 Co): its registers, its frames and where it stands, kept while
 /// another task runs.
+/// `TaskState.giveUp`: what stands between a host's `cancel` and the call's end.
+let givePending: int = 1;
+
+let giveUnwinding: int = 2;
+
+/// What unwinds a call the host gives up: an error to the VM alone. No region that takes errors
+/// takes it, only a defer's, and it leaves no frame the script could read it in.
+class GivingUp :: HeapRef & Identity {
+    pub fn desc(): ?TypeDesc {
+        return null;
+    }
+}
+
 class TaskState {
     var s: uint64[],
     var r: HeapRef[],
@@ -456,6 +475,9 @@ class TaskState {
     // S8f3c: a callback's task that waited under a function of the host: it ended there, and
     // whatever wakes it later finds nothing to run
     var orphan: bool = false,
+    // the host gives the call up (`Instance.cancel`): 0 no; `givePending`, it unwinds once no
+    // cleanup is under way; `giveUnwinding`, the sentinel is in flight and its defers run
+    var giveUp: int = 0,
 }
 
 /// Where code stands: a task's, or a coroutine's while it is parked (S6b).
@@ -605,6 +627,11 @@ class RunShared {
     var gr: HeapRef[],
     var interning: Interning,
     var budget: int,
+    // the objects of the script the host holds, by their numbers — roots until it lets them go
+    // —, and the numbers whose class a reload lost
+    held: Map<int, HeapRef> = Map<int, HeapRef>.new(),
+    gone: Set<int> = Set<int>.new(),
+    sentinel: GivingUp = GivingUp { },
     // what a native that the budget did not cover left of it: `resume` adds to it (P34; S8b1)
     var carry: int = 0,
     // S8b2: a deadline on the run's clock, -1 for none; the fuel the host gave that slices have not
@@ -912,7 +939,7 @@ pub class Instance {
             this.give();
         }
         this.pending = Boundary.Void;
-        return resultOf(try this.initOutcome(budget), Boundary.Void, this.shared.module);
+        return resultOf(try this.initOutcome(budget), Boundary.Void, this.shared);
     }
 
     /// Goes on with the call the budget halted (01 S5b; S8b1), within `budget` and what was left
@@ -939,7 +966,7 @@ pub class Instance {
             }
         );
         this.settle(out);
-        return resultOf(out, this.pending, this.shared.module);
+        return resultOf(out, this.pending, this.shared);
     }
 
     /// Calls the function `name` a host may call (S8a3) with `args`, of the types its parameters
@@ -952,9 +979,12 @@ pub class Instance {
             this.give();
         }
         let p = try this.prepared(name, args);
+        if (p == null) {
+            return CallResult.Stale;
+        }
         this.pending = p.result;
         this.shared.pumping = true;
-        return resultOf(this.enter(p.function, p.s, p.r, budget), p.result, this.shared.module);
+        return resultOf(this.enter(p.function, p.s, p.r, budget), p.result, this.shared);
     }
 
     /// Starts a call as `call` does, but never waits (07 Wait; S8d): it runs until the call ends or
@@ -966,6 +996,9 @@ pub class Instance {
             this.give();
         }
         let p = try this.prepared(name, args);
+        if (p == null) {
+            return Step.Done(CallResult.Stale);
+        }
         this.pending = p.result;
         this.shared.pumping = false;
         return this.stepped(this.enter(p.function, p.s, p.r, budget));
@@ -1015,11 +1048,11 @@ pub class Instance {
             _ => { }
         }
         this.settle(out);
-        return Step.Done(resultOf(out, this.pending, this.shared.module));
+        return Step.Done(resultOf(out, this.pending, this.shared));
     }
 
     // the function `name` a host may call, with `args` in its registers; the host's mistakes thrown
-    fn prepared(name: string, args: Value[]): Prepared throws InstanceMisuse {
+    fn prepared(name: string, args: Value[]): ?Prepared throws InstanceMisuse {
         if (this.at != InstancePhase.Ready) {
             throw InstanceMisuse { reason = f"a call on an instance that is {phaseName(this.at)}" };
         }
@@ -1058,6 +1091,19 @@ pub class Instance {
                 throw InstanceMisuse {
                     reason = f"'{name}' takes a parameter {k + 1} of a type the host does not pass",
                 };
+            }
+            if (holdsObject(b)) {
+                match (try takeRef(this.shared, args[k], b)) {
+                    .Fits(o) => r.push(o),
+                    .Stale => {
+                        return null;
+                    }
+                    .Wrong => throw InstanceMisuse {
+                        reason = f"argument {k + 1} of '{name}' is not a {b:?}",
+                    },
+                }
+                k += 1;
+                continue;
             }
             if (!fits(args[k], b, this.shared.module)) {
                 throw InstanceMisuse { reason = f"argument {k + 1} of '{name}' is not a {b:?}" };
@@ -1135,7 +1181,244 @@ pub class Instance {
             _ => { }
         }
         this.settle(out);
-        return resultOf(out, Boundary.Void, shared.module);
+        return resultOf(out, Boundary.Void, shared);
+    }
+
+    /// Gives up the halted or waiting call without losing the instance: it unwinds from where it
+    /// stands, its `defer`s and `using`s run within `budget`, and no `catch` of the script takes
+    /// it. Then the result is `Ok` and the instance `Ready`, its state as the script left it.
+    /// Tasks the call spawned stay, except those of a task scope it closes. `Suspended` where the
+    /// budget ends first: `cancel` or `resume` goes on with the unwinding. A panic or an `exit`
+    /// in a `defer` is the result; an error a `defer` throws is dropped.
+    pub mut fn cancel(budget: Budget): CallResult throws InstanceMisuse {
+        try this.take("cancel");
+        defer {
+            this.give();
+        }
+        if (this.at != InstancePhase.Suspended && this.at != InstancePhase.Started) {
+            throw InstanceMisuse { reason = f"cancel on an instance that is {phaseName(this.at)}" };
+        }
+        let shared = this.shared;
+        if (let main = shared.first) {
+            giveUp(shared, main);
+        }
+        shared.pumping = true;
+        let fuel = if (budget.fuel < 0) -1 else shared.carry + budget.fuel;
+        let deadline = nanosOf(budget);
+        let alloc = budget.alloc;
+        this.at = InstancePhase.Running;
+        let out = onOwnTask(
+            () => {
+                startBudget(shared, fuel, deadline, alloc);
+                return schedule(shared);
+            }
+        );
+        this.settle(out);
+        return resultOf(out, Boundary.Void, shared);
+    }
+
+    /// Makes an object of `type`, a public class or struct at the top level of the entry module that
+    /// is not generic. `fields` gives fields by their names; one it does not name takes its declared
+    /// default, evaluated within `budget` in the order of declaration. A class's object comes back as
+    /// `Value.Object`, a reference the instance keeps until `releaseObject`; a struct as the copy a
+    /// struct crosses as. A field that is unknown, `private`, of another type, or missing without a
+    /// default is the host's mistake. A default that fails is the result; where the budget ends first
+    /// it is `Aborted` and nothing was made.
+    pub mut fn create(
+        type: string,
+        fields: Map<string, Value>,
+        budget: Budget
+    ): CallResult throws InstanceMisuse {
+        try this.take("create");
+        defer {
+            this.give();
+        }
+        if (this.at != InstancePhase.Ready) {
+            throw InstanceMisuse { reason = f"create on an instance that is {phaseName(this.at)}" };
+        }
+        let shared = this.shared;
+        let m = shared.module;
+        let found = shapeNamed(m, type);
+        if (found == null) {
+            throw InstanceMisuse {
+                reason = f"the script has no class or struct '{type}' a host may make: one is public, "
+                    + "at the top level and not generic",
+            };
+        }
+        let shape = found;
+        let isStruct = shape.kind == "struct";
+        if (isStruct && !crossesAsStruct(m, type)) {
+            throw InstanceMisuse {
+                reason = f"the struct '{type}' does not cross: a field of it is `private` or of a type "
+                    + "the host does not pass",
+            };
+        }
+        for (name in fields.keys()) {
+            let _ = try fieldNamed(shape, name);
+        }
+        let desc = m.types[shape.type];
+        let made = ScriptObject {
+            typeDesc = desc,
+            scalars = [0 as uint64] * desc.scalarFields.length(),
+            refs = refArray(desc.refFields.length()),
+        };
+        let defaults = List<FieldDecl>.new();
+        for (f in shape.fields) {
+            let given = fields[f.name];
+            if (given == null) {
+                if (f.init < 0) {
+                    throw InstanceMisuse {
+                        reason = f"the field '{f.name}' of '{type}' has no default: give it",
+                    };
+                }
+                defaults.push(f);
+                continue;
+            }
+            if (!try putField(shared, made, f, given, type)) {
+                return CallResult.Stale;
+            }
+        }
+        if (defaults.length() > 0) {
+            let out = this.evaluate(made, defaults, budget);
+            match (out) {
+                .Void => { }
+                .Suspended => {
+                    this.settle(Outcome.Void);
+                    return CallResult.Aborted;
+                }
+                _ => {
+                    this.settle(out);
+                    return resultOf(out, Boundary.Void, shared);
+                }
+            }
+            this.settle(out);
+        }
+        let kind = if (isStruct) Boundary.Struct(type) else Boundary.Object(type);
+        return CallResult.Ok(valueOut(shared, made, kind));
+    }
+
+    // the defaults `fields` of the object `made`, each run alone, all within `budget`
+    mut fn evaluate(made: ScriptObject, fields: List<FieldDecl>, budget: Budget): Outcome {
+        let shared = this.shared;
+        resetSpent(shared);
+        let fuel = budget.fuel;
+        let deadline = nanosOf(budget);
+        let alloc = budget.alloc;
+        this.at = InstancePhase.Running;
+        return onOwnTask(
+            () => {
+                startBudget(shared, fuel, deadline, alloc);
+                shared.countedBytes = threadAllocatedBytes();
+                var end = Outcome.Void;
+                for (f in fields) {
+                    let out = runAlone(taskOf(shared.module, f.init, [], []), shared);
+                    match (out) {
+                        .Scalar(bits) => {
+                            made.scalars[f.firstS] = bits;
+                        }
+                        .Ref(x) => {
+                            made.refs[f.firstR] = x;
+                        }
+                        .Slots(ss, rs) => {
+                            var k = 0;
+                            while (k < f.countS && k < ss.length()) {
+                                made.scalars[f.firstS + k] = ss[k];
+                                k += 1;
+                            }
+                            k = 0;
+                            while (k < f.countR && k < rs.length()) {
+                                made.refs[f.firstR + k] = rs[k];
+                                k += 1;
+                            }
+                        }
+                        .Void => { }
+                        _ => {
+                            end = out;
+                            break;
+                        }
+                    }
+                }
+                count(shared);
+                return end;
+            }
+        );
+    }
+
+    /// The value of the field `name` of a held object; `null` where the object is stale: a reload
+    /// lost its class. Runs no code of the script.
+    pub mut fn getField(object: ObjectRef, name: string): ?Value throws InstanceMisuse {
+        try this.take("getField");
+        defer {
+            this.give();
+        }
+        try this.alive("getField");
+        let shared = this.shared;
+        let found = try heldObject(shared, object);
+        if (found == null) {
+            return null;
+        }
+        let o = found;
+        let shape = try shapeOfHeld(shared.module, o);
+        let f = try fieldNamed(shape, name);
+        try crossing(f, shape.name);
+        return if (isScalarAt(f.bound)) valueOfBits(f.bound, o.scalars[f.firstS])
+            else valueOut(shared, o.refs[f.firstR], f.bound);
+    }
+
+    /// Writes the `var` field `name` of a held object; `false` where the object, or one in
+    /// `value`, is stale. Runs no code of the script.
+    pub mut fn setField(
+        object: ObjectRef,
+        name: string,
+        value: Value
+    ): bool throws InstanceMisuse {
+        try this.take("setField");
+        defer {
+            this.give();
+        }
+        try this.alive("setField");
+        let shared = this.shared;
+        let found = try heldObject(shared, object);
+        if (found == null) {
+            return false;
+        }
+        let o = found;
+        let shape = try shapeOfHeld(shared.module, o);
+        let f = try fieldNamed(shape, name);
+        if (!f.isVar) {
+            throw InstanceMisuse { reason = f"the field '{name}' of '{shape.name}' is no `var`" };
+        }
+        return try putField(shared, o, f, value, shape.name);
+    }
+
+    /// Lets go of an object the host holds: every `Value.Object` of it is gone, until the script
+    /// gives it to the host again.
+    pub mut fn releaseObject(object: ObjectRef): void throws InstanceMisuse {
+        try this.take("releaseObject");
+        defer {
+            this.give();
+        }
+        let shared = this.shared;
+        if (object.instance != shared.serial) {
+            throw InstanceMisuse { reason = "an object of another instance" };
+        }
+        // an instance that ended holds nothing
+        if (this.at == InstancePhase.Ended || this.at == InstancePhase.Broken) {
+            return;
+        }
+        if (shared.gone.contains(object.id)) {
+            shared.gone.remove(object.id);
+            return;
+        }
+        if (shared.held.remove(object.id) == null) {
+            throw InstanceMisuse { reason = "an object the host does not hold" };
+        }
+    }
+
+    fn alive(what: string): void throws InstanceMisuse {
+        if (this.at == InstancePhase.Ended || this.at == InstancePhase.Broken) {
+            throw InstanceMisuse { reason = f"{what} on an instance that is {phaseName(this.at)}" };
+        }
     }
 
     /// Ends the instance at once (01 S5b; S8b3): every task — halted, parked or ready — goes
@@ -1159,6 +1442,7 @@ pub class Instance {
         shared.timers = List<TimerEntry>.new();
         shared.pendingNatives = 0;
         shared.hostWaits = 0;
+        shared.held.clear();
         closeResources(shared);
         netCloseAll(shared.net);
         termEnd(shared.term);
@@ -1172,6 +1456,7 @@ pub class Instance {
     /// Ends the instance: the subscriptions to signals its script left open end (S7h4); it takes
     /// no call after.
     pub mut fn close(): void {
+        this.shared.held.clear();
         netCloseAll(this.shared.net);
         termEnd(this.shared.term);
         for (f in this.feeds) {
@@ -1215,7 +1500,7 @@ pub class Instance {
             return CallResult.Stale;
         }
         this.shared.pumping = true;
-        return resultOf(this.enterTask(t, budget), this.pending, this.shared.module);
+        return resultOf(this.enterTask(t, budget), this.pending, this.shared);
     }
 
     /// Calls a kept callback as `invoke` does, but never waits, as `start` does.
@@ -1426,7 +1711,7 @@ pub class Instance {
                     report = reportOf(none),
                     abandoned = abandoned,
                     applied = false,
-                    result = resultOf(ended, Boundary.Void, old),
+                    result = resultOf(ended, Boundary.Void, shared),
                 };
             }
             _ => { }
@@ -1495,6 +1780,18 @@ pub class Instance {
                     k += 1;
                 }
                 hooked.push(b);
+            }
+        }
+        // what the host holds is carried as a binding's value is, or is stale from the swap on
+        let lost = List<int>.new();
+        for ((id, o) in shared.held) {
+            let one = Walk.new();
+            one.follow(o);
+            one.run();
+            if (carriable(one, remap)) {
+                w.follow(o);
+            } else {
+                lost.push(id);
             }
         }
         w.run();
@@ -1644,6 +1941,10 @@ pub class Instance {
         shared.carriedDecls = carried;
         shared.callbacks.clear();
         shared.firstCallback = shared.nextCallback;
+        for (id in lost) {
+            shared.held.remove(id);
+            shared.gone.insert(id);
+        }
         // e: the new top level, as `init` runs it
         this.pending = Boundary.Void;
         shared.pumping = true;
@@ -1661,7 +1962,7 @@ pub class Instance {
             report = reportOf(plan),
             abandoned = abandoned,
             applied = true,
-            result = resultOf(out, Boundary.Void, next),
+            result = resultOf(out, Boundary.Void, shared),
         };
     }
 
@@ -1694,7 +1995,7 @@ pub class Instance {
             report = reportOf(none),
             abandoned = tasks,
             applied = false,
-            result = resultOf(out, Boundary.Void, old),
+            result = resultOf(out, Boundary.Void, shared),
         };
     }
 
@@ -1707,6 +2008,7 @@ pub class Instance {
             _ => InstancePhase.Ready,
         };
         if (this.at == InstancePhase.Ended) {
+            this.shared.held.clear();
             netCloseAll(this.shared.net);
             termEnd(this.shared.term);
             for (f in this.feeds) {
@@ -1856,6 +2158,28 @@ pub struct Reloaded {
     /// `result` is what ended.
     pub applied: bool,
     pub result: CallResult,
+}
+
+/// Marks the call's task `t` as given up, takes it out of its wait, and lets it run first. A
+/// native that goes to its end is waited for.
+fn giveUp(shared: RunShared, t: TaskState): void {
+    var queued = false;
+    if (t.giveUp == 0) {
+        t.giveUp = givePending;
+        queued = unpark(t, shared);
+    }
+    var k = shared.head;
+    while (k < shared.queue.length()) {
+        if (same(shared.queue[k], t)) {
+            shared.queue.removeAt(k);
+            queued = true;
+        } else {
+            k += 1;
+        }
+    }
+    if (queued) {
+        shared.queue.insert(shared.head, t);
+    }
 }
 
 /// Cancels every task of the script that has not ended, and runs the scheduler until each has: their
@@ -2313,11 +2637,11 @@ pub enum CallResult {
 }
 
 /// How the VM ended a call, as the host reads it, the result of type `result`.
-fn resultOf(out: Outcome, result: Boundary, m: Module): CallResult {
+fn resultOf(out: Outcome, result: Boundary, shared: RunShared): CallResult {
     return match (out) {
         .Void => CallResult.Ok(Value.Void),
         .Scalar(bits) => CallResult.Ok(valueOfBits(result, bits)),
-        .Ref(o) => CallResult.Ok(valueOfRef(result, o, m)),
+        .Ref(o) => CallResult.Ok(valueOut(shared, o, result)),
         .Slots(_, _) => CallResult.Ok(Value.Void),
         .Panic(p) => CallResult.Panic(p),
         .Error(e) => CallResult.Error(e),
@@ -3299,6 +3623,240 @@ class CallbackEntry {
     var kept: bool = false,
 }
 
+/// Whether a value of the type `b` refers to an object of the instance.
+fn holdsObject(b: Boundary): bool {
+    return match (b) {
+        .Object(_) => true,
+        .List(e) => holdsObject(e.value),
+        _ => false,
+    };
+}
+
+/// The shape of the class or struct `name` a host may make.
+fn shapeNamed(m: Module, name: string): ?TypeShape {
+    for (s in m.shapes) {
+        if (s.exported && s.name == name) {
+            return s;
+        }
+    }
+    return null;
+}
+
+/// The shape of the object `o`, one a host may make.
+fn shapeOf(m: Module, o: ScriptObject): ?TypeShape {
+    for (s in m.shapes) {
+        if (s.exported && s.type >= 0 && same(m.types[s.type], o.typeDesc)) {
+            return s;
+        }
+    }
+    return null;
+}
+
+fn shapeOfHeld(m: Module, o: ScriptObject): TypeShape throws InstanceMisuse {
+    if (let s = shapeOf(m, o)) {
+        return s;
+    }
+    throw InstanceMisuse { reason = "an object of no `pub` class: its fields are not the host's" };
+}
+
+fn crossesAsStruct(m: Module, name: string): bool {
+    for (e in m.hostStructs) {
+        if (e.name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn fieldNamed(shape: TypeShape, name: string): FieldDecl throws InstanceMisuse {
+    for (f in shape.fields) {
+        if (f.name == name) {
+            if (f.isPrivate) {
+                throw InstanceMisuse { reason = f"the field '{name}' of '{shape.name}' is `private`" };
+            }
+            return f;
+        }
+    }
+    throw InstanceMisuse { reason = f"'{shape.name}' has no field '{name}'" };
+}
+
+fn crossing(f: FieldDecl, type: string): void throws InstanceMisuse {
+    if (f.bound == Boundary.Other) {
+        throw InstanceMisuse {
+            reason = f"the field '{f.name}' of '{type}' is of a type the host does not pass, {f.sig}",
+        };
+    }
+}
+
+/// Writes the value the host gives into the field `f` of `o`; `false` where an object in it is
+/// stale.
+fn putField(
+    shared: RunShared,
+    o: ScriptObject,
+    f: FieldDecl,
+    v: Value,
+    type: string
+): bool throws InstanceMisuse {
+    try crossing(f, type);
+    let b = f.bound;
+    var wrong = false;
+    if (holdsObject(b)) {
+        match (try takeRef(shared, v, b)) {
+            .Fits(x) => {
+                o.refs[f.firstR] = x;
+            }
+            .Stale => {
+                return false;
+            }
+            .Wrong => {
+                wrong = true;
+            }
+        }
+    } else if (!fits(v, b, shared.module)) {
+        wrong = true;
+    } else if (isScalarAt(b)) {
+        o.scalars[f.firstS] = bitsOf(v);
+    } else {
+        o.refs[f.firstR] = refOf(v, b, shared.module, shared.seed);
+    }
+    if (wrong) {
+        throw InstanceMisuse {
+            reason = f"the value of the field '{f.name}' of '{type}' is not a {b:?}",
+        };
+    }
+    return true;
+}
+
+/// The object the host names, `null` where a reload lost its class.
+fn heldObject(shared: RunShared, ref: ObjectRef): ?ScriptObject throws InstanceMisuse {
+    if (ref.instance != shared.serial) {
+        throw InstanceMisuse { reason = "an object of another instance" };
+    }
+    if (shared.gone.contains(ref.id)) {
+        return null;
+    }
+    if (let o = shared.held.get(ref.id)) {
+        if (o is ScriptObject) {
+            return o;
+        }
+    }
+    throw InstanceMisuse { reason = "an object the host does not hold, or released" };
+}
+
+/// What a value of the host that names objects is in the instance.
+enum Taken {
+    Fits(HeapRef),
+    Stale,
+    Wrong,
+}
+
+fn takeRef(shared: RunShared, v: Value, b: Boundary): Taken throws InstanceMisuse {
+    match (b) {
+        .Object(name) => {
+            match (v) {
+                .Object(ref) => {
+                    let o = try heldObject(shared, ref);
+                    if (o == null) {
+                        return Taken.Stale;
+                    }
+                    if (let s = shapeOf(shared.module, o)) {
+                        if (s.name == name || s.ifaces.contains(name)) {
+                            return Taken.Fits(o);
+                        }
+                    }
+                }
+                _ => { }
+            }
+        }
+        .List(e) => {
+            match (v) {
+                .List(xs) => {
+                    let refs = List<HeapRef>.new();
+                    for (x in xs) {
+                        match (try takeRef(shared, x, e.value)) {
+                            .Fits(o) => refs.push(o),
+                            other => {
+                                return other;
+                            }
+                        }
+                    }
+                    return Taken.Fits(
+                        ScriptArray {
+                            ns = 0,
+                            nr = 1,
+                            s = List<uint64>.new(),
+                            r = refs,
+                            n = xs.length(),
+                        }
+                    );
+                }
+                _ => { }
+            }
+        }
+        _ => { }
+    }
+    return Taken.Wrong;
+}
+
+/// The value of the type `b` the object `o` is, as the host gets it: an object of the script is
+/// held for it from now on, under its own number.
+fn valueOut(shared: RunShared, o: HeapRef, b: Boundary): Value {
+    match (b) {
+        .Object(_) => {
+            if (o is ScriptObject) {
+                if (o.number == 0) {
+                    shared.objects += 1;
+                    o.number = shared.objects;
+                }
+                shared.held.insert(o.number, o);
+                return Value.Object(ObjectRef { instance = shared.serial, id = o.number });
+            }
+        }
+        .List(e) => {
+            if (holdsObject(e.value) && o is ScriptArray) {
+                let out = List<Value>.new();
+                var k = 0;
+                while (k < o.n) {
+                    out.push(valueOut(shared, o.r[k], e.value));
+                    k += 1;
+                }
+                return Value.List(out.toArray());
+            }
+        }
+        _ => { }
+    }
+    return valueOfRef(b, o, shared.module);
+}
+
+/// Runs a task by itself to its end: nothing else of the instance runs, and a wait is a panic.
+fn runAlone(t: TaskState, shared: RunShared): Outcome {
+    while (true) {
+        let out = runTask(t, shared);
+        match (out) {
+            .Suspended => {
+                if (sliced(shared) && refill(shared)) {
+                    continue;
+                }
+                return out;
+            }
+            .Switch => {
+                unpark(t, shared);
+                t.orphan = true;
+                return Outcome.Panic(
+                    ScriptPanic {
+                        code = "LYS-RT0901",
+                        message = "a default the host's `create` evaluates must end there: it would wait",
+                        trace = [],
+                    }
+                );
+            }
+            _ => {
+                return out;
+            }
+        }
+    }
+}
+
 /// The numbers the instances of this process take, which their callbacks carry (S8f3c), from any
 /// thread (S8g3).
 let serials: Atomic<int> = Atomic<int>.new(0);
@@ -3364,6 +3922,9 @@ pub class Caller {
         let shared = this.shared;
         let e = try entryOf(shared, cb);
         let t = try callbackTask(shared, e, args);
+        if (t == null) {
+            return CallResult.Stale;
+        }
         if (shared.callbackDepth >= maxCallbackDepth) {
             return CallResult.Panic(
                 ScriptPanic {
@@ -3376,7 +3937,7 @@ pub class Caller {
         shared.callbackDepth += 1;
         let out = onOwnTask(() => runCallback(t, shared));
         shared.callbackDepth -= 1;
-        return resultOf(out, e.sig.result.value, shared.module);
+        return resultOf(out, e.sig.result.value, shared);
     }
 
     /// The values a function of the host's answers with (S8i; `@ScriptApi`), made from Lyric 5's.
@@ -3472,7 +4033,7 @@ fn callbackTask(
     shared: RunShared,
     e: CallbackEntry,
     args: Value[]
-): TaskState throws InstanceMisuse {
+): ?TaskState throws InstanceMisuse {
     let params = e.sig.params;
     if (args.length() != params.length()) {
         throw InstanceMisuse {
@@ -3485,6 +4046,19 @@ fn callbackTask(
     var k = 0;
     while (k < args.length()) {
         let b = params[k];
+        if (holdsObject(b)) {
+            match (try takeRef(shared, args[k], b)) {
+                .Fits(o) => r.push(o),
+                .Stale => {
+                    return null;
+                }
+                .Wrong => throw InstanceMisuse {
+                    reason = f"argument {k + 1} of the callback is not a {b:?}",
+                },
+            }
+            k += 1;
+            continue;
+        }
         if (!fits(args[k], b, shared.module)) {
             throw InstanceMisuse { reason = f"argument {k + 1} of the callback is not a {b:?}" };
         }
@@ -4324,6 +4898,21 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
     // S6b3: a close's `Cancelled`, thrown at the yield the coroutine parked at, from the register
     // above the frame's
     var inject = false;
+    // a give-up takes hold where no cleanup is under way. A wait that is over keeps what it was
+    // handed first: its instruction runs, and the give-up takes hold behind it
+    if (t.giveUp == givePending && !t.granted && t.handoff == null && t.sendState == 0
+        && !t.nativeDone && !shielded(t, module, frames, f, pc)) {
+        t.giveUp = giveUnwinding;
+        t.hostWait = null;
+        t.yielded = false;
+        t.slept = false;
+        t.woken = false;
+        if (br + f.refs + 1 > r.length()) {
+            r = growRefs(r, br + f.refs + 1);
+        }
+        r[br + f.refs] = shared.sentinel;
+        inject = true;
+    }
     while (true) {
         // the injected throw is the `Throw` arm's to clear: no write a step (S7j)
         let ins = if (inject) Instr { op = .Throw, a = f.refs as uint16, b = 0, c = 0 }
@@ -5179,12 +5768,18 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             // with the one in register `b` (S4b)
             .Throw | .Rethrow => {
                 inject = false;
-                let value = r[br + a];
+                var value = r[br + a];
                 let held = if (ins.op == .Rethrow) r[br + b] else nilRef();
                 let record = if (held is ErrorRecord) held else recordOf(frames, fi, pc);
-                if (caught(module, frames, f, pc)) {
+                // what the script would take, or an error on its way out, ends a give-up's wait
+                if (t.giveUp == givePending && escapes(t, module, frames, f, pc)) {
+                    t.giveUp = giveUnwinding;
+                    value = shared.sentinel;
+                }
+                let given = value is GivingUp;
+                if (caught(module, frames, f, pc, given)) {
                     loop {
-                        if (let h = handlerAt(f, pc)) {
+                        if (let h = handlerAt(f, pc, given)) {
                             r[br + h.reg] = value;
                             r[br + h.rec] = record;
                             pc = h.target;
@@ -5247,6 +5842,10 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                             }
                         }
                         continue;
+                    }
+                    // the call the host gave up has ended: nothing it threw is told
+                    if (given) {
+                        return Outcome.Void;
                     }
                     if (t.handle != null) {
                         // a spawned task fails: `await` and `join` throw its error again (S6a)
@@ -5587,8 +6186,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 if (!(sc is ScriptScope)) {
                     return panicOut(module, frames, fi, pc, "LYS-ICE0001", "a close of no scope");
                 }
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     for (x in sc.tasks) {
                         cancelTask(x, shared);
                     }
@@ -5723,10 +6321,18 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                     t.sendState = 0;
                     s[bs + a] = 0 as uint64;
                     pc += 1;
+                    // handed before the call was given up: taken, then the give-up takes hold
+                    if (t.giveUp == givePending && !shielded(t, module, frames, f, pc)) {
+                        t.giveUp = giveUnwinding;
+                        if (br + f.refs + 1 > r.length()) {
+                            r = growRefs(r, br + f.refs + 1);
+                        }
+                        r[br + f.refs] = shared.sentinel;
+                        inject = true;
+                    }
                     continue;
                 }
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
                     }
@@ -5794,10 +6400,18 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                     t.handoff = null;
                     delivered(s, r, bs + a, br + b, got);
                     pc += 1;
+                    // handed before the call was given up: taken, then the give-up takes hold
+                    if (t.giveUp == givePending && !shielded(t, module, frames, f, pc)) {
+                        t.giveUp = giveUnwinding;
+                        if (br + f.refs + 1 > r.length()) {
+                            r = growRefs(r, br + f.refs + 1);
+                        }
+                        r[br + f.refs] = shared.sentinel;
+                        inject = true;
+                    }
                     continue;
                 }
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
                     }
@@ -5859,8 +6473,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             // S6d3: the task sleeps `s[a]` nanoseconds on the run's clock (Lyric 5 10 §2 rule 5) — a
             // wait; zero or less lets the ready tasks run first
             .Sleep => {
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     t.slept = false;
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
@@ -5909,11 +6522,19 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                     }
                     t.nativeAnswer = null;
                     pc += 1;
+                    // handed before the call was given up: taken, then the give-up takes hold
+                    if (t.giveUp == givePending && !shielded(t, module, frames, f, pc)) {
+                        t.giveUp = giveUnwinding;
+                        if (br + f.refs + 1 > r.length()) {
+                            r = growRefs(r, br + f.refs + 1);
+                        }
+                        r[br + f.refs] = shared.sentinel;
+                        inject = true;
+                    }
                     continue;
                 }
                 let waiting = nativeOf(a);
-                let own = t.handle;
-                if (own != null && own.cancelled && nativeCancels(waiting)) {
+                if (cancelledTask(t) && nativeCancels(waiting)) {
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
                     }
@@ -6037,10 +6658,18 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 if (t.granted) {
                     t.granted = false;
                     pc += 1;
+                    // handed before the call was given up: taken, then the give-up takes hold
+                    if (t.giveUp == givePending && !shielded(t, module, frames, f, pc)) {
+                        t.giveUp = giveUnwinding;
+                        if (br + f.refs + 1 > r.length()) {
+                            r = growRefs(r, br + f.refs + 1);
+                        }
+                        r[br + f.refs] = shared.sentinel;
+                        inject = true;
+                    }
                     continue;
                 }
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
                     }
@@ -6119,8 +6748,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                     pc += 1;
                     continue;
                 }
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     unwatchAll(t);
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
@@ -6238,8 +6866,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             // running is waited for, the await run again when it ends
             .Await => {
                 // S6c1: a wait in a cancelled task throws `Cancelled` (Lyric 5 10 §3 rule 1)
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     t.yielded = false;
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
@@ -6303,8 +6930,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             // S6a: the task gives way, to the queue's back (07 N8)
             .Yield => {
                 // S6c1: a wait in a cancelled task throws `Cancelled` (Lyric 5 10 §3 rule 1)
-                let own = t.handle;
-                if (own != null && own.cancelled) {
+                if (cancelledTask(t)) {
                     t.yielded = false;
                     if (br + f.refs + 1 > r.length()) {
                         r = growRefs(r, br + f.refs + 1);
@@ -6390,6 +7016,19 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 pc += 1;
             }
             // S4e: an error a defer threw while the one of record `a` was in flight goes with it
+            // behind code that cleans up: a give-up that waited for it takes hold
+            .Poll => {
+                if (t.giveUp == givePending && !shielded(t, module, frames, f, pc)) {
+                    t.giveUp = giveUnwinding;
+                    if (br + f.refs + 1 > r.length()) {
+                        r = growRefs(r, br + f.refs + 1);
+                    }
+                    r[br + f.refs] = shared.sentinel;
+                    inject = true;
+                    continue;
+                }
+                pc += 1;
+            }
             .Suppress => {
                 let rec = r[br + a];
                 if (rec is ErrorRecord) {
@@ -6642,8 +7281,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                 if (shared.parking != null) {
                     let wait = shared.parking!;
                     shared.parking = null;
-                    let own = t.handle;
-                    if (own != null && own.cancelled) {
+                    if (cancelledTask(t)) {
                         wait.state = WaitState.Gone;
                         if (br + f.refs + 1 > r.length()) {
                             r = growRefs(r, br + f.refs + 1);
@@ -6708,10 +7346,12 @@ fn recordLines(module: Module, v: HeapRef): string[] {
     return out.toArray();
 }
 
-/// The first region of `f` that covers instruction `pc`.
-fn handlerAt(f: Function, pc: int): ?Handler {
+/// The first region of `f` that takes an error thrown at `pc`; `given`, the sentinel of a call
+/// the host gives up: then only a defer's.
+fn handlerAt(f: Function, pc: int, given: bool): ?Handler {
     for (h in f.handlers) {
-        if (pc >= h.start && pc < h.end) {
+        if (pc >= h.start && pc < h.end
+            && (h.kind == handlerDefer || (!given && h.kind == handlerCatch))) {
             return h;
         }
     }
@@ -6720,18 +7360,107 @@ fn handlerAt(f: Function, pc: int): ?Handler {
 
 /// Whether a frame takes an error thrown at `pc` of `f`: `f`'s, or a caller's at its call, down
 /// to the first frame or to a report's call.
-fn caught(module: Module, frames: FrameStack, f: Function, pc: int): bool {
-    if (handlerAt(f, pc) != null) {
+fn caught(module: Module, frames: FrameStack, f: Function, pc: int, given: bool): bool {
+    if (handlerAt(f, pc, given) != null) {
         return true;
     }
     var k = frames.length() - 1;
     while (k >= 0 && frames.get(k).function >= 0) {
-        if (handlerAt(module.functions[frames.get(k).function], frames.get(k).pc - 1) != null) {
+        let caller = module.functions[frames.get(k).function];
+        if (handlerAt(caller, frames.get(k).pc - 1, given) != null) {
             return true;
         }
         k -= 1;
     }
     return false;
+}
+
+/// Whether instruction `pc` of `f` cleans up.
+fn covered(f: Function, pc: int): bool {
+    for (h in f.handlers) {
+        if (h.kind == handlerShield && pc >= h.start && pc < h.end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Whether task `t`, at `pc` of `f` with `frames`, cleans up: there, in a caller at its call, or
+/// in what pulled the coroutine it runs.
+fn shielded(t: TaskState, module: Module, frames: FrameStack, f: Function, pc: int): bool {
+    if (covered(f, pc) || callersShielded(module, frames)) {
+        return true;
+    }
+    for (p in t.pullers) {
+        let x = p.ctx;
+        if (covered(module.functions[x.fi], x.pc - 1) || callersShielded(module, x.frames)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn callersShielded(module: Module, frames: FrameStack): bool {
+    var k = frames.length() - 1;
+    while (k >= 0) {
+        let fr = frames.get(k);
+        if (fr.function >= 0 && covered(module.functions[fr.function], fr.pc - 1)) {
+            return true;
+        }
+        k -= 1;
+    }
+    return false;
+}
+
+/// Whether an error thrown at `pc` of `f` leaves the cleanup under way: what takes it, if
+/// anything does, stands outside.
+fn escapes(t: TaskState, module: Module, frames: FrameStack, f: Function, pc: int): bool {
+    if (let h = handlerAt(f, pc, false)) {
+        return !shielded(t, module, frames, f, h.target);
+    }
+    var k = frames.length() - 1;
+    while (k >= 0 && frames.get(k).function >= 0) {
+        let caller = module.functions[frames.get(k).function];
+        if (let h = handlerAt(caller, frames.get(k).pc - 1, false)) {
+            if (covered(caller, h.target)) {
+                return false;
+            }
+            var j = k - 1;
+            while (j >= 0) {
+                let fr = frames.get(j);
+                if (fr.function >= 0 && covered(module.functions[fr.function], fr.pc - 1)) {
+                    return false;
+                }
+                j -= 1;
+            }
+            for (p in t.pullers) {
+                let x = p.ctx;
+                if (covered(module.functions[x.fi], x.pc - 1)
+                    || callersShielded(module, x.frames)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        k -= 1;
+    }
+    // no region here takes it: it goes to what pulled, or ends the task
+    for (p in t.pullers) {
+        let x = p.ctx;
+        if (covered(module.functions[x.fi], x.pc - 1) || callersShielded(module, x.frames)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether the task's waits throw `Cancelled`: its handle was cancelled, or its call given up.
+fn cancelledTask(t: TaskState): bool {
+    if (t.giveUp != 0) {
+        return true;
+    }
+    let h = t.handle;
+    return h != null && h.cancelled;
 }
 
 /// The function in slot `slot` of the object's table; -1 where it has none.

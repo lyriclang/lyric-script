@@ -1,0 +1,221 @@
+// A host makes an object of a `pub` class or struct of the script, holds it, hands it to the
+// script's functions, reads and writes its fields, and keeps it across a reload.
+import std.collections { List, Map };
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { vmOf };
+import lyric_script.vm.interp { Budget, CallResult, Instance, InstanceMisuse, InstancePhase };
+import lyric_script.vm.value { ObjectRef, StructValue, Value };
+
+let source: string = "var made: int = 0\nfn next(): int {\n    made += 1\n    return made\n}\n"
+    + "pub interface Named {\n    fn label(): string\n}\n"
+    + "pub class Item :: [Named] {\n    var name: string\n    var count: int = next()\n    tags: string[] = [\"new\"]\n    private var secret: int = 7\n    var note: ?int = null\n    fn label(): string = f\"{this.name} {this.count} {this.secret}\"\n}\n"
+    + "pub class Box {\n    var item: ?int = null\n    var inner: Item\n}\n"
+    + "pub struct Point {\n    x: int = 0\n    y: int = 0\n}\n"
+    + "pub struct Shut {\n    private x: int = 0\n}\n"
+    + "private class Own {\n    var x: int = 0\n}\n"
+    + "pub class Slow {\n    var x: int = spin()\n}\n"
+    + "fn spin(): int {\n    var k = 0\n    while (k >= 0) {\n        k = (k + 1) % 1000\n    }\n    return k\n}\n"
+    + "pub class Bad {\n    var x: int = boom()\n}\nfn boom(): int {\n    let a = [1]\n    return a[3]\n}\n"
+    + "pub fn label(i: Item): string = i.label()\n"
+    + "pub fn any(n: Named): string = n.label()\n"
+    + "pub fn all(items: Item[]): int {\n    var sum = 0\n    for (i in items) {\n        sum += i.count\n    }\n    return sum\n}\n"
+    + "pub fn same(i: Item): Item = i\n"
+    + "pub fn bump(i: Item) {\n    i.count += 1\n}\n"
+    + "pub fn right(p: Point): Point = Point { x = p.x + 1, y = p.y }\n";
+
+fn loaded(script: string): Instance {
+    var inst = try! vmOf().load("t.lyrs", script);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn fields(pairs: (string, Value)[]): Map<string, Value> {
+    let m = Map<string, Value>.new();
+    for ((k, v) in pairs) {
+        m[k] = v;
+    }
+    return m;
+}
+
+fn shown(r: CallResult): string {
+    return match (r) {
+        .Ok(v) => match (v) {
+            .Str(s) => f"ok {s}",
+            .Int(i) => f"ok {i}",
+            _ => "ok",
+        },
+        .Panic(p) => f"{p.code}",
+        .Error(e) => f"error {e.typeName}",
+        .Suspended => "suspended",
+        .Aborted => "aborted",
+        .Stale => "stale",
+        _ => "other",
+    };
+}
+
+fn objectOf(r: CallResult): ObjectRef {
+    return match (r) {
+        .Ok(v) => match (v) {
+            .Object(o) => o,
+            _ => panic(f"no object but {v:?}"),
+        },
+        _ => panic(shown(r)),
+    };
+}
+
+fn item(inst: Instance, name: string): ObjectRef {
+    var i = inst;
+    return objectOf(try! i.create("Item", fields([("name", Value.Str(name))]), Budget { }));
+}
+
+fn read(inst: Instance, o: ObjectRef, field: string): string {
+    var i = inst;
+    if (let v = try! i.getField(o, field)) {
+        return f"{v:?}";
+    }
+    return "stale";
+}
+
+fn call(inst: Instance, name: string, args: Value[]): string {
+    var i = inst;
+    return shown(try! i.call(name, args, Budget { }));
+}
+
+// the reason the host is refused with
+fn refused(act: fn() -> void throws InstanceMisuse): string {
+    try {
+        act();
+    } catch (e: InstanceMisuse) {
+        return e.reason;
+    }
+    return "taken";
+}
+
+@Test
+fn aFieldNotNamedTakesItsDefault(): void {
+    var inst = loaded(source);
+    let a = item(inst, "a");
+    let b = item(inst, "b");
+    assertEq(call(inst, "label", [Value.Object(a)]), "ok a 1 7");
+    assertEq(call(inst, "label", [Value.Object(b)]), "ok b 2 7");
+    let c = objectOf(
+        try! inst.create("Item", fields([("name", Value.Str("c")), ("count", Value.Int(40))]), Budget { })
+    );
+    assertEq(call(inst, "all", [Value.List([Value.Object(a), Value.Object(c)])]), "ok 41");
+    assertEq(call(inst, "any", [Value.Object(c)]), "ok c 40 7");
+}
+
+@Test
+fn anObjectComesBackAsItself(): void {
+    var inst = loaded(source);
+    let a = item(inst, "a");
+    assertEq(objectOf(try! inst.call("same", [Value.Object(a)], Budget { })), a);
+    assertEq(call(inst, "bump", [Value.Object(a)]), "ok");
+    assertEq(read(inst, a, "count"), read(inst, a, "count"));
+    assertTrue((try! inst.getField(a, "count")) == Value.Int(2));
+}
+
+@Test
+fn fieldsAreReadAndWritten(): void {
+    var inst = loaded(source);
+    let a = item(inst, "a");
+    assertTrue(try! inst.setField(a, "name", Value.Str("z")));
+    assertEq(call(inst, "label", [Value.Object(a)]), "ok z 1 7");
+    assertTrue((try! inst.getField(a, "tags")) == Value.List([Value.Str("new")]));
+    let box = objectOf(try! inst.create("Box", fields([("inner", Value.Object(a))]), Budget { }));
+    assertTrue((try! inst.getField(box, "inner")) == Value.Object(a));
+}
+
+@Test
+fn whatTheHostMayNotDoNamesTheField(): void {
+    var inst = loaded(source);
+    let a = item(inst, "a");
+    let make = (type: string, given: (string, Value)[]) => refused(() => {
+        let _ = try inst.create(type, fields(given), Budget { });
+    });
+    assertEq(make("Item", []), "the field 'name' of 'Item' has no default: give it");
+    assertEq(make("Item", [("nam", Value.Str("a"))]), "'Item' has no field 'nam'");
+    assertEq(
+        make("Item", [("name", Value.Str("a")), ("secret", Value.Int(1))]),
+        "the field 'secret' of 'Item' is `private`"
+    );
+    assertEq(make("Item", [("name", Value.Int(1))]), "the value of the field 'name' of 'Item' is not a Boundary.Str");
+    assertTrue(make("Own", []).startsWith("the script has no class or struct 'Own'"));
+    assertTrue(make("Shut", []).startsWith("the struct 'Shut' does not cross"));
+    assertEq(
+        refused(() => {
+            let _ = try inst.setField(a, "tags", Value.List([]));
+        }),
+        "the field 'tags' of 'Item' is no `var`"
+    );
+    assertTrue(
+        refused(() => {
+            let _ = try inst.getField(a, "note");
+        }).startsWith("the field 'note' of 'Item' is of a type the host does not pass")
+    );
+}
+
+@Test
+fn aStructCrossesAsACopy(): void {
+    var inst = loaded(source);
+    let p = match (try! inst.create("Point", fields([("x", Value.Int(3))]), Budget { })) {
+        .Ok(v) => v,
+        other => panic(shown(other)),
+    };
+    assertTrue(p == Value.Struct(StructValue { type = "Point", fields = [Value.Int(3), Value.Int(0)] }));
+    match (try! inst.call("right", [p], Budget { })) {
+        .Ok(v) => assertTrue(v == Value.Struct(StructValue { type = "Point", fields = [Value.Int(4), Value.Int(0)] })),
+        other => assertEq(shown(other), "ok"),
+    }
+}
+
+@Test
+fn aDefaultRunsWithinTheBudget(): void {
+    var inst = loaded(source);
+    assertEq(shown(try! inst.create("Slow", fields([]), Budget { fuel = 100 })), "aborted");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+    assertEq(shown(try! inst.create("Bad", fields([]), Budget { })), "LYS-RT0003");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+}
+
+@Test
+fn aReleasedObjectAndAnothersAreTheHostsMistake(): void {
+    var inst = loaded(source);
+    var other = loaded(source);
+    let a = item(inst, "a");
+    assertEq(
+        refused(() => {
+            let _ = try other.getField(a, "name");
+        }),
+        "an object of another instance"
+    );
+    try! inst.releaseObject(a);
+    assertEq(
+        refused(() => {
+            let _ = try inst.getField(a, "name");
+        }),
+        "an object the host does not hold, or released"
+    );
+    assertEq(refused(() => {
+        try inst.releaseObject(a);
+    }), "an object the host does not hold");
+    let b = item(inst, "b");
+    try! inst.abort();
+    try! inst.releaseObject(b);
+}
+
+@Test
+fn aReloadKeepsTheObjectsAndLosesThoseWithoutAClass(): void {
+    var inst = loaded(source);
+    let a = item(inst, "a");
+    let box = objectOf(try! inst.create("Box", fields([("inner", Value.Object(a))]), Budget { }));
+    let vm = vmOf();
+    let next = source.replace("var note: ?int = null\n", "var note: ?int = null\n    var extra: int = 5\n")
+        .replace("pub class Box {\n    var item: ?int = null\n    var inner: Item\n}\n", "");
+    assertTrue((try! vm.reload(inst, "t.lyrs", next, Budget { })).applied);
+    assertTrue((try! inst.getField(a, "extra")) == Value.Int(5));
+    assertEq(call(inst, "label", [Value.Object(a)]), "ok a 1 7");
+    assertEq(read(inst, box, "inner"), "stale");
+    assertTrue(!(try! inst.setField(box, "item", Value.Int(1))));
+    try! inst.releaseObject(box);
+}

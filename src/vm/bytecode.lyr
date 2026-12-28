@@ -35,6 +35,9 @@ import lyric_script.vm.op { Instr, Op };
 /// The first bytes of every file: `LYSB`.
 let magic: int[] = [76, 89, 83, 66];
 
+// set in a shape's count of fields: a type a host may name
+let exportedBit: int = 0x40000000;
+
 /// Why a file is no bytecode this toolchain reads: the caller compiles the source anew.
 pub struct NotOurs :: [Error] {
     reason: string,
@@ -142,6 +145,7 @@ fn encode(module: Module, format: int, version: string, sourceHash: string): uin
             w.word(h.target);
             w.word(h.reg);
             w.word(h.rec);
+            w.word(h.kind);
         }
         w.text(f.file);
     }
@@ -205,16 +209,26 @@ fn encode(module: Module, format: int, version: string, sourceHash: string): uin
         w.text(t.kind);
         w.word(t.type + 1);
         w.texts(t.variants);
-        w.word(t.fields.length());
+        // the count's high bit marks a type a host may name: no byte for any other
+        w.word(t.fields.length() | (if (t.exported) exportedBit else 0));
+        if (t.exported) {
+            w.texts(t.ifaces);
+        }
         for (f in t.fields) {
             w.text(f.name);
             w.text(f.sig);
-            w.byte((if (f.isVar) 1 else 0) | (if (f.hasDefault) 2 else 0));
+            w.byte(
+                (if (f.isVar) 1 else 0) | (if (f.hasDefault) 2 else 0)
+                    | (if (f.isPrivate) 4 else 0)
+            );
             w.word(f.firstS + 1);
             w.word(f.countS);
             w.word(f.firstR + 1);
             w.word(f.countR);
             w.word(f.init + 1);
+            if (t.exported) {
+                writeBoundary(w, f.bound);
+            }
         }
     }
     // the `@Migrate` hooks (S9e)
@@ -534,6 +548,10 @@ fn writeBoundary(w: Writer, b: Boundary): void {
             writeBoundary(w, mb.key.value);
             writeBoundary(w, mb.value.value);
         }
+        .Object(name) => {
+            w.byte(12);
+            w.text(name);
+        }
     }
 }
 
@@ -574,6 +592,7 @@ fn readBoundary(r: Reader): Boundary throws NotOurs {
                 }
             )
         }
+        12 => Boundary.Object(try r.text()),
         _ => throw NotOurs { reason = "a type at the boundary that is none" },
     };
 }
@@ -760,8 +779,16 @@ fn decode(
             let target = try r.word();
             let reg = try r.word();
             let rec = try r.word();
+            let kind = try r.word();
             handlers.push(
-                Handler { start = start, end = end, target = target, reg = reg, rec = rec }
+                Handler {
+                    start = start,
+                    end = end,
+                    target = target,
+                    reg = reg,
+                    rec = rec,
+                    kind = kind,
+                }
             );
             k -= 1;
         }
@@ -895,8 +922,14 @@ fn decode(
         let tkind = try r.text();
         let ttype = try r.word() - 1;
         let vnames = try r.texts();
+        let counted = try r.word();
+        let exported = (counted & exportedBit) != 0;
+        var ifaces: string[] = [];
+        if (exported) {
+            ifaces = try r.texts();
+        }
         let fields = List<FieldDecl>.new();
-        var nf = try r.word();
+        var nf = counted & (exportedBit - 1);
         while (nf > 0) {
             let fname = try r.text();
             let fsig = try r.text();
@@ -906,6 +939,10 @@ fn decode(
             let firstR = try r.word() - 1;
             let countR = try r.word();
             let init = try r.word() - 1;
+            var bound = Boundary.Other;
+            if (exported) {
+                bound = try readBoundary(r);
+            }
             fields.push(
                 FieldDecl {
                     name = fname,
@@ -917,6 +954,8 @@ fn decode(
                     firstR = firstR,
                     countR = countR,
                     init = init,
+                    bound = bound,
+                    isPrivate = (flags & 4) != 0,
                 }
             );
             nf -= 1;
@@ -928,6 +967,8 @@ fn decode(
                 type = ttype,
                 fields = fields.toArray(),
                 variants = vnames,
+                exported = exported,
+                ifaces = ifaces,
             }
         );
         nshapes -= 1;

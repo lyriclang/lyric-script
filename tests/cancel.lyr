@@ -1,0 +1,200 @@
+// A host gives up a halted or waiting call: it unwinds through its `defer`s and `using`s, no
+// `catch` of the script takes it, and the instance stays.
+import std.collections { List };
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { vmOf };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    HostWait,
+    Instance,
+    InstanceMisuse,
+    InstancePhase,
+    Step,
+};
+import lyric_script.vm.value { Value };
+
+let base: string = "var log: string = \"\"\nfn read(): string = log\nfn note(s: string) {\n    log = log + s\n}\n"
+    + "fn bad() throws Exception {\n    throw Exception(\"bad\")\n}\n"
+    + "fn work(n: int) {\n    var k = 0\n    while (k < n) {\n        k += 1\n    }\n}\n"
+    + "fn forever() {\n    var k = 0\n    while (k >= 0) {\n        k = (k + 1) % 1000\n    }\n}\n";
+
+fn loaded(script: string): Instance {
+    var inst = try! vmOf().load("t.lyrs", base + script);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn shown(r: CallResult): string {
+    return match (r) {
+        .Ok(v) => match (v) {
+            .Str(s) => f"ok {s}",
+            _ => "ok",
+        },
+        .Panic(p) => f"{p.code}",
+        .Error(e) => f"error {e.typeName}",
+        .Suspended => "suspended",
+        .Aborted => "aborted",
+        .Exit(c) => f"exit {c}",
+        _ => "other",
+    };
+}
+
+fn logged(inst: Instance): string {
+    var i = inst;
+    return shown(try! i.call("read", [], Budget { }));
+}
+
+// calls `f` with little fuel, gives it up, and reads what it left
+fn givenUp(script: string): string {
+    var inst = loaded(script);
+    assertEq(shown(try! inst.call("f", [], Budget { fuel = 500 })), "suspended");
+    assertEq(shown(try! inst.cancel(Budget { fuel = 1000000 })), "ok");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+    return logged(inst);
+}
+
+@Test
+fn noCatchTakesAGivenUpCall(): void {
+    let caught = "fn f() {\n    while (true) {\n        try {\n            bad()\n        } catch (_) {\n"
+        + "        }\n    }\n}\n";
+    assertEq(givenUp(caught), "ok ");
+    let optional = "fn f() {\n    while (true) {\n        try? bad()\n    }\n}\n";
+    assertEq(givenUp(optional), "ok ");
+    let around = "fn f() {\n    try {\n        forever()\n    } catch (_) {\n        note(\"c\")\n    }\n    note(\"after\")\n}\n";
+    assertEq(givenUp(around), "ok ");
+}
+
+@Test
+fn defersAndUsingsRunInnermostFirst(): void {
+    let callees = "fn inner() {\n    defer {\n        note(\"i\")\n    }\n    forever()\n}\n"
+        + "fn f() {\n    defer {\n        note(\"o\")\n    }\n    try {\n        inner()\n    } catch (_) {\n        note(\"c\")\n    }\n}\n";
+    assertEq(givenUp(callees), "ok io");
+    let closed = "class R :: [Closeable] {\n    name: string\n    fn close() {\n        note(this.name)\n    }\n}\n"
+        + "fn f() {\n    using let a = R { name = \"a\" }\n    using let b = R { name = \"b\" }\n    forever()\n}\n";
+    assertEq(givenUp(closed), "ok ba");
+}
+
+@Test
+fn aCleanupUnderWayIsFinishedFirst(): void {
+    // on the normal way out
+    let normal = "fn tidy() {\n    defer {\n        work(1000)\n        note(\"d\")\n    }\n    note(\"s\")\n}\n"
+        + "fn f() {\n    tidy()\n    note(\"after\")\n}\n";
+    assertEq(givenUp(normal), "ok sd");
+    // on the way of a return
+    let returned = "fn tidy(): int {\n    defer {\n        work(1000)\n        note(\"d\")\n    }\n    return 1\n}\n"
+        + "fn f() {\n    let _ = tidy()\n    note(\"after\")\n}\n";
+    assertEq(givenUp(returned), "ok d");
+    // with an error on its way to a `catch`, which the script does not get
+    let thrown = "fn tidy() throws Exception {\n    defer {\n        work(1000)\n        note(\"d\")\n    }\n    bad()\n}\n"
+        + "fn f() {\n    try {\n        tidy()\n    } catch (_) {\n        note(\"c\")\n    }\n    note(\"after\")\n}\n";
+    assertEq(givenUp(thrown), "ok d");
+    // and one that throws on the normal way
+    let throwing = "fn tidy() throws Exception {\n    defer {\n        work(1000)\n        bad()\n    }\n}\n"
+        + "fn f() {\n    try {\n        tidy()\n    } catch (_) {\n        note(\"c\")\n    }\n    note(\"after\")\n}\n";
+    assertEq(givenUp(throwing), "ok ");
+}
+
+@Test
+fn aDeferThatNeverEndsIsLeftToAbort(): void {
+    for (script in [
+        "fn f() {\n    defer {\n        forever()\n    }\n    forever()\n}\n",
+        "fn f() {\n    defer {\n        forever()\n    }\n}\n",
+    ]) {
+        var inst = loaded(script);
+        assertEq(shown(try! inst.call("f", [], Budget { fuel = 500 })), "suspended");
+        assertEq(shown(try! inst.cancel(Budget { fuel = 500 })), "suspended");
+        assertEq(shown(try! inst.cancel(Budget { fuel = 500 })), "suspended");
+        // going on does not bring the call back to life
+        assertEq(shown(try! inst.resume(Budget { fuel = 500 })), "suspended");
+        assertEq(shown(try! inst.abort()), "aborted");
+    }
+}
+
+@Test
+fn whatADeferThrowsIsDroppedAndItsOwnCatchWorks(): void {
+    let script = "fn f() {\n    defer {\n        note(\"o\")\n    }\n    defer {\n        bad()\n    }\n    defer {\n        try {\n            bad()\n        } catch (_) {\n            note(\"k\")\n        }\n    }\n    forever()\n}\n";
+    assertEq(givenUp(script), "ok ko");
+}
+
+@Test
+fn aPanicOrAnExitInADeferIsTheResult(): void {
+    var inst = loaded("fn f() {\n    defer {\n        let a = [1]\n        work(a[3])\n    }\n    forever()\n}\n");
+    assertEq(shown(try! inst.call("f", [], Budget { fuel = 500 })), "suspended");
+    assertEq(shown(try! inst.cancel(Budget { })), "LYS-RT0003");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+}
+
+@Test
+fn aWaitInADeferThrowsCancelled(): void {
+    let script = "fn f() {\n    defer {\n        try {\n            sleep(Duration.ofSecs(3600))\n        } catch (e: Cancelled) {\n            note(\"w\")\n        }\n    }\n    forever()\n}\n";
+    assertEq(givenUp(script), "ok w");
+}
+
+@Test
+fn aCoroutinesPullIsUnwound(): void {
+    let script = "fn gen(): Coroutine<int> {\n    defer {\n        note(\"g\")\n    }\n    try {\n        forever()\n    } catch (_) {\n        note(\"c\")\n    }\n    yield 1\n}\n"
+        + "fn f() {\n    defer {\n        note(\"f\")\n    }\n    let c = gen()\n    let _ = c.next()\n    note(\"after\")\n}\n";
+    assertEq(givenUp(script), "ok gf");
+}
+
+@Test
+fn aTaskScopeCancelsItsTasks(): void {
+    let waiting = "fn f() {\n    defer {\n        note(\"f\")\n    }\n    using let scope = TaskScope.new()\n    scope.spawn {\n        defer {\n            note(\"t\")\n        }\n        sleep(Duration.ofSecs(3600))\n    }\n    yieldNow()\n    forever()\n}\n";
+    assertEq(givenUp(waiting), "ok tf");
+    // halted while the scope's close waits
+    let closing = "fn f() {\n    defer {\n        note(\"f\")\n    }\n    using let scope = TaskScope.new()\n    scope.spawn {\n        defer {\n            note(\"t\")\n        }\n        while (true) {\n            yieldNow()\n        }\n    }\n}\n";
+    assertEq(givenUp(closing), "ok tf");
+}
+
+@Test
+fn aStartedCallThatWaitsIsTakenOutOfItsWait(): void {
+    for (wait in [
+        "sleep(Duration.ofSecs(3600))",
+        "let c = Channel<int>.new(1)\n    let t = spawn {\n        sleep(Duration.ofSecs(3600))\n        c.send(1)\n    }\n    let _ = c.recv()",
+        "let t = spawn {\n        sleep(Duration.ofSecs(3600))\n    }\n    t.await()",
+    ]) {
+        var inst = loaded("fn f() {\n    defer {\n        note(\"d\")\n    }\n    " + wait + "\n    note(\"after\")\n}\n");
+        match (try! inst.start("f", [], Budget { })) {
+            .Waiting => { }
+            .Done(r) => assertEq(shown(r), "waiting"),
+        }
+        assertEq(shown(try! inst.cancel(Budget { })), "ok");
+        assertEq(logged(inst), "ok d");
+    }
+}
+
+@Test
+fn onlyAHaltedOrWaitingCallIsGivenUp(): void {
+    var inst = loaded("fn f() {\n}\n");
+    var refused = false;
+    try {
+        let _ = inst.cancel(Budget { });
+    } catch (_: InstanceMisuse) {
+        refused = true;
+    }
+    assertTrue(refused);
+}
+
+@Test
+fn theHostsAnswerToAGivenUpCallIsNotWanted(): void {
+    var waits = List<HostWait>.new();
+    let vm = vmOf();
+    try! vm.host("h", "fn next(): int\n");
+    try! vm.implement(
+        "h",
+        "next",
+        (caller, args) => {
+            waits.push(try! caller.park());
+            Value.Void
+        }
+    );
+    var inst = try! vm.load("t.lyrs", "import host.h { next }\nfn f() {\n    let _ = next()\n}\n");
+    try! inst.init(Budget { });
+    match (try! inst.start("f", [], Budget { })) {
+        .Waiting => { }
+        .Done(r) => assertEq(shown(r), "waiting"),
+    }
+    assertEq(shown(try! inst.cancel(Budget { })), "ok");
+    assertTrue(!(try! inst.answer(waits[0], Value.Int(1))));
+}

@@ -44,6 +44,9 @@ import lyric_script.vm.module {
     MapDesc,
     Function,
     Handler,
+    handlerCatch,
+    handlerDefer,
+    handlerShield,
     HostDecl,
     HostStruct,
     MigrateDecl,
@@ -505,12 +508,20 @@ fn fieldDecls(
     at: Loc[],
     defaults: FieldInfo[],
     inits: Map<string, int>,
-    owner: string
+    owner: string,
+    // the type, where the host may make objects of it
+    mine: ?TypeInfo
 ): FieldDecl[] {
     let out = List<FieldDecl>.new();
     var k = 0;
     for (f in fields) {
         let (ns, nr) = slotsOf(f.ty, p.types);
+        var bound = Boundary.Other;
+        var hidden = false;
+        if (let t = mine) {
+            bound = boundaryOf(p, f.ty);
+            hidden = t.hidden.contains(f.name) || t.internalNames.contains(f.name);
+        }
         out.push(
             FieldDecl {
                 name = f.name,
@@ -522,6 +533,8 @@ fn fieldDecls(
                 firstR = at[k].r,
                 countR = nr,
                 init = inits.get(f"{owner}:{k}") ?? -1,
+                bound = bound,
+                isPrivate = hidden,
             }
         );
         k += 1;
@@ -589,6 +602,13 @@ fn shapesOf(p: Program, layout: Placement): TypeShape[] {
             && p.ownMods.contains(base.mod)
             && !mentionsParam(Ty.Named(i), p.types)) {
             let name = sigOf(Ty.Named(i), p, []);
+            let mine = if (mayBeHeld(t, i)) t else null;
+            let ifaces = List<string>.new();
+            if (mine != null && t.kind == .Class) {
+                for (x in t.ifaces) {
+                    ifaces.push(sigOf(Ty.Named(x), p, []));
+                }
+            }
             if (t.kind == .Enum) {
                 out.push(
                     TypeShape {
@@ -615,7 +635,8 @@ fn shapesOf(p: Program, layout: Placement): TypeShape[] {
                                     layout.variantLoc[i][k],
                                     declaredFields,
                                     inits,
-                                    f"{i}.{k}"
+                                    f"{i}.{k}",
+                                    null
                                 ),
                             }
                         );
@@ -634,8 +655,11 @@ fn shapesOf(p: Program, layout: Placement): TypeShape[] {
                             layout.fieldLoc[i],
                             base.fields,
                             inits,
-                            f"{i}"
+                            f"{i}",
+                            mine
                         ),
+                        exported = mine != null,
+                        ifaces = ifaces.toArray(),
                     }
                 );
             }
@@ -667,7 +691,7 @@ fn mapsOf(p: Program, layout: Placement): MapDesc[] {
 // whether a type at the boundary holds no type that does not cross
 fn crosses(b: Boundary): bool {
     return match (b) {
-        .Other => false,
+        .Other | .Object(_) => false,
         .List(e) => crosses(e.value),
         .Map(mb) => crosses(mb.key.value) && crosses(mb.value.value),
         _ => true,
@@ -714,7 +738,9 @@ fn hostStructsOf(p: Program, layout: Placement): HostStruct[] {
     var i = 0;
     while (i < p.types.length()) {
         let t = p.types[i];
-        if (t.host != "" && t.kind == .Struct) {
+        // a struct of the entry that crosses as a copy is one as a struct of the host is
+        let mine = mayBeHeld(t, i) && t.kind == .Struct && crossesAsCopy(p, Ty.Named(i), []);
+        if ((t.host != "" && t.kind == .Struct) || mine) {
             let names = List<string>.new();
             let bounds = List<Boundary>.new();
             for (f in t.fields) {
@@ -723,8 +749,8 @@ fn hostStructsOf(p: Program, layout: Placement): HostStruct[] {
             }
             out.push(
                 HostStruct {
-                    name = f"{t.host}.{t.name}",
-                    desc = layout.typeDescOf[i],
+                    name = if (mine) sigOf(Ty.Named(i), p, []) else f"{t.host}.{t.name}",
+                    desc = if (mine) layout.moduleType[i] else layout.typeDescOf[i],
                     fields = names.toArray(),
                     bounds = bounds.toArray(),
                 }
@@ -751,6 +777,44 @@ fn boundaryOf(p: Program, t: Ty): Boundary {
     };
 }
 
+// a public, non-generic struct or class of the entry's top level
+fn mayBeHeld(t: TypeInfo, i: int): bool {
+    return t.exported && (t.kind == .Class || t.kind == .Struct) && t.typeParams.length() == 0
+        && t.template < 0 && !t.vmHeld;
+}
+
+// whether a value of `t` can cross as a copy, whole: for a struct of the entry, each field is
+// `pub` and crosses, and it holds no object; `seen` breaks a struct's way back to itself
+fn crossesAsCopy(p: Program, t: Ty, seen: Set<int>): bool {
+    return match (t) {
+        .Int | .Float | .Bool | .Char | .Str => true,
+        .List(e) => crossesAsCopy(p, e.value, seen),
+        .Named(i) => {
+            let n = p.types[i];
+            if (p.map >= 0 && n.template == p.map && n.args.length() == 2) {
+                return crossesAsCopy(p, n.args[0], seen) && crossesAsCopy(p, n.args[1], seen);
+            }
+            if (n.host != "") {
+                return true;
+            }
+            if (!mayBeHeld(n, i) || n.kind != .Struct) {
+                return false;
+            }
+            if (seen.contains(i)) {
+                return true;
+            }
+            seen.insert(i);
+            var ok = true;
+            for (f in n.fields) {
+                ok = ok && !n.hidden.contains(f.name) && !n.internalNames.contains(f.name)
+                    && crossesAsCopy(p, f.ty, seen);
+            }
+            ok
+        }
+        _ => false,
+    };
+}
+
 // the type `i` of the program at the boundary: a map (S8g2), a struct or a handle of the host
 fn namedBoundaryOf(p: Program, i: int): Boundary {
     let t = p.types[i];
@@ -758,6 +822,18 @@ fn namedBoundaryOf(p: Program, i: int): Boundary {
         return mapBoundaryOf(p, t.args[0], t.args[1]);
     }
     if (t.host == "") {
+        if (mayBeHeld(t, i)) {
+            if (t.kind == .Class) {
+                return Boundary.Object(sigOf(Ty.Named(i), p, []));
+            }
+            if (crossesAsCopy(p, Ty.Named(i), [])) {
+                return Boundary.Struct(sigOf(Ty.Named(i), p, []));
+            }
+        }
+        if (t.kind == .Interface && t.typeParams.length() == 0 && t.template < 0
+            && t.mod >= 0 && p.ownMods.contains(t.mod)) {
+            return Boundary.Object(sigOf(Ty.Named(i), p, []));
+        }
         return Boundary.Other;
     }
     let name = f"{t.host}.{t.name}";
@@ -1949,7 +2025,7 @@ class FnGen {
                 this.finallies.pop();
                 fg.segments.push(fg.openAt);
                 fg.segments.push(this.here());
-                this.stmts(d);
+                this.cleanup(d);
                 let toEnd = this.emit(Op.Jump, 0, 0, 0);
                 let target = this.here();
                 var k = 0;
@@ -1962,6 +2038,7 @@ class FnGen {
                                 target = target,
                                 reg = this.localLoc[c1].r,
                                 rec = this.localLoc[r1].r,
+                                kind = handlerDefer,
                             }
                         );
                     }
@@ -1979,12 +2056,16 @@ class FnGen {
                             target = this.here(),
                             reg = this.localLoc[c2].r,
                             rec = this.localLoc[r2].r,
+                            kind = handlerCatch,
                         }
                     );
                 }
                 this.line = line;
                 this.emit(Op.Suppress, this.localLoc[r1].r, this.localLoc[c2].r, 0);
                 this.patch(toOn, this.here());
+                // a give-up that waited for the defer takes hold behind it, on either way
+                this.shield(d0, this.here());
+                this.emit(Op.Poll, 0, 0, 0);
                 this.emit(Op.Rethrow, this.localLoc[c1].r, this.localLoc[r1].r, 0);
                 this.patch(toEnd, this.here());
             }
@@ -2037,6 +2118,30 @@ class FnGen {
         this.release(m);
     }
 
+    /// A defer's copy on a way out that no error takes: a give-up of the call lets it run, and
+    /// takes hold behind it.
+    mut fn cleanup(body: TStmt[]): void {
+        let from = this.here();
+        this.stmts(body);
+        this.shield(from, this.here());
+        this.emit(Op.Poll, 0, 0, 0);
+    }
+
+    mut fn shield(from: int, to: int): void {
+        if (to > from) {
+            this.handlers.push(
+                Handler {
+                    start = from,
+                    end = to,
+                    target = from,
+                    reg = 0,
+                    rec = 0,
+                    kind = handlerShield,
+                }
+            );
+        }
+    }
+
     /// An exit through the defers' regions from `depth` on: each closed here, and its defer's
     /// copy run outside it, innermost first.
     mut fn leaveFinallies(depth: int): void {
@@ -2045,7 +2150,7 @@ class FnGen {
             let fg = this.finallies[k];
             fg.segments.push(fg.openAt);
             fg.segments.push(this.here());
-            this.stmts(fg.body);
+            this.cleanup(fg.body);
             k -= 1;
         }
     }
@@ -2540,10 +2645,13 @@ class FnGen {
                 this.nextS += 1;
                 this.nextR += 2;
                 this.need(this.nextS, this.nextR);
+                let from = this.here();
                 this.emit(Op.ScopeClose, bs, br, scope.r);
                 let ok = this.emit(Op.JumpIfNot, bs, 0, 0);
                 this.emit(Op.Rethrow, br, br + 1, 0);
                 this.patch(ok, this.here());
+                this.shield(from, this.here());
+                this.emit(Op.Poll, 0, 0, 0);
             }
             .ScopeCancel(x) => {
                 let scope = this.any(x.value);
@@ -2708,11 +2816,14 @@ class FnGen {
                 this.nextS += 1;
                 this.nextR += 2;
                 this.need(this.nextS, this.nextR);
+                let from = this.here();
                 this.emit(Op.MoveR, br, cancel.r, 0);
                 this.emit(Op.CoClose, bs, br, co.r);
                 let ok = this.emit(Op.JumpIfNot, bs, 0, 0);
                 this.emit(Op.Rethrow, br, br + 1, 0);
                 this.patch(ok, this.here());
+                this.shield(from, this.here());
+                this.emit(Op.Poll, 0, 0, 0);
             }
             // a static member through a descriptor: the descriptor first, the arguments after
             // it, the result where the callee's frame begins (S3i)

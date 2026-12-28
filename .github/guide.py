@@ -21,7 +21,7 @@ The pieces are fenced blocks; the first word of the info string says what a bloc
     c from=P#NAME       `[/guide: NAME]`, the common indentation taken off.
 
 The files of a chapter share one folder, made new and removed afterwards, with its own bytecode
-cache and trust list.
+cache and trust list. Where a run writes that folder's path, the chapter writes `<dir>`.
 """
 import json
 import os
@@ -134,9 +134,14 @@ class Chapter:
             stderr=subprocess.STDOUT if merge else subprocess.PIPE,
             timeout=120,
         )
-        said = done.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
-        errors = "" if merge else done.stderr.decode("utf-8", "replace").replace("\r\n", "\n")
+        said = self.text(done.stdout)
+        errors = "" if merge else self.text(done.stderr)
         return done.returncode, said, errors
+
+    def text(self, bytes_of_output):
+        """What a run wrote, with the chapter's folder written `<dir>`: it differs on every machine."""
+        said = bytes_of_output.decode("utf-8", "replace").replace("\r\n", "\n")
+        return said.replace(self.folder.resolve().as_posix(), "<dir>")
 
     def same(self, block, what, wanted, got):
         if wanted.rstrip("\n") != got.rstrip("\n"):

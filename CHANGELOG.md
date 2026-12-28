@@ -149,6 +149,21 @@ From 1.0.0 on every release has an archive for Linux (x64, arm64), Windows (x64)
   `--watch`), `0015` (an instance that takes no reload now).
 - The example hosts in `examples/hosts` reload a mod and keep its counter.
 
+### The rest of the standard library (milestone S10)
+
+- **Data**: `std.toml`, and `std.codec` for typed data: a type that lists `Codable` (or `Encode`, `Decode`) is read and
+  written by `json.decode<T>`, `json.encode`, `toml.decode<T>` and `toml.encode`; `@Codec` renames or leaves out a field, and one
+  the data lacks takes its default.
+- **Bytes**: `std.encoding` (Base64, hex, UTF-16), `std.hash`, `std.compress` (gzip, zlib, deflate), `std.crypto` (SHA-2, SHA-1, MD5,
+  HMAC) and `std.crypto.system` for random bytes.
+- **Network**: `std.net` (TCP, UDP, addresses) and `std.net.http`, a client and a server for HTTP/1.1; `std.uri`. They need the right
+  `net`, which takes scopes: `--allow net=example.org:80`. There is no `https` yet.
+- **Terminal**: `std.term` with size, styles, keys, mouse and paste. However a run ends, the terminal is put back.
+- **Reflection**: data attributes on declarations (`@Route("/x")`), and `std.reflect`, which reads a program's own types, functions and
+  attributes. `e.name()` on every enum, `E.variants()` and `E.fromName(s)` where the variants hold nothing.
+- No script's text ends the process that compiles it: code nested too deep is an error at its place (`LYS-PAR0045`).
+- Lyric-Script is built with Lyric 5.1.1.
+
 ### Tools (milestone S11)
 
 - `lyric-script test` runs the `@Test` functions of a package's `src/` and `tests/`, or of the files and folders

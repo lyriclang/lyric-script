@@ -707,5 +707,27 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P74 | **Some long programs compile slowly** (S10i, debug build): 3000 `defer`s in one function 44 s, a chain of 2000 interfaces 337 s, frontmatter nested 200,000 deep more than 100 s. No crash, and no program anyone writes; but a host that compiles text of strangers has no bound on the time. Either the walks become linear, or a load gets a budget of its own. | S10i |
 | P75 | **(closed, S10l: an option of the load)** **A C host cannot give its terminal** (S10h): `load` of the C ABI has no option for it, so `TermSession.enter()` is `Unsupported` there. An option in the load's options struct, when a host asks for it. | S10h |
 | P72 | **(closed, S10b2)** **A generic member of an interface does nothing when called through a constraint** (found in S10b): `fn use<D :: [Maker]>(d: D): string = d.make(5)` with `fn make<T>(x: T): string` never ran the body and gave what the register held; a default body's `this.make(x)` too. Calls on the concrete type and static members were right. Older than S10. **Cause:** the call dropped the member's type arguments and ran the conformer's generic template, whose body only a copy resolves; no table slot was empty. **Fixed:** the call is the copy of the conformer's member at those arguments; an interface with a generic member is generic over `Self`; its table slot holds nothing and the compiler refuses a call left to one; growing copies are `LYS-SEM0197`. Spec 05 rule 10, 9 cases. Found beside it and fixed: a lambda over a list of a type parameter that is not the first read the wrong element type, or hung the compiler. | S10b |
+| P76 | **A library's enum cannot grow** (S14a, from P36): a `match` that names every variant is complete without a `_`, so a kind added in 1.1 would stop scripts that were right in 1.0. More than a dozen enums of `std` now are of that sort (kinds of errors, keys, events, signals). `@NonExhaustive` as in Lyric 5 comes **before 1.0**, for `std`, for packages and for the host's side of the embedding API. | S14a |
+| P77 | **Nothing says what 1.0 promises** (S14a): which changes a 1.x may make. Written in "What 1.0 fixes" below, a chapter of the spec with the slice that builds P76. | S14a |
+
+## What 1.0 fixes (S14a, 2026-12-28, by recommendation)
+
+Every open point was read for one question: would settling it after 1.0 break a program that ran?
+
+**Before 1.0:** P31, P46, P48, P58 (the release build, S10k); P76 and P77 (S14a). P71 is internal and takes S10k's number.
+
+**Fixed as it is**, since another answer later would break programs: P2, P3, P10 and P13 (how a line is read), P14 (an interface member that writes no
+`throws` throws what its implementations throw), P17 (tasks, channels and time in the prelude), P24, P27, P30, P32, P35, P39, P40 (`os.envs()` is a list of
+pairs), P68 (a constant of a generic type is one per type and read as `Grid.size`; `Grid<int>.size` could be added).
+
+**1.x, since it only adds** (what is refused today becomes allowed, or a message or a time gets better): P5, P6, P7, P8, P15, P29, P37, P38, P41, P42, P43
+(the attributes left), P44, P57, P59, P63, P64, P66, P67, P73, P74. P11 meets development builds only; P12 and P47 are internal; P1 is Lyric 5's; P16's form
+is not promised.
+
+**The promise.** A program that compiles without an error and runs under 1.0 does so under every 1.x, with the same result, except where it rests on a
+fault that is fixed. A 1.x may add names to `std` and to the prelude (a script's own name hides the prelude's), members to `std`'s
+types, variants to an enum marked `@NonExhaustive`, fields to the JSON output, options to the commands, warnings and hints. Not promised: the wording of messages (the codes
+are), the form of a backtrace, the style `fmt` writes, the bytecode (a file of another version is refused and compiled again), the order in which tasks interleave,
+fuel per operation. For a host: the API in Lyric 5 and the C ABI (`abiLevel`) keep what they have and only gain.
 | P51 | **(closed, SC0f)** **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **Decided (2026-12-15, the maintainer): Script follows `v5.0.0`**, but a list keeps `indexOf` (its `find` takes a predicate). Slices SC0a–SC0f in plan 14. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |

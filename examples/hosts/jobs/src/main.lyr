@@ -1,0 +1,135 @@
+//! A host of Lyric 5's that runs small jobs written in script. It builds their objects with
+//! fields, starts them, answers where a job waits for the host, gives up a job that used its
+//! budget, and reloads the script while keeping the objects. Spec chapter 13 rules 13–16.
+import std.collections { List, Map };
+import std.io { println };
+import lyric_script.embed { Vm, vmOf };
+import lyric_script.vm.interp { Budget, CallResult, HostWait, Instance, Step };
+import lyric_script.vm.value { ObjectRef, Value };
+
+/// The questions jobs asked and nobody answered yet.
+class Desk {
+    var open: List<(HostWait, string)> = List<(HostWait, string)>.new(),
+}
+
+let desk: Desk = Desk { };
+
+let first: string = """
+import host.desk { ask }
+
+var log: string = ""
+
+pub fn history(): string = log
+
+pub class Job {
+    name: string
+    var steps: int = 0
+    var done: bool = false
+}
+
+// asks the host and waits for its answer
+pub fn greet(job: Job) {
+    let who = ask(job.name)
+    job.steps += 1
+    job.done = true
+    log = log + f"greeted {who};"
+}
+
+// never ends
+pub fn grind(job: Job) {
+    defer {
+        log = log + f"put down {job.name};"
+    }
+    while (true) {
+        job.steps = (job.steps + 1) % 1000
+    }
+}
+
+pub fn report(job: Job): string = f"{job.name}: done={job.done}"
+""";
+
+// the second version: a job has a field more, and reports it
+let second: string = first.replace(
+    "var done: bool = false",
+    "var done: bool = false\n    var retries: int = 3"
+).replace(
+    "done={job.done}",
+    "done={job.done} retries={job.retries}"
+);
+
+fn shown(r: CallResult): string {
+    return match (r) {
+        .Ok(.Str(s)) => s,
+        .Ok(_) => "done",
+        .Suspended => "halted by its budget",
+        .Panic(p) => f"panic {p.code}: {p.message}",
+        _ => "something else",
+    };
+}
+
+fn job(inst: Instance, name: string): ObjectRef {
+    let fields = Map<string, Value>.new();
+    fields["name"] = Value.Str(name);
+    match (try! inst.create("Job", fields, Budget { })) {
+        .Ok(.Object(o)) => {
+            return o;
+        }
+        _ => { }
+    }
+    panic("the job was not made");
+}
+
+fn report(inst: Instance, o: ObjectRef): void {
+    println(shown(try! inst.call("report", [Value.Object(o)], Budget { })));
+}
+
+fn main(): void {
+    let vm = vmOf();
+    try! vm.host("desk", "fn ask(about: string): string\n");
+    try! vm.implement(
+        "desk",
+        "ask",
+        (caller, args) => {
+            match (args[0]) {
+                .Str(about) => desk.open.push((try! caller.park(), about)),
+                _ => { }
+            }
+            Value.Void
+        }
+    );
+    var inst = try! vm.load("jobs.lyrs", first);
+    try! inst.init(Budget { });
+
+    let hello = job(inst, "hello");
+    let endless = job(inst, "endless");
+
+    // a job that waits for the host: started, answered, stepped to its end
+    match (try! inst.start("greet", [Value.Object(hello)], Budget { })) {
+        .Waiting => println("greet waits for the desk"),
+        .Done(r) => println(shown(r)),
+    }
+    while (desk.open.length() > 0) {
+        let (wait, about) = desk.open.removeAt(0);
+        try! inst.answer(wait, Value.Str(f"world, about {about}"));
+    }
+    match (try! inst.step()) {
+        .Waiting => println("still waiting"),
+        .Done(r) => println(f"greet: {shown(r)}"),
+    }
+
+    // a job that used its budget: given up, what it cleans up runs, the instance stays
+    println(
+        f"grind: {shown(try! inst.call("grind", [Value.Object(endless)], Budget { fuel = 1000 }))}"
+    );
+    println(f"at: {inst.haltedAt().length() > 0}");
+    println(f"cancel: {shown(try! inst.cancel(Budget { fuel = 1000 }))}");
+    println(shown(try! inst.call("history", [], Budget { })));
+
+    // a new version of the script: the objects the host holds come along
+    let reloaded = try! vm.reload(inst, "jobs.lyrs", second, Budget { });
+    println(f"reload applied: {reloaded.applied}");
+    report(inst, hello);
+    report(inst, endless);
+    try! inst.releaseObject(hello);
+    try! inst.releaseObject(endless);
+}

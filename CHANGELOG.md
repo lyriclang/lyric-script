@@ -92,7 +92,17 @@ Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it 
 - Modules of the host, `import host.game`: functions, handles, structs, errors, maps and callbacks, with
   `@Requires("right")` on what asks for a right. `@ScriptApi` makes one from a Lyric 5 struct.
 - A seed fixes the hashes of an instance; instances run in parallel on several threads.
-- The C library `liblyric_script`. Example hosts are in `examples/hosts/c` and `examples/hosts/lyric5`.
+- The C library `liblyric_script`. Example hosts are in `examples/hosts/c`, `examples/hosts/lyric5` and
+  `examples/hosts/jobs`.
+- A call into a script is cheap, and the host reads what it used and where its budget halted it
+  (`Instance.spent()`, `haltedAt()`).
+- A halted or waiting call can be given up without losing the instance: `Instance.cancel(budget)` runs its
+  `defer`s and `using`s, and no `catch` takes it.
+- A function of the host may answer later (`Caller.park()`, `Instance.answer` and `fail`), and a kept callback
+  can be started like a function (`startInvoke`).
+- A host makes objects of a public class or struct (`Instance.create`), holds a class's by reference, reads and
+  writes their `pub` fields, passes them to functions and keeps them across a reload. The C library has none of
+  these four yet.
 
 **Processes**
 

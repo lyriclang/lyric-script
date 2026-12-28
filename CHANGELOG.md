@@ -103,6 +103,9 @@ Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it 
 - A host makes objects of a public class or struct (`Instance.create`), holds a class's by reference, reads and
   writes their `pub` fields, passes them to functions and keeps them across a reload. The C library has none of
   these four yet.
+- An object a function gave as an interface goes back in wherever that interface is taken, a private class's too.
+- After an `init` or a reload whose top level did not run to its end, the instance takes no call until a reload
+  runs one to its end; that reload carries only the `var`s that had been set.
 
 **Processes**
 

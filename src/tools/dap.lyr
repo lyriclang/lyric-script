@@ -1,0 +1,1126 @@
+//! A session of the Debug Adapter Protocol (S12b): the requests of an editor against one script and
+//! its debugger (`vm.debug`), and the responses and events that answer. It knows no process and no
+//! socket — `dapproc.lyr` has those —, and the script runs in slices (`advance`), between which the
+//! next request is taken.
+import std.collections { List, Map };
+import std.core { StringBuilder };
+import std.fs { absolute, readText };
+import std.io { IoError };
+import std.json { JsonValue };
+import std.os { Platform, platform };
+import std.path { isAbsolute };
+import std.time { Duration };
+import lyric_script.compiler.checker { EntryForm };
+import lyric_script.compiler.mainform { commandLineEntry };
+import lyric_script.compiler.render { SourceLines, renderText };
+import lyric_script.embed { compileLoaded };
+import lyric_script.loader { LoadOptions, Loaded, loadProgram };
+import lyric_script.report { reportOf };
+import lyric_script.rights { allowed, askedBy, classesOf, commandLineHolds, decide };
+import lyric_script.tools.dapwire {
+    boolAt,
+    flag,
+    intAt,
+    list,
+    member,
+    number,
+    object,
+    jsonText,
+    textAt,
+};
+import lyric_script.trust { canonicalPath, classesFor, load, normal };
+import lyric_script.vm.debug { Debugger, Frame, Variable };
+import lyric_script.vm.debugstate { Go };
+import lyric_script.vm.interp {
+    Budget,
+    Halt,
+    Instance,
+    InstanceMisuse,
+    InstancePhase,
+    Outcome,
+    commandLineNetScopes,
+    commandLineScopes,
+    execute,
+    instanceOf,
+};
+import lyric_script.vm.module { Module };
+
+/// How long a slice of the script lasts before the session takes what the editor asks, in
+/// milliseconds.
+let dapSliceMillis: int = 50;
+
+// how long `terminate` lets the script's defers run
+let cleanupMillis: int = 2000;
+
+// a list this long is given to the editor in windows
+let longList: int = 100;
+
+// the one thread the protocol knows
+let mainThread: int = 1;
+
+/// What a request is refused with.
+struct Refused :: [Error] {
+    reason: string,
+
+    pub fn message(): string {
+        return this.reason;
+    }
+}
+
+/// The fields of `launch`.
+struct Launch {
+    program: string,
+    args: string[],
+    cwd: ?string,
+    env: (string, string)[],
+    allow: string[],
+    all: bool,
+    stopOnEntry: bool,
+    noDebug: bool,
+}
+
+/// The fields of a `launch` request's arguments; `Refused` for one of the wrong kind.
+fn launchOf(args: JsonValue): Launch throws Refused {
+    let program = textAt(args, "program");
+    if (program == null || program.isEmpty()) {
+        throw Refused { reason = "launch needs 'program', the script's path" };
+    }
+    let words = try textsAt(args, "args");
+    let grants = List<string>.new();
+    for (entry in try textsAt(args, "allow")) {
+        let named = allowed(entry);
+        if (named == null) {
+            throw Refused {
+                reason = f"launch: '{entry}' in 'allow' names no rights: file, net, process, os, native, clock; a scope follows file= or net=, of net HOST or HOST:PORT",
+            };
+        }
+        for (g in named) {
+            grants.push(g);
+        }
+    }
+    var cwd: ?string = null;
+    let folder = member(args, "cwd");
+    if (!folder.isNull()) {
+        cwd = folder.asString();
+        if (cwd == null) {
+            throw Refused { reason = "launch: 'cwd' is a text" };
+        }
+    }
+    let env = List<(string, string)>.new();
+    let variables = member(args, "env");
+    if (!variables.isNull()) {
+        let members = variables.asObject();
+        if (members == null) {
+            throw Refused { reason = "launch: 'env' is an object of texts" };
+        }
+        for ((name, value) in members) {
+            let given = value.asString();
+            if (given == null || name.isEmpty() || name.contains("=")) {
+                throw Refused {
+                    reason = f"launch: 'env' is an object of texts, not so at '{name}'",
+                };
+            }
+            env.push((name, given));
+        }
+    }
+    return Launch {
+        program = program,
+        args = words,
+        cwd = cwd,
+        env = env.toArray(),
+        allow = grants.toArray(),
+        all = try truthAt(args, "allowAll"),
+        stopOnEntry = try truthAt(args, "stopOnEntry"),
+        noDebug = try truthAt(args, "noDebug"),
+    };
+}
+
+fn truthAt(args: JsonValue, name: string): bool throws Refused {
+    let value = member(args, name);
+    if (value.isNull()) {
+        return false;
+    }
+    let b = value.asBool();
+    if (b == null) {
+        throw Refused { reason = f"launch: '{name}' is true or false" };
+    }
+    return b;
+}
+
+fn textsAt(args: JsonValue, name: string): string[] throws Refused {
+    let value = member(args, name);
+    if (value.isNull()) {
+        return [];
+    }
+    let items = value.asArray();
+    let fault = Refused { reason = f"launch: '{name}' is a list of texts" };
+    if (items == null) {
+        throw fault;
+    }
+    let out = List<string>.new();
+    for (item in items) {
+        let s = item.asString();
+        if (s == null) {
+            throw fault;
+        }
+        out.push(s);
+    }
+    return out.toArray();
+}
+
+/// Where the script stands.
+enum Phase :: [Equatable] {
+    Empty,
+    Loaded,
+    Running,
+    Stopped,
+    Ended,
+    Gone,
+}
+
+// what a frame id or a variables reference stands for
+enum Handle {
+    Frame(int),
+    Locals(int),
+    Globals,
+    Value(int),
+}
+
+/// One editor's session: `request` takes its requests, `advance` runs the script a slice, `take`
+/// gives what there is to send.
+class Session {
+    var phase: Phase = Phase.Empty,
+    // the bases of the editor's lines and columns
+    var linesFrom1: bool = true,
+    var columnsFrom1: bool = true,
+    out: List<JsonValue> = List<JsonValue>.new(),
+    // the events a response goes before
+    after: List<JsonValue> = List<JsonValue>.new(),
+    var sent: int = 0,
+    var module: ?Module = null,
+    // the files of the modules by the names frames and breakpoints have for them; `<…>` for the
+    // standard library's
+    files: Map<string, string> = Map<string, string>.new(),
+    var inst: ?Instance = null,
+    var debugger: ?Debugger = null,
+    var launch: ?Launch = null,
+    // the program's path, absolute
+    var path: string = "",
+    var begun: bool = false,
+    var entryPending: bool = false,
+    var go: ?Go = null,
+    // the files that have breakpoints
+    breakFiles: List<string> = List<string>.new(),
+    // the frame ids and variables references of the stop that stands
+    handles: Map<int, Handle> = Map<int, Handle>.new(),
+    var lastHandle: int = 0,
+
+    /// Whether the script has work to do: `advance` runs it.
+    fn running(): bool {
+        return this.phase == Phase.Running;
+    }
+
+    /// Whether the editor said goodbye.
+    fn gone(): bool {
+        return this.phase == Phase.Gone;
+    }
+
+    /// The messages to send, in their order; they are taken away.
+    mut fn take(): JsonValue[] {
+        let all = this.out.toArray();
+        this.out.clear();
+        return all;
+    }
+
+    /// Answers a message of the editor; anything that is no request is left.
+    mut fn request(message: JsonValue): void {
+        if ((textAt(message, "type") ?? "") != "request") {
+            return;
+        }
+        let command = textAt(message, "command") ?? "";
+        let seq = intAt(message, "seq") ?? 0;
+        let args = member(message, "arguments");
+        try {
+            let body = this.answer(command, args);
+            this.respond(seq, command, true, body, null);
+        } catch (e: Refused) {
+            this.respond(seq, command, false, JsonValue.Null, e.reason);
+        } catch (e: InstanceMisuse) {
+            this.respond(seq, command, false, JsonValue.Null, e.message());
+        }
+        for (event in this.after) {
+            this.out.push(event);
+        }
+        this.after.clear();
+    }
+
+    /// Runs the script for one slice where it runs; what came of it is in the messages.
+    mut fn advance(): void {
+        if (this.phase != Phase.Running) {
+            return;
+        }
+        let budget = Budget { deadline = Duration.ofMillis(dapSliceMillis) };
+        if (!this.begun) {
+            this.begin(budget);
+        } else {
+            var instance = this.inst!;
+            let how = this.go;
+            this.go = null;
+            if (let h = how) {
+                let debugger = this.debugger!;
+                let _ = try! debugger.resume(budget, h);
+            } else {
+                let _ = try! instance.resume(budget);
+            }
+            this.ran(instance.lastOutcome());
+        }
+        for (event in this.after) {
+            this.out.push(event);
+        }
+        this.after.clear();
+    }
+
+    // ------------------------------------------------------------------ messages
+
+    mut fn respond(
+        seq: int,
+        command: string,
+        success: bool,
+        body: JsonValue,
+        fault: ?string
+    ): void {
+        this.sent += 1;
+        let members = List<(string, JsonValue)>.new();
+        members.push(("seq", number(this.sent)));
+        members.push(("type", jsonText("response")));
+        members.push(("request_seq", number(seq)));
+        members.push(("success", flag(success)));
+        members.push(("command", jsonText(command)));
+        if (let m = fault) {
+            members.push(("message", jsonText(m)));
+        }
+        if (!body.isNull()) {
+            members.push(("body", body));
+        }
+        this.out.push(object(members.toArray()));
+    }
+
+    mut fn event(name: string, body: JsonValue): JsonValue {
+        this.sent += 1;
+        let members = List<(string, JsonValue)>.new();
+        members.push(("seq", number(this.sent)));
+        members.push(("type", jsonText("event")));
+        members.push(("event", jsonText(name)));
+        if (!body.isNull()) {
+            members.push(("body", body));
+        }
+        return object(members.toArray());
+    }
+
+    // text the adapter says, on the script's standard error
+    mut fn say(line: string): void {
+        this.out.push(
+            this.event(
+                "output",
+                object([("category", jsonText("stderr")), ("output", jsonText(line + "\n"))])
+            )
+        );
+    }
+
+    // ------------------------------------------------------------------ requests
+
+    mut fn answer(command: string, args: JsonValue): JsonValue throws [Refused, InstanceMisuse] {
+        if (command == "initialize") {
+            return try this.initialize(args);
+        }
+        if (command == "launch") {
+            try this.start(args);
+            return JsonValue.Null;
+        }
+        if (command == "attach") {
+            throw Refused {
+                reason = "attach is not offered: the adapter starts the program itself (launch)",
+            };
+        }
+        if (command == "setBreakpoints") {
+            return try this.setBreakpoints(args);
+        }
+        if (command == "setExceptionBreakpoints") {
+            return object([("breakpoints", list(List<JsonValue>.new()))]);
+        }
+        if (command == "configurationDone") {
+            if (this.phase == Phase.Loaded) {
+                this.phase = Phase.Running;
+            }
+            return JsonValue.Null;
+        }
+        if (command == "threads") {
+            let threads = List<JsonValue>.new();
+            threads.push(object([("id", number(mainThread)), ("name", jsonText("main"))]));
+            return object([("threads", list(threads))]);
+        }
+        if (command == "stackTrace") {
+            return try this.stackTrace(args);
+        }
+        if (command == "scopes") {
+            return try this.scopes(args);
+        }
+        if (command == "variables") {
+            return try this.variables(args);
+        }
+        if (command == "evaluate") {
+            return try this.evaluate(args);
+        }
+        if (command == "continue") {
+            try this.proceed(Go.On);
+            return object([("allThreadsContinued", flag(true))]);
+        }
+        if (command == "next") {
+            try this.proceed(Go.Over);
+            return JsonValue.Null;
+        }
+        if (command == "stepIn") {
+            try this.proceed(Go.Into);
+            return JsonValue.Null;
+        }
+        if (command == "stepOut") {
+            try this.proceed(Go.Out);
+            return JsonValue.Null;
+        }
+        if (command == "pause") {
+            try this.pause();
+            return JsonValue.Null;
+        }
+        if (command == "terminate") {
+            this.terminate();
+            return JsonValue.Null;
+        }
+        if (command == "disconnect") {
+            let _ = this.stopProgram();
+            this.phase = Phase.Gone;
+            return JsonValue.Null;
+        }
+        if (command == "source") {
+            throw Refused {
+                reason = "no source is served: every frame of the program names its file",
+            };
+        }
+        throw Refused { reason = f"unknown request '{command}'" };
+    }
+
+    mut fn initialize(args: JsonValue): JsonValue throws Refused {
+        if ((textAt(args, "pathFormat") ?? "path") != "path") {
+            throw Refused { reason = "only the path format 'path' is understood" };
+        }
+        this.linesFrom1 = boolAt(args, "linesStartAt1") ?? true;
+        this.columnsFrom1 = boolAt(args, "columnsStartAt1") ?? true;
+        return object(
+            [
+                ("supportsConfigurationDoneRequest", flag(true)),
+                ("supportsTerminateRequest", flag(true)),
+                ("supportsEvaluateForHovers", flag(true)),
+                ("supportsDelayedStackTraceLoading", flag(false)),
+            ]
+        );
+    }
+
+    // `launch`: reads and compiles the program, decides its rights, and makes its instance
+    mut fn start(args: JsonValue): void throws [Refused, InstanceMisuse] {
+        if (this.phase != Phase.Empty) {
+            throw Refused { reason = "a program is launched already" };
+        }
+        let l = try launchOf(args);
+        let path = normal(
+            try absolute(l.program) catch (e: IoError) {
+                throw Refused { reason = f"cannot read '{l.program}': {e.message()}" };
+            }
+        );
+        let source = try readText(path) catch (e: IoError) {
+            throw Refused { reason = f"cannot read '{l.program}': {e.message()}" };
+        };
+        let loaded = loadProgram(path, source, LoadOptions { });
+        let module = try this.compiled(loaded, !l.noDebug);
+        var k = 1;
+        while (k < loaded.names.length() && k < loaded.paths.length()) {
+            this.files[loaded.names[k].replace(".", "/") + ".lyrs"] = loaded.paths[k];
+            k += 1;
+        }
+        try this.held(module, l, path);
+        let argv = List<string>.new();
+        argv.push(l.program);
+        argv.pushAll(l.args);
+        let scopes = commandLineScopes(l.allow, l.all);
+        let net = commandLineNetScopes(l.allow, l.all);
+        let instance = instanceOf(module, argv.toArray(), scopes, [], null, net, true, true);
+        this.module = module;
+        this.inst = instance;
+        if (!l.noDebug) {
+            this.debugger = try instance.debugger();
+        }
+        this.launch = l;
+        this.path = path;
+        this.phase = Phase.Loaded;
+        this.after.push(this.event("initialized", JsonValue.Null));
+    }
+
+    // the module of the program, its diagnostics said; `Refused` with the first error
+    mut fn compiled(loaded: Loaded, debug: bool): Module throws Refused {
+        let c = compileLoaded(loaded, EntryForm { debug = debug });
+        var first = "";
+        for (s in c.said) {
+            let d = s.d;
+            var path = loaded.paths[0];
+            var source = loaded.texts[0];
+            let doc = -2 - d.file;
+            if (d.file >= 0 && d.file < loaded.paths.length()) {
+                path = loaded.paths[d.file];
+                source = loaded.texts[d.file];
+            } else if (doc >= 0 && doc < loaded.docPaths.length()) {
+                path = loaded.docPaths[doc];
+                source = loaded.docTexts[doc];
+            }
+            let severity = if (s.error) "error" else "warning";
+            this.say(renderText(d, severity, path, SourceLines.of(source)));
+            if (s.error && first == "") {
+                first = f"error[{d.code}]: {d.message} ({path}:{d.line}:{d.column})";
+            }
+        }
+        for (fault in c.faults) {
+            let line = f"error[LYS-ICE0002]: the compiler made faulty bytecode: {fault.function} at {fault.pc}: {fault.message}";
+            this.say(line);
+            if (first == "") {
+                first = line;
+            }
+        }
+        let module = c.module;
+        if (module == null || first != "") {
+            throw Refused { reason = if (first == "") "the program does not compile" else first };
+        }
+        return module;
+    }
+
+    // the rights as `run` decides them, but nobody is asked
+    mut fn held(module: Module, l: Launch, path: string): void throws Refused {
+        if (l.all) {
+            return;
+        }
+        let listed = load();
+        if (let unusable = listed.fault) {
+            throw Refused { reason = f"LYS-CLI0010: the trust list is unusable: {unusable}" };
+        }
+        var trusted: string[] = [];
+        if (let script = canonicalPath(path)) {
+            trusted = classesFor(listed.entries, script);
+        }
+        match (decide(module.rights, l.allow, l.all, commandLineHolds, trusted, false)) {
+            .Run => {
+                return;
+            }
+            .Refuse(lacking) | .Ask(lacking) => {
+                var first = "";
+                for (u in lacking) {
+                    let line = f"error[LYS-CAP0001]: the right '{u.right}' was not given: {askedBy(u)}";
+                    this.say(line);
+                    if (first == "") {
+                        first = line;
+                    }
+                }
+                let names = classesOf(lacking);
+                let written = List<string>.new();
+                for (n in names) {
+                    written.push(f"\"{n}\"");
+                }
+                let help = f"write \"allow\": [{written.toArray().join(", ")}] in the launch, or \"allowAll\": true";
+                this.say(f"  = help: {help}");
+                throw Refused { reason = f"{first}; {help}" };
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ the run
+
+    // the first slice: the command line `main` declares is read, then the top level begins
+    mut fn begin(budget: Budget): void {
+        this.begun = true;
+        var instance = this.inst!;
+        let module = this.module!;
+        let l = this.launch!;
+        for (f in module.functions) {
+            if (f.name == commandLineEntry) {
+                let argv = List<string>.new();
+                argv.push(l.program);
+                argv.pushAll(l.args);
+                let scopes = commandLineScopes(l.allow, l.all);
+                let read = execute(module, commandLineEntry, [], -1, argv.toArray(), scopes);
+                match (read) {
+                    .Void => { }
+                    _ => {
+                        this.ran(read);
+                        return;
+                    }
+                }
+            }
+        }
+        if (l.stopOnEntry) {
+            if (let d = this.debugger) {
+                d.pause();
+                this.entryPending = true;
+            }
+        }
+        this.ran(try! instance.initOutcome(budget));
+    }
+
+    // what a slice ended in
+    mut fn ran(out: Outcome): void {
+        var instance = this.inst!;
+        match (out) {
+            .Suspended => {
+                let by = instance.haltedBy();
+                if (by != null && by == Halt.Stop) {
+                    this.stopped();
+                }
+            }
+            .Scalar(bits) => {
+                this.finish(bits as int, []);
+            }
+            _ => {
+                let (code, lines) = reportOf(out);
+                this.finish(code, lines);
+            }
+        }
+    }
+
+    mut fn stopped(): void {
+        var reason = "step";
+        if (let d = this.debugger) {
+            if (let s = d.stopped()) {
+                reason = match (s.reason) {
+                    .Breakpoint => "breakpoint",
+                    .Step => "step",
+                    .Pause => "pause",
+                };
+            }
+        }
+        if (this.entryPending) {
+            this.entryPending = false;
+            reason = "entry";
+        }
+        this.phase = Phase.Stopped;
+        this.after.push(
+            this.event(
+                "stopped",
+                object(
+                    [
+                        ("reason", jsonText(reason)),
+                        ("threadId", number(mainThread)),
+                        ("allThreadsStopped", flag(true)),
+                    ]
+                )
+            )
+        );
+    }
+
+    // the program ended: its report, its exit code, and `terminated`
+    mut fn finish(code: int, report: string[]): void {
+        if (report.length() > 0) {
+            this.say(report.join("\n"));
+        }
+        if (let instance = this.inst) {
+            var i = instance;
+            i.close();
+        }
+        this.inst = null;
+        this.debugger = null;
+        this.handles.clear();
+        this.phase = Phase.Ended;
+        this.after.push(this.event("exited", object([("exitCode", number(code))])));
+        this.after.push(this.event("terminated", JsonValue.Null));
+    }
+
+    // gives up what runs, its defers run; the code `run` would have for how they end
+    mut fn stopProgram(): (int, string[]) {
+        var code = 0;
+        var report: string[] = [];
+        if (let found = this.inst) {
+            let instance = found;
+            if (let d = this.debugger) {
+                let debugger = d;
+                for (file in this.breakFiles) {
+                    let _ = debugger.breakAt(file, []);
+                }
+            }
+            if (instance.phase() == InstancePhase.Suspended) {
+                let budget = Budget { deadline = Duration.ofMillis(cleanupMillis) };
+                try {
+                    var result = instance.cancel(budget);
+                    match (result) {
+                        .Suspended => {
+                            result = instance.abort();
+                        }
+                        _ => { }
+                    }
+                    match (result) {
+                        .Exit(c) => {
+                            code = c;
+                        }
+                        .Panic(p) => {
+                            let (c, lines) = reportOf(Outcome.Panic(p));
+                            code = c;
+                            report = lines;
+                        }
+                        _ => { }
+                    }
+                } catch (_: InstanceMisuse) {
+                    // an instance that takes no cancel is closed as it is
+                }
+            }
+            instance.close();
+        }
+        this.inst = null;
+        this.debugger = null;
+        this.handles.clear();
+        return (code, report);
+    }
+
+    mut fn terminate(): void {
+        if (this.phase == Phase.Loaded
+            || this.phase == Phase.Running
+            || this.phase == Phase.Stopped) {
+            let (code, report) = this.stopProgram();
+            this.finish(code, report);
+        }
+    }
+
+    // ------------------------------------------------------------------ breakpoints and going on
+
+    mut fn setBreakpoints(args: JsonValue): JsonValue throws Refused {
+        let source = member(args, "source");
+        let path = textAt(source, "path");
+        if (path == null) {
+            throw Refused { reason = "setBreakpoints needs the source's 'path'" };
+        }
+        let lines = List<int>.new();
+        if (let points = member(args, "breakpoints").asArray()) {
+            for (p in points) {
+                lines.push(intAt(p, "line") ?? 0);
+            }
+        } else if (let numbers = member(args, "lines").asArray()) {
+            for (n in numbers) {
+                lines.push(n.asInt() ?? 0);
+            }
+        }
+        var why = "";
+        var file: ?string = null;
+        if (this.debugger == null) {
+            why = if (this.launch == null) "no program is launched"
+                else "the program was launched with noDebug or has ended";
+        } else {
+            file = this.fileFor(path);
+            if (file == null) {
+                why = "the program has no file of this path";
+            }
+        }
+        let ours = List<int>.new();
+        for (l in lines) {
+            ours.push(if (this.linesFrom1) l else l + 1);
+        }
+        var took: int[] = [];
+        if (let f = file) {
+            let debugger = this.debugger!;
+            took = debugger.breakAt(f, ours.toArray());
+            this.breakFiles.push(f);
+        }
+        let answers = List<JsonValue>.new();
+        var k = 0;
+        for (l in lines) {
+            let line = if (k < took.length()) took[k] else -1;
+            if (line >= 0) {
+                answers.push(
+                    object([("verified", flag(true)), ("line", number(this.shownLine(line)))])
+                );
+            } else {
+                let reason = if (why == "") "there is no statement at or after this line" else why;
+                answers.push(
+                    object(
+                        [
+                            ("verified", flag(false)),
+                            ("line", number(l)),
+                            ("message", jsonText(reason)),
+                        ]
+                    )
+                );
+            }
+            k += 1;
+        }
+        return object([("breakpoints", list(answers))]);
+    }
+
+    // the name the debugger knows the file at `path` by
+    fn fileFor(path: string): ?string {
+        let module = this.module;
+        if (module == null) {
+            return null;
+        }
+        let wanted = placeOf(path);
+        if (placeOf(module.name) == wanted) {
+            return module.name;
+        }
+        for ((name, file) in this.files) {
+            if (!file.startsWith("<") && placeOf(file) == wanted) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    mut fn proceed(how: Go): void throws Refused {
+        try this.atStop();
+        this.handles.clear();
+        this.go = how;
+        this.phase = Phase.Running;
+    }
+
+    mut fn pause(): void throws Refused {
+        if (this.phase == Phase.Stopped) {
+            return;
+        }
+        if (this.phase != Phase.Running && this.phase != Phase.Loaded) {
+            throw Refused { reason = "no program runs" };
+        }
+        if (let d = this.debugger) {
+            d.pause();
+        } else {
+            throw Refused { reason = "a program launched with noDebug does not stop" };
+        }
+    }
+
+    // ------------------------------------------------------------------ reading a stop
+
+    fn atStop(): void throws Refused {
+        if (this.phase != Phase.Stopped) {
+            let why = if (this.phase == Phase.Running) "the program is running"
+                else "no program is stopped";
+            throw Refused { reason = why };
+        }
+    }
+
+    mut fn keep(h: Handle): int {
+        this.lastHandle += 1;
+        this.handles[this.lastHandle] = h;
+        return this.lastHandle;
+    }
+
+    fn shownLine(line: int): int {
+        return if (this.linesFrom1) line else line - 1;
+    }
+
+    mut fn stackTrace(args: JsonValue): JsonValue throws [Refused, InstanceMisuse] {
+        try this.atStop();
+        let debugger = this.debugger!;
+        let frames = try debugger.frames();
+        let start = intAt(args, "startFrame") ?? 0;
+        let levels = intAt(args, "levels") ?? 0;
+        let out = List<JsonValue>.new();
+        var k = if (start < 0) 0 else start;
+        while (k < frames.length() && (levels <= 0 || out.length() < levels)) {
+            out.push(this.frameOf(this.keep(Handle.Frame(k)), frames[k]));
+            k += 1;
+        }
+        return object([("stackFrames", list(out)), ("totalFrames", number(frames.length()))]);
+    }
+
+    fn frameOf(id: int, frame: Frame): JsonValue {
+        let members = List<(string, JsonValue)>.new();
+        members.push(("id", number(id)));
+        members.push(("name", jsonText(frame.function)));
+        let column = if (this.columnsFrom1) 1 else 0;
+        // a module's frames name it by its path below the program, the program's by its own path
+        let file = this.files.get(frame.file) ?? frame.file;
+        if (file.startsWith("<")) {
+            // the standard library's: there is no file to show
+            members.push(("line", number(0)));
+            members.push(("column", number(0)));
+            members.push(("presentationHint", jsonText("subtle")));
+        } else {
+            let path = shownPath(file);
+            members.push(
+                ("source", object([("name", jsonText(baseName(path))), ("path", jsonText(path))]))
+            );
+            members.push(("line", number(this.shownLine(frame.line))));
+            members.push(("column", number(column)));
+        }
+        return object(members.toArray());
+    }
+
+    mut fn scopes(args: JsonValue): JsonValue throws [Refused, InstanceMisuse] {
+        try this.atStop();
+        let id = intAt(args, "frameId") ?? 0;
+        let frame = try this.frameNumber(id);
+        let out = List<JsonValue>.new();
+        out.push(
+            object(
+                [
+                    ("name", jsonText("Locals")),
+                    ("presentationHint", jsonText("locals")),
+                    ("variablesReference", number(this.keep(Handle.Locals(frame)))),
+                    ("expensive", flag(false)),
+                ]
+            )
+        );
+        out.push(
+            object(
+                [
+                    ("name", jsonText("Globals")),
+                    ("variablesReference", number(this.keep(Handle.Globals))),
+                    ("expensive", flag(false)),
+                ]
+            )
+        );
+        return object([("scopes", list(out))]);
+    }
+
+    fn frameNumber(id: int): int throws Refused {
+        if (let h = this.handles[id]) {
+            match (h) {
+                .Frame(k) => {
+                    return k;
+                }
+                _ => { }
+            }
+        }
+        throw Refused { reason = f"there is no frame {id}: the program went on" };
+    }
+
+    mut fn variables(args: JsonValue): JsonValue throws [Refused, InstanceMisuse] {
+        try this.atStop();
+        let ref = intAt(args, "variablesReference") ?? 0;
+        let handle = this.handles[ref];
+        if (handle == null) {
+            throw Refused { reason = f"there is no value {ref}: the program went on" };
+        }
+        let start = intAt(args, "start") ?? 0;
+        let count = intAt(args, "count") ?? 0;
+        let debugger = this.debugger!;
+        var found: Variable[] = [];
+        match (handle) {
+            .Locals(frame) => {
+                found = window(try debugger.variables(frame), start, count);
+            }
+            .Globals => {
+                found = window(try debugger.globals(), start, count);
+            }
+            .Value(v) => {
+                let named = (textAt(args, "filter") ?? "") == "named";
+                if (!(named && debugger.elements(v) > longList)) {
+                    let all = if (count > 0) count else 1000000000;
+                    found = try debugger.children(v, start, all);
+                }
+            }
+            .Frame(_) => {
+                throw Refused { reason = f"there is no value {ref}" };
+            }
+        }
+        let out = List<JsonValue>.new();
+        for (v in found) {
+            let members = List<(string, JsonValue)>.new();
+            members.push(("name", jsonText(v.name)));
+            members.push(("value", jsonText(v.text)));
+            this.describe(members, v);
+            out.push(object(members.toArray()));
+        }
+        return object([("variables", list(out))]);
+    }
+
+    // the type, the reference and the length of a value
+    mut fn describe(members: List<(string, JsonValue)>, v: Variable): void {
+        members.push(("type", jsonText(v.type)));
+        var ref = 0;
+        var long = -1;
+        if (v.ref > 0) {
+            ref = this.keep(Handle.Value(v.ref));
+            let debugger = this.debugger!;
+            long = debugger.elements(v.ref);
+        }
+        members.push(("variablesReference", number(ref)));
+        if (long > longList) {
+            members.push(("indexedVariables", number(long)));
+        }
+    }
+
+    mut fn evaluate(args: JsonValue): JsonValue throws [Refused, InstanceMisuse] {
+        try this.atStop();
+        let expression = textAt(args, "expression") ?? "";
+        var frame = 0;
+        if (let id = intAt(args, "frameId")) {
+            frame = try this.frameNumber(id);
+        }
+        let v = try this.lookUp(expression.trim().toString(), frame);
+        let members = List<(string, JsonValue)>.new();
+        members.push(("result", jsonText(v.text)));
+        this.describe(members, v);
+        return object(members.toArray());
+    }
+
+    // a name in sight, or a path from one; nothing of the script runs
+    mut fn lookUp(expression: string, frame: int): Variable throws [Refused, InstanceMisuse] {
+        let steps = stepsOf(expression);
+        if (steps == null) {
+            throw Refused {
+                reason = "only a name in sight and a path from it (a.b[2]) are read: no code of the script runs",
+            };
+        }
+        let debugger = this.debugger!;
+        var found = named(try debugger.variables(frame), steps[0].name);
+        if (found == null) {
+            found = named(try debugger.globals(), steps[0].name);
+        }
+        if (found == null) {
+            throw Refused { reason = f"there is no '{steps[0].name}' here" };
+        }
+        var at = found;
+        var k = 1;
+        while (k < steps.length()) {
+            let step = steps[k];
+            var next: ?Variable = null;
+            if (at.ref > 0) {
+                let size = debugger.elements(at.ref);
+                if (size >= 0) {
+                    // a list is read where the index is, not through
+                    let index = digitsOf(step.name);
+                    if (step.indexed && index >= 0 && index < size) {
+                        next = named(try debugger.children(at.ref, index, 1), step.name);
+                    }
+                } else {
+                    next = named(try debugger.children(at.ref, 0, 1000000000), step.name);
+                }
+            }
+            if (next == null) {
+                throw Refused { reason = f"'{at.name}' has no part '{step.name}'" };
+            }
+            at = next;
+            k += 1;
+        }
+        return at;
+    }
+}
+
+// one step of a path: the name of a part, `indexed` where it stood in brackets
+struct PathStep {
+    name: string,
+    indexed: bool,
+}
+
+/// The steps of a path such as `a.b[2]`; `null` where the text is none.
+fn stepsOf(expression: string): ?PathStep[] {
+    let chars = expression.chars().toArray();
+    let out = List<PathStep>.new();
+    var k = 0;
+    while (k < chars.length()) {
+        var indexed = false;
+        if (out.length() > 0) {
+            if (chars[k] == '.') {
+                k += 1;
+            } else if (chars[k] == '[') {
+                indexed = true;
+                k += 1;
+            } else {
+                return null;
+            }
+        }
+        let name = StringBuilder.new();
+        if (indexed && k < chars.length() && chars[k] == '"') {
+            // a text as a map's key is written
+            var j = k + 1;
+            while (j < chars.length() && chars[j] != '"') {
+                j += if (chars[j] == '\\') 2 else 1;
+            }
+            if (j >= chars.length()) {
+                return null;
+            }
+            while (k <= j) {
+                name.appendChar(chars[k]);
+                k += 1;
+            }
+        } else {
+            while (k < chars.length() && isWordChar(chars[k])) {
+                name.appendChar(chars[k]);
+                k += 1;
+            }
+        }
+        let word = name.toString();
+        if (word == "" || (out.length() == 0 && digitsOf(word[0..1].toString()) >= 0)) {
+            return null;
+        }
+        if (indexed) {
+            if (k >= chars.length() || chars[k] != ']') {
+                return null;
+            }
+            k += 1;
+        }
+        out.push(PathStep { name = word, indexed = indexed });
+    }
+    return if (out.isEmpty()) null else out.toArray();
+}
+
+fn isWordChar(c: char): bool {
+    let code = (c as uint32) as int;
+    return c == '_'
+        || (code >= 48 && code <= 57)
+        || (code >= 65 && code <= 90)
+        || (code >= 97 && code <= 122)
+        || code > 127;
+}
+
+// the number `word` is, -1 for none
+fn digitsOf(word: string): int {
+    var n = 0;
+    var count = 0;
+    for (c in word.chars()) {
+        let d = (c as uint32) as int - 48;
+        if (d < 0 || d > 9 || count > 15) {
+            return -1;
+        }
+        n = n * 10 + d;
+        count += 1;
+    }
+    return if (count == 0) -1 else n;
+}
+
+fn named(all: Variable[], name: string): ?Variable {
+    for (v in all) {
+        if (v.name == name) {
+            return v;
+        }
+    }
+    return null;
+}
+
+fn window(all: Variable[], start: int, count: int): Variable[] {
+    let out = List<Variable>.new();
+    var k = if (start < 0) 0 else start;
+    while (k < all.length() && (count <= 0 || out.length() < count)) {
+        out.push(all[k]);
+        k += 1;
+    }
+    return out.toArray();
+}
+
+// what tells one file from another, however its path is written
+fn placeOf(path: string): string {
+    let real = canonicalPath(path) ?? normal(try absolute(path) catch (_) path);
+    return if (platform() == Platform.Windows) real.toLower() else real;
+}
+
+// a path as the editor shows it: whole, with the system's separator
+fn shownPath(file: string): string {
+    let whole = if (isAbsolute(file)) file else try absolute(file) catch (_) file;
+    return if (platform() == Platform.Windows) whole.replace("/", "\\") else whole;
+}
+
+fn baseName(path: string): string {
+    var last = path;
+    for (part in path.replace("\\", "/").split('/')) {
+        last = part.toString();
+    }
+    return last;
+}

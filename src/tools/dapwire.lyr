@@ -1,0 +1,337 @@
+//! The bytes of `lyric-script dap` (S12b): the Debug Adapter Protocol's framing, its JSON
+//! messages, and the two streams of a debuggee's output, which carry marks that say what was written
+//! before an event.
+import std.collections { List, Map };
+import std.json { JsonError, JsonValue, parse };
+
+/// The most bytes a message holds: a longer one is refused before it is read.
+let mostContent: int = 67108864;
+
+/// The most bytes the header part of a message holds.
+let mostHeader: int = 4096;
+
+/// What no message is: why the stream cannot go on.
+struct FramingError :: [Error] {
+    reason: string,
+
+    pub fn message(): string {
+        return this.reason;
+    }
+}
+
+/// Cuts a stream of bytes into the bodies of its messages.
+class Framer {
+    held: List<uint8> = List<uint8>.new(),
+    var from: int = 0,
+    // the length of the body whose header was read; -1 while the header is awaited
+    var length: int = -1,
+    // how far the header's end was looked for
+    var looked: int = 0,
+
+    /// Takes the next bytes of the stream.
+    mut fn feed(bytes: Slice<uint8>): void {
+        for (b in bytes) {
+            this.held.push(b);
+        }
+    }
+
+    /// The body of the next whole message, `null` while it is not there.
+    mut fn next(): ?string throws FramingError {
+        if (this.length < 0 && !(try this.header())) {
+            return null;
+        }
+        if (this.held.length() - this.from < this.length) {
+            return null;
+        }
+        let body = List<uint8>.new();
+        var k = this.from;
+        while (k < this.from + this.length) {
+            body.push(this.held[k]);
+            k += 1;
+        }
+        this.drop(this.from + this.length);
+        this.length = -1;
+        let text = try string.fromUtf8(body.toArray()[..]) catch (_) {
+            throw FramingError { reason = "a message that is no UTF-8" };
+        };
+        return text;
+    }
+
+    // reads the header where it has come whole
+    mut fn header(): bool throws FramingError {
+        var end = -1;
+        var k = this.from + this.looked;
+        while (k + 3 < this.held.length()) {
+            if (this.held[k] == 13u8
+                && this.held[k + 1] == 10u8
+                && this.held[k + 2] == 13u8
+                && this.held[k + 3] == 10u8) {
+                end = k;
+                break;
+            }
+            k += 1;
+        }
+        let size = (if (end < 0) this.held.length() else end) - this.from;
+        if (size > mostHeader) {
+            throw FramingError { reason = "a header without an end" };
+        }
+        if (end < 0) {
+            this.looked = if (k > this.from) k - this.from else 0;
+            return false;
+        }
+        let bytes = List<uint8>.new();
+        var i = this.from;
+        while (i < end) {
+            bytes.push(this.held[i]);
+            i += 1;
+        }
+        var found = -1;
+        for (line in string.fromUtf8Lossy(bytes.toArray()[..]).split('\n')) {
+            let colon = line.find(":");
+            if (colon == null) {
+                throw FramingError { reason = f"a header line without ':': '{line.trim()}'" };
+            }
+            if (line[0..colon].toString().trim().toString().toLower() == "content-length") {
+                found = try lengthOf(line[colon + 1..line.length()].toString().trim().toString());
+            }
+        }
+        if (found < 0) {
+            throw FramingError { reason = "a message without Content-Length" };
+        }
+        this.length = found;
+        this.looked = 0;
+        this.drop(end + 4);
+        return true;
+    }
+
+    // forgets what stands before `to`, now and then by moving the rest to the front
+    mut fn drop(to: int): void {
+        this.from = to;
+        if (this.from >= this.held.length()) {
+            this.held.clear();
+            this.from = 0;
+        } else if (this.from > 65536) {
+            let rest = List<uint8>.new();
+            var k = this.from;
+            while (k < this.held.length()) {
+                rest.push(this.held[k]);
+                k += 1;
+            }
+            this.held.clear();
+            this.held.pushAll(rest.toArray());
+            this.from = 0;
+        }
+    }
+}
+
+fn lengthOf(text: string): int throws FramingError {
+    var n = 0;
+    var digits = 0;
+    for (c in text.chars()) {
+        let d = (c as uint32) as int - 48;
+        if (d < 0 || d > 9) {
+            throw FramingError { reason = f"a Content-Length that is no number: '{text}'" };
+        }
+        n = n * 10 + d;
+        digits += 1;
+        if (n > mostContent) {
+            throw FramingError { reason = f"a message of more than {mostContent} bytes" };
+        }
+    }
+    if (digits == 0) {
+        throw FramingError { reason = "an empty Content-Length" };
+    }
+    return n;
+}
+
+/// The message a body holds: a JSON object.
+fn messageOf(body: string): JsonValue throws FramingError {
+    let value = try parse(body) catch (e: JsonError) {
+        throw FramingError { reason = f"a message that is no JSON: {e.message()}" };
+    };
+    if (value.asObject() == null) {
+        throw FramingError { reason = "a message that is no JSON object" };
+    }
+    return value;
+}
+
+/// A message as it goes over a stream: its length, then its text.
+fn framed(value: JsonValue): uint8[] {
+    let body = value.show();
+    let bytes = body.bytes();
+    let out = List<uint8>.new();
+    for (b in f"Content-Length: {bytes.length()}\r\n\r\n".bytes()) {
+        out.push(b);
+    }
+    out.pushAll(bytes);
+    return out.toArray();
+}
+
+/// An object of `members`, in their order.
+fn object(members: (string, JsonValue)[]): JsonValue {
+    let out = Map<string, JsonValue>.new();
+    for ((name, value) in members) {
+        out[name] = value;
+    }
+    return JsonValue.Object(out);
+}
+
+fn jsonText(value: string): JsonValue {
+    return JsonValue.String(value);
+}
+
+fn number(value: int): JsonValue {
+    return JsonValue.Int(value);
+}
+
+fn flag(value: bool): JsonValue {
+    return JsonValue.Bool(value);
+}
+
+fn list(values: List<JsonValue>): JsonValue {
+    return JsonValue.Array(values);
+}
+
+fn member(value: JsonValue, name: string): JsonValue {
+    return value[name] ?? JsonValue.Null;
+}
+
+fn textAt(value: JsonValue, name: string): ?string {
+    return member(value, name).asString();
+}
+
+fn intAt(value: JsonValue, name: string): ?int {
+    return member(value, name).asInt();
+}
+
+fn boolAt(value: JsonValue, name: string): ?bool {
+    return member(value, name).asBool();
+}
+
+/// A piece of a stream of the debuggee: what it wrote, or the mark of an event.
+enum Piece {
+    Text(string),
+    Mark(int),
+}
+
+/// What stands before the number of a mark: the byte 0, which text rarely holds, and a token only
+/// the adapter and its debuggee know.
+fn markStart(token: string): string {
+    return f"\u{0}lyrs-dap {token} ";
+}
+
+/// The mark of the event numbered `n`.
+fn markOf(token: string, n: int): string {
+    return f"{markStart(token)}{n}\u{0}";
+}
+
+/// Takes the bytes of one stream and gives its text, the marks taken out. Bytes that begin a
+/// character or a mark not yet whole wait for their rest.
+class Splitter {
+    start: uint8[],
+    held: List<uint8> = List<uint8>.new(),
+
+    static fn new(token: string): Splitter {
+        return Splitter { start = markStart(token).bytes() };
+    }
+
+    mut fn feed(bytes: Slice<uint8>): Piece[] {
+        for (b in bytes) {
+            this.held.push(b);
+        }
+        let out = List<Piece>.new();
+        let said = List<uint8>.new();
+        var k = 0;
+        var keep = -1;
+        while (k < this.held.length()) {
+            if (this.held[k] != 0u8) {
+                said.push(this.held[k]);
+                k += 1;
+                continue;
+            }
+            var j = 0;
+            while (j < this.start.length()
+                && k + j < this.held.length()
+                && this.held[k + j] == this.start[j]) {
+                j += 1;
+            }
+            if (j < this.start.length() && k + j < this.held.length()) {
+                said.push(this.held[k]);
+                k += 1;
+                continue;
+            }
+            // the number and its closing 0
+            var at = k + j;
+            var n = 0;
+            while (at < this.held.length() && this.held[at] >= 48u8 && this.held[at] <= 57u8) {
+                n = n * 10 + (this.held[at] as int - 48);
+                at += 1;
+            }
+            if (j < this.start.length() || at >= this.held.length()) {
+                keep = k;
+                break;
+            }
+            if (this.held[at] != 0u8) {
+                said.push(this.held[k]);
+                k += 1;
+                continue;
+            }
+            if (said.length() > 0) {
+                out.push(Piece.Text(string.fromUtf8Lossy(said.toArray()[..])));
+                said.clear();
+            }
+            out.push(Piece.Mark(n));
+            k = at + 1;
+        }
+        let rest = List<uint8>.new();
+        if (keep < 0) {
+            // a character cut at the end waits
+            let cut = said.length() - unfinished(said);
+            var i = cut;
+            while (i < said.length()) {
+                rest.push(said[i]);
+                i += 1;
+            }
+            said.truncate(cut);
+        } else {
+            var i = keep;
+            while (i < this.held.length()) {
+                rest.push(this.held[i]);
+                i += 1;
+            }
+        }
+        if (said.length() > 0) {
+            out.push(Piece.Text(string.fromUtf8Lossy(said.toArray()[..])));
+        }
+        this.held.clear();
+        this.held.pushAll(rest.toArray());
+        return out.toArray();
+    }
+
+    /// What the stream held back when it ended.
+    mut fn finish(): ?string {
+        if (this.held.isEmpty()) {
+            return null;
+        }
+        let out = string.fromUtf8Lossy(this.held.toArray()[..]);
+        this.held.clear();
+        return out;
+    }
+}
+
+// how many bytes at the end begin a UTF-8 character that is not whole
+fn unfinished(bytes: List<uint8>): int {
+    var back = 1;
+    while (back <= 3 && back <= bytes.length()) {
+        let b = bytes[bytes.length() - back] as int;
+        if (b >= 192) {
+            let size = if (b >= 240) 4 else if (b >= 224) 3 else 2;
+            return if (size > back) back else 0;
+        }
+        if (b < 128) {
+            return 0;
+        }
+        back += 1;
+    }
+    return 0;
+}

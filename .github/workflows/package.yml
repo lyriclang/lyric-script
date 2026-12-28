@@ -1,0 +1,152 @@
+# The release build of every Tier 1 target (design/v1, 14 S10k, S13a): built, held to the
+# conformance suite, packed, and tried from the archive alone. CI calls it at every change,
+# release.yml at a tag.
+name: Package
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: the version the binary must say; empty compares none
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  # The release build (P31, P48: until Lyric 5.1.0 it miscompiled, lyric#667). A job of its own,
+  # so that neither profile waits for the other.
+  release:
+    name: release (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rid: linux-x64, os: ubuntu-latest }
+          - { rid: linux-arm64, os: ubuntu-24.04-arm }
+          - { rid: win-x64, os: windows-latest }
+          - { rid: osx-arm64, os: macos-latest }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Read the pins
+        id: pin
+        shell: bash
+        run: |
+          echo "version=$(tr -d '[:space:]' < lyric5.pin)" >> "$GITHUB_OUTPUT"
+          echo "spec=$(tr -d '[:space:]' < spec.pin)" >> "$GITHUB_OUTPUT"
+
+      # The release archive of that version, checked against the release's SHA256SUMS.
+      - name: Fetch Lyric 5
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.pin.outputs.version }}
+        run: |
+          ext=tar.gz; [ "${{ runner.os }}" = "Windows" ] && ext=zip
+          archive="lyric-$VERSION-${{ matrix.rid }}.$ext"
+          gh release download "v$VERSION" --repo lyriclang/lyric --pattern "$archive" --pattern SHA256SUMS
+          grep -F "  $archive" SHA256SUMS > sum.txt
+          if command -v sha256sum > /dev/null; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+          mkdir lyric5
+          if [ "$ext" = zip ]; then 7z x -bso0 -olyric5 "$archive"; else tar -xzf "$archive" -C lyric5; fi
+          rm "$archive" SHA256SUMS sum.txt
+
+      # The C compiler the toolchain names, fetched by the toolchain itself.
+      - name: Set up zig
+        shell: bash
+        run: |
+          lyric5=lyric5/lyric; [ "${{ runner.os }}" = "Windows" ] && lyric5=lyric5/lyric.exe
+          "$lyric5" toolchain install zig
+
+      - name: Build
+        shell: bash
+        run: |
+          lyric5=lyric5/lyric; [ "${{ runner.os }}" = "Windows" ] && lyric5=lyric5/lyric.exe
+          "$lyric5" --version
+          "$lyric5" build --profile release
+
+      - name: Checkout the specification at the pin
+        uses: actions/checkout@v7
+        with:
+          repository: lyriclang/lyric-spec
+          ref: ${{ steps.pin.outputs.spec }}
+          path: lyric-spec
+
+      - name: Conformance
+        shell: bash
+        run: |
+          bin=$(find out -maxdepth 3 -type f \( -name 'lyric-script' -o -name 'lyric-script.exe' \) | head -1)
+          echo "binary: $bin"
+          py=python3; command -v python3 > /dev/null || py=python
+          "$py" lyric-spec/tools/run_conformance.py --lyric-script "$bin" --toolchain-version 1.0.0
+
+      - name: Archive
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bin=$(find out -maxdepth 3 -type f \( -name 'lyric-script' -o -name 'lyric-script.exe' \) | head -1)
+          bash .github/package.sh "$bin" "${{ matrix.rid }}" "$VERSION" dist
+
+      # The archive alone, unpacked outside the checkout and run from a third folder with an empty
+      # cache: the program needs nothing from the checkout.
+      - name: Try the archive
+        shell: bash
+        run: |
+          tmp=$RUNNER_TEMP
+          if command -v cygpath > /dev/null; then tmp=$(cygpath -u "$tmp"); fi
+          trial=$(mktemp -d "$tmp/trial.XXXXXX")
+          mkdir "$trial/app" "$trial/work" "$trial/cache"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            unzip -q dist/*.zip -d "$trial/app"
+            exe=.exe
+          else
+            tar -xzf dist/*.tar.gz -C "$trial/app"
+            exe=
+            [ "$(readlink "$trial/app/lys")" = lyric-script ]
+            [ -x "$trial/app/lys" ]
+            [ -x "$trial/app/lyric-script" ]
+          fi
+          ls -l "$trial/app"
+          [ "$(ls -A "$trial/app" | wc -l)" -eq 4 ]
+          cp examples/scripts/hello.lyrs examples/targets/topwords.lyrs "$trial/work/"
+          printf 'the cat and the dog\nThe end\n' > "$trial/work/a.txt"
+          export LYRIC_SCRIPT_CACHE="$trial/cache"
+          cd "$trial/work"
+          full="$trial/app/lyric-script$exe"
+          short="$trial/app/lys$exe"
+          "$full" --version | tee full.txt
+          "$short" --version > short.txt
+          diff full.txt short.txt
+          for bin in "$full" "$short"; do
+            "$bin" run hello.lyrs | tr -d '\r' | tee hello.txt
+            grep -qx 'Hello, world!' hello.txt
+          done
+          "$short" run --allow file topwords.lyrs a.txt | tr -d '\r' | tee top.txt
+          grep -qx '     3 the' top.txt
+
+      # The binary links the C library of the machine dynamically, so the runner decides which
+      # distributions run it. Printed, not held to a bound: for a build of the machine's own target
+      # Lyric 5 names zig no target, and which glibc zig then takes shows only here.
+      - name: Highest glibc version asked for
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bin=$(find out -maxdepth 3 -type f -name 'lyric-script' | head -1)
+          max=$(objdump -T "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+          echo "highest GLIBC version asked for: $max"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.rid }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

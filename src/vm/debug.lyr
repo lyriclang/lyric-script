@@ -1,0 +1,94 @@
+//! The debugger of an instance (S12a; spec 13 rule 17): breakpoints, steps and pauses. The script
+//! is compiled for it, `Vm.load(…, debug = true)`; the VM asks `vm.debugstate` before each
+//! statement.
+
+import std.collections { List, Set };
+import lyric_script.vm.debugstate { DebugState, Go, Stop };
+import lyric_script.vm.interp { Budget, CallResult, Halt, Instance, InstanceMisuse };
+import lyric_script.vm.module { Module };
+import lyric_script.vm.op { Op };
+
+extend Instance {
+    /// The debugger of this instance. `InstanceMisuse` where the script was not compiled for one.
+    pub fn debugger(): Debugger throws InstanceMisuse {
+        return Debugger { instance = this, state = try this.attachDebugger() };
+    }
+}
+
+/// What a host debugs an instance with. The instance's calls stop at its breakpoints: a stopped
+/// call is one halted, `CallResult.Suspended`, `haltedBy()` is `Halt.Stop`, and it goes on with
+/// `resume`, or is given up with `cancel` or `abort`. Only `pause` may be called from another
+/// thread while the instance runs.
+pub class Debugger {
+    instance: Instance,
+    state: DebugState,
+
+    /// Replaces the breakpoints of `file` by one at each of `lines`, and says for each the line it
+    /// took: the first at or after it that has a statement, -1 where none does. `file` is the name
+    /// the script was loaded under, or an imported module's path as a panic's frames name it.
+    pub fn breakAt(file: string, lines: int[]): int[] {
+        let module = this.instance.runningModule();
+        let key = if (file == module.name) "" else file;
+        let marked = statementLines(module, key);
+        let took = List<int>.new();
+        let set = List<int>.new();
+        for (line in lines) {
+            var best = -1;
+            for (l in marked) {
+                if (l >= line && (best < 0 || l < best)) {
+                    best = l;
+                }
+            }
+            took.push(best);
+            if (best >= 0) {
+                set.push(best);
+            }
+        }
+        this.state.setLines(key, set.toArray());
+        return took.toArray();
+    }
+
+    /// Stops the run at its next statement; the only method that may be called from another thread
+    /// while the instance runs. A pause asked for while nothing runs stops the next run.
+    pub fn pause(): void {
+        this.state.pause();
+    }
+
+    /// Goes on with the stopped or halted call within `budget`, as `how` says, and as
+    /// `Instance.resume` does otherwise.
+    pub fn resume(budget: Budget, how: Go): CallResult throws InstanceMisuse {
+        var instance = this.instance;
+        return try instance.goOn(budget, how);
+    }
+
+    /// Where the call stands, if the debugger halted it.
+    pub fn stopped(): ?Stop {
+        let by = this.instance.haltedBy();
+        if (by == null || by != Halt.Stop) {
+            return null;
+        }
+        if (let s = this.state.stopped) {
+            let name = if (s.file == "") this.instance.runningModule().name else s.file;
+            return Stop { reason = s.reason, file = name, line = s.line };
+        }
+        return null;
+    }
+}
+
+// the lines of `file` that have a statement: those of its `stmt`s
+fn statementLines(module: Module, file: string): Set<int> {
+    let out = Set<int>.new();
+    if (let info = module.debug) {
+        for (f in module.functions) {
+            var pc = 0;
+            while (pc < f.code.length()) {
+                let ins = f.code[pc];
+                if (ins.op == .Stmt && info.files[ins.a as int] == file) {
+                    out.insert(f.lines[pc]);
+                }
+                pc += 1;
+            }
+        }
+    }
+    return out;
+}

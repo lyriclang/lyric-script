@@ -106,6 +106,7 @@ import lyric_script.vm.bigint {
 import lyric_script.vm.elementary { mathOne, mathTwo };
 import lyric_script.vm.fmt { fmtKindOf, fmtProblem };
 import lyric_script.vm.op { Instr };
+import lyric_script.vm.debugstate { DebugState, Go };
 import lyric_script.vm.packing {
     Packer,
     Unpacker,
@@ -409,6 +410,23 @@ fn onOwnTask(job: fn() -> Outcome): Outcome {
     };
 }
 
+/// S12a: what an entry of the host's starts with: no step under way, and stops halt.
+fn beginDebug(shared: RunShared): void {
+    if (let d = shared.debug) {
+        d.proceed(Go.On, 0, 0);
+        d.quiet = 0;
+        d.idling = false;
+        d.forget();
+    }
+}
+
+/// S12a: no stop halts until the next entry of the host's.
+fn keepQuiet(shared: RunShared): void {
+    if (let d = shared.debug) {
+        d.quiet = 1;
+    }
+}
+
 /// `TaskState.giveUp`: what stands between a host's `cancel` and the call's end.
 let givePending: int = 1;
 
@@ -475,6 +493,8 @@ class TaskState {
     // the host gives the call up (`Instance.cancel`): 0 no; `givePending`, it unwinds once no
     // cleanup is under way; `giveUnwinding`, the sentinel is in flight and its defers run
     var giveUp: int = 0,
+    // S12a: the number a debugger tells the task by, 0 until it met one
+    var debugId: int = 0,
 }
 
 /// Where code stands: a task's, or a coroutine's while it is parked (S6b).
@@ -705,6 +725,8 @@ class RunShared {
     var whole: bool = false,
     var firstCallback: int = 0,
     var callbackDepth: int = 0,
+    // S12a: the debugger of the instance; none until the host asks for one
+    var debug: ?DebugState = null,
     var timerSeq: int = 0,
     clock: Monotonic = Monotonic.now(),
     // S6e: the script's tasks waiting for a native, and the Lyric 5 channel a native's task
@@ -934,6 +956,24 @@ pub class Instance {
         return [];
     }
 
+    // S12a: the instance's debugger, made at the first call; a script not compiled for one has none
+    internal fn attachDebugger(): DebugState throws InstanceMisuse {
+        if (this.shared.module.debug == null) {
+            throw InstanceMisuse { reason = "the script was not compiled for debugging" };
+        }
+        if (let d = this.shared.debug) {
+            return d;
+        }
+        let d = DebugState { };
+        this.shared.debug = d;
+        return d;
+    }
+
+    // S12a: the module the instance runs, a reload's new one too
+    internal fn runningModule(): Module {
+        return this.shared.module;
+    }
+
     /// Runs the script's top level (07 Top) within `budget`.
     pub mut fn init(budget: Budget): CallResult throws InstanceMisuse {
         try this.take("init");
@@ -947,6 +987,11 @@ pub class Instance {
     /// Goes on with the call the budget halted (01 S5b; S8b1), within `budget` and what was left
     /// when it halted (P34): a native dearer than one grant gets through after some.
     pub mut fn resume(budget: Budget): CallResult throws InstanceMisuse {
+        return try this.goOn(budget, Go.On);
+    }
+
+    // `resume`, which a debugger does with a step to go (S12a)
+    internal mut fn goOn(budget: Budget, how: Go): CallResult throws InstanceMisuse {
         try this.take("resume");
         defer {
             this.give();
@@ -955,7 +1000,22 @@ pub class Instance {
             throw InstanceMisuse { reason = f"resume on an instance that is {phaseName(this.at)}" };
         }
         let shared = this.shared;
-        shared.pumping = true;
+        var idling = false;
+        if (let d = shared.debug) {
+            idling = d.idling;
+            d.idling = false;
+            var task = shared.first;
+            if (shared.head < shared.queue.length()) {
+                task = shared.queue[shared.head];
+            }
+            if (let t = task) {
+                if (t.debugId == 0) {
+                    t.debugId = d.numberTask();
+                }
+                d.proceed(how, t.debugId, depthOf(t, t.frames));
+            }
+        }
+        shared.pumping = !idling;
         let fuel = if (budget.fuel < 0) -1 else shared.carry + budget.fuel;
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
@@ -965,6 +1025,9 @@ pub class Instance {
             startBudget(shared, fuel, deadline, alloc);
             return schedule(shared);
         });
+        if (idling) {
+            return this.idled(out);
+        }
         this.settle(out);
         return resultOf(out, this.pending, this.shared);
     }
@@ -1168,6 +1231,7 @@ pub class Instance {
         }
         shared.pumping = false;
         shared.first = null;
+        beginDebug(shared);
         let fuel = budget.fuel;
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
@@ -1176,8 +1240,26 @@ pub class Instance {
             startBudget(shared, fuel, deadline, alloc);
             return schedule(shared);
         });
+        return this.idled(out);
+    }
+
+    // how an `idle` ends: a budget's end and a wait that nothing ends are none of its failures; a
+    // debugger's stop halts it as it halts a call (S12a)
+    mut fn idled(out: Outcome): CallResult {
+        let shared = this.shared;
         match (out) {
-            .Switch | .Suspended => {
+            .Switch => {
+                this.settle(Outcome.Void);
+                return CallResult.Ok(Value.Void);
+            }
+            .Suspended => {
+                if (shared.halt == Halt.Stop) {
+                    if (let d = shared.debug) {
+                        d.idling = true;
+                    }
+                    this.settle(out);
+                    return CallResult.Suspended;
+                }
                 this.settle(Outcome.Void);
                 return CallResult.Ok(Value.Void);
             }
@@ -1208,10 +1290,20 @@ pub class Instance {
             throw InstanceMisuse { reason = f"cancel on an instance that is {phaseName(this.at)}" };
         }
         let shared = this.shared;
-        if (let main = shared.first) {
+        var idling = false;
+        if (let d = shared.debug) {
+            idling = d.idling;
+            d.idling = false;
+        }
+        // a stopped `idle` has no first task: what stands next is given up
+        var given = shared.first;
+        if (idling && shared.head < shared.queue.length()) {
+            given = shared.queue[shared.head];
+        }
+        if (let main = given) {
             giveUp(shared, main);
         }
-        shared.pumping = true;
+        shared.pumping = !idling;
         let fuel = if (budget.fuel < 0) -1 else shared.carry + budget.fuel;
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
@@ -1220,6 +1312,9 @@ pub class Instance {
             startBudget(shared, fuel, deadline, alloc);
             return schedule(shared);
         });
+        if (idling) {
+            return this.idled(out);
+        }
         this.settle(out);
         return resultOf(out, Boundary.Void, shared);
     }
@@ -1309,6 +1404,7 @@ pub class Instance {
     mut fn evaluate(made: ScriptObject, fields: List<FieldDecl>, budget: Budget): Outcome {
         let shared = this.shared;
         resetSpent(shared);
+        keepQuiet(shared);
         let fuel = budget.fuel;
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
@@ -1476,6 +1572,7 @@ pub class Instance {
     mut fn enterTask(main: TaskState, budget: Budget): Outcome {
         let shared = this.shared;
         resetSpent(shared);
+        beginDebug(shared);
         let fuel = budget.fuel;
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
@@ -1673,6 +1770,8 @@ pub class Instance {
         // c: the tasks end where they stand, with `Cancelled`, on the old code and the old data
         this.at = InstancePhase.Running;
         resetSpent(shared);
+        // no stop halts the cancelled tasks, a default or a hook: the new top level does (S12a)
+        keepQuiet(shared);
         // one budget for the whole reload: the task cancel, each default and the new top level
         // spend from it, each starting with what the calls before it left
         let spend = Spend {
@@ -3201,7 +3300,7 @@ fn turns(shared: RunShared): Outcome {
             // deadline a slice's end only looks at the clock (S8b2)
             .Suspended => {
                 shared.head -= 1;
-                if (sliced(shared) && refill(shared)) {
+                if (shared.halt != Halt.Stop && sliced(shared) && refill(shared)) {
                     continue;
                 }
                 return out;
@@ -3351,6 +3450,17 @@ fn askedOf(shared: RunShared, t: TaskState): ScriptError {
     };
     x.r[0] = value;
     x.frames.push(CallFrame { function = -1, pc = 0, baseS = 0, baseR = 0 });
+    // the message is asked for on a task of its own, which no stop may halt (S12a)
+    var quiet = 0;
+    if (let d = shared.debug) {
+        quiet = d.quiet;
+        d.quiet = 1;
+    }
+    defer {
+        if (let d = shared.debug) {
+            d.quiet = quiet;
+        }
+    }
     return match (runTask(x, shared)) {
         .Error(e) => e,
         _ => errorOf(report),
@@ -7043,6 +7153,9 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             // behind code that cleans up: a give-up that waited for it takes hold
             .Stmt => {
                 pc += 1;
+                if (stopsAt(t, shared, frames, fi, pc, a)) {
+                    return suspendAt(t, s, r, fi, pc, bs, br, report, frames);
+                }
             }
             .Poll => {
                 if (t.giveUp == givePending && !shielded(t, module, frames, f, pc)) {
@@ -10097,11 +10210,13 @@ fn overLimit(shared: RunShared): bool {
 /// The bytes the calling thread has allocated since it started (Lyric 5's runtime).
 extern "C" fn threadAllocatedBytes(): int = "lyr_gc_thread_allocated_bytes";
 
-/// What halted a call (S8c): its fuel, its deadline, or its allocation budget.
+/// What halted a call (S8c): its fuel, its deadline, its allocation budget, or its debugger.
 pub enum Halt :: Equatable & Debug {
     Fuel,
     Deadline,
     Memory,
+    /// A debugger's breakpoint, step or pause (S12a).
+    Stop,
 }
 
 /// A wait of `wait` nanoseconds, cut where the call's deadline comes first (S8b2).
@@ -10140,6 +10255,36 @@ fn refill(shared: RunShared): bool {
     shared.carry = 0;
     shared.need = 1;
     return true;
+}
+
+/// S12a: whether task `t` halts at the `stmt` in front of `pc` of function `fi`, a statement of
+/// file `file`. A function of its own, so that the dispatch loop's arm is a call and no more.
+/// None halts in a callback under a function of the host: the VM cannot keep it there.
+fn stopsAt(t: TaskState, shared: RunShared, frames: FrameStack, fi: int, pc: int, file: int): bool {
+    let found = shared.debug;
+    let info = shared.module.debug;
+    if (found == null || info == null || shared.callbackDepth > 0) {
+        return false;
+    }
+    let d = found;
+    if (t.debugId == 0) {
+        t.debugId = d.numberTask();
+    }
+    let line = shared.module.functions[fi].lines[pc - 1];
+    if (!d.reach(t.debugId, depthOf(t, frames), fi, pc - 1, info.files[file], line)) {
+        return false;
+    }
+    shared.halt = Halt.Stop;
+    return true;
+}
+
+/// S12a: the frames under the one task `t` stands in, those of what pulled its coroutine too.
+fn depthOf(t: TaskState, frames: FrameStack): int {
+    var depth = frames.length();
+    for (p in t.pullers) {
+        depth += p.ctx.frames.length() + 1;
+    }
+    return depth;
 }
 
 /// Halts task `t` where the budget ran out (01 S5b; S8b1): its state kept as a wait keeps it, so

@@ -1,12 +1,17 @@
 // A script loaded for debugging (S12a; spec 13 rule 17): what the compiler puts into the module,
 // that it changes nothing the script does, and the tables a debugger reads.
 import std.collections { List };
+import std.task { sleep };
+import std.thread { Thread };
+import std.time { Duration };
 import std.test { assertEq, assertTrue };
 import lyric_script.compiler.checker { EntryForm };
 import lyric_script.embed { compileLoaded, vmOf };
 import lyric_script.loader { loadProgram };
 import lyric_script.vm.asm { disassemble };
-import lyric_script.vm.interp { Budget, CallResult, Instance };
+import lyric_script.vm.debug { Debugger };
+import lyric_script.vm.debugstate { Go, StopReason };
+import lyric_script.vm.interp { Budget, CallResult, Halt, Instance, InstanceMisuse, InstancePhase };
 import lyric_script.vm.module { DebugInfo, Function, Module, check };
 import lyric_script.vm.value { Value };
 
@@ -128,7 +133,7 @@ fn intOf(o: CallResult): int {
 let meanings: string[] = [
     "fn g(x: int) = x + 1\npub fn f(): int {\n    let a = g(0)\n    return { let b = a\n        b * 3 }\n}\n",
     "pub fn f(): int {\n    var x: int\n    if (true) {\n        x = 4\n    } else {\n        return 0\n    }\n    return x\n}\n",
-    "fn g(n: int): int {\n    match (n) {\n        0 => { return 1 }\n        _ => { return g(n - 1) * 2 }\n    }\n}\npub fn f() = g(4)\n",
+    "fn g(n: int): int {\n    if (n == 0) {\n        return 1\n    } else {\n        return g(n - 1) * 2\n    }\n}\npub fn f() = g(4)\n",
     "pub fn f(): int {\n    let h = (x: int) => {\n        let y = x * 2\n        y + 1\n    }\n    return h(match (h(1)) {\n        3 => 10\n        _ => 0\n    })\n}\n",
     "pub fn f(): int {\n    var n = 0\n    for (i in 0..5) {}\n    for (x in [1, 2, 3]) {\n        n += x\n    }\n    do {\n        n += 1\n    } while (n < 10)\n    return n\n}\n",
     "pub fn f(): int {\n    var n = 1\n    let v = {\n        defer { n += 1 }\n        n * 10\n    }\n    if (let y = [v].get(0)) {\n    }\n    return v + n\n}\n",
@@ -148,4 +153,288 @@ fn marksChangeNothingAScriptDoes(): void {
         assertTrue(plain != -999999, source);
         assertEq(answer(source, true), plain);
     }
+}
+
+// an instance of `source` compiled for debugging, its top level not yet run, and its debugger
+fn debugged(source: string): (Instance, Debugger) {
+    let vm = vmOf();
+    let inst = try! vm.load("t.lyrs", source, [], false, null, false, true);
+    return (inst, try! inst.debugger());
+}
+
+// where the call stands: the reason and the line, "" where nothing stopped it
+fn where(d: Debugger): string {
+    if (let s = d.stopped()) {
+        let why = match (s.reason) {
+            .Breakpoint => "break",
+            .Step => "step",
+            .Pause => "pause",
+        };
+        return f"{why} {s.file}:{s.line}";
+    }
+    return "";
+}
+
+fn call(inst: Instance, name: string): CallResult {
+    return try! inst.call(name, [], Budget { });
+}
+
+// goes on `how` until the call ends, and says where each stop was, and the result
+fn walk(d: Debugger, first: CallResult, how: Go): string {
+    let out = List<string>.new();
+    var r = first;
+    while (where(d) != "") {
+        out.push(where(d));
+        r = try! d.resume(Budget { }, how);
+    }
+    out.push(f"{intOf(r)}");
+    return out.toArray().join(", ");
+}
+
+let loop: string = """
+var total = 0
+fn add(n: int): void {
+    total += n
+}
+pub fn f(): int {
+    for (i in 0..3) {
+        add(i)
+    }
+    return total
+}
+""";
+
+@Test
+fn aBreakpointTakesTheNextStatementAndStopsEachTime(): void {
+    let (inst, d) = debugged(loop);
+    assertEq(d.breakAt("t.lyrs", [7, 4, 100]), [7, 6, -1]);
+    assertEq(d.breakAt("other.lyrs", [1]), [-1]);
+    let _ = d.breakAt("t.lyrs", [7]);
+    try! inst.init(Budget { });
+    assertEq(where(d), "");
+    let r = call(inst, "f");
+    assertEq(inst.phase(), InstancePhase.Suspended);
+    assertEq(inst.haltedBy(), Halt.Stop);
+    assertEq(walk(d, r, .On), "break t.lyrs:7, break t.lyrs:7, break t.lyrs:7, 3");
+    assertEq(where(d), "");
+    // the loop's test is a statement on the loop's line
+    let _ = d.breakAt("t.lyrs", [6]);
+    let again = call(inst, "f");
+    assertEq(
+        walk(d, again, .On),
+        "break t.lyrs:6, break t.lyrs:6, break t.lyrs:6, break t.lyrs:6, 6"
+    );
+}
+
+@Test
+fn theTopLevelStopsAsACallDoes(): void {
+    let (inst, d) = debugged(loop);
+    assertEq(d.breakAt("t.lyrs", [1]), [1]);
+    let r = try! inst.init(Budget { });
+    assertEq(where(d), "break t.lyrs:1");
+    let done = try! d.resume(Budget { }, .On);
+    assertEq(inst.phase(), InstancePhase.Ready);
+}
+
+@Test
+fn aStepGoesIntoOverAndOut(): void {
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [7]);
+    let first = call(inst, "f");
+    assertEq(where(d), "break t.lyrs:7");
+    let _ = d.breakAt("t.lyrs", []);
+    let _ = try! d.resume(Budget { }, .Into);
+    assertEq(where(d), "step t.lyrs:3");
+    let _ = try! d.resume(Budget { }, .Out);
+    assertEq(where(d), "step t.lyrs:6");
+    let _ = try! d.resume(Budget { }, .Over);
+    assertEq(where(d), "step t.lyrs:7");
+    let _ = try! d.resume(Budget { }, .Over);
+    assertEq(where(d), "step t.lyrs:6");
+    let r = try! d.resume(Budget { }, .On);
+    assertEq(intOf(r), 3);
+}
+
+let deep: string = """
+fn down(n: int): int {
+    if (n == 0) {
+        return 0
+    }
+    let r = down(n - 1)
+    return r + 1
+}
+pub fn f() = down(3)
+""";
+
+@Test
+fn aStepOverARecursionStaysInItsFrame(): void {
+    let (inst, d) = debugged(deep);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [5]);
+    let first = call(inst, "f");
+    let _ = d.breakAt("t.lyrs", []);
+    let _ = try! d.resume(Budget { }, .Over);
+    assertEq(where(d), "step t.lyrs:6");
+    let r = try! d.resume(Budget { }, .Out);
+    assertEq(intOf(r), 3);
+    // a breakpoint on the way stops first
+    let _ = d.breakAt("t.lyrs", [5]);
+    let again = call(inst, "f");
+    let _ = try! d.resume(Budget { }, .Over);
+    assertEq(where(d), "break t.lyrs:5");
+    try! inst.abort();
+}
+
+@Test
+fn aPauseStopsTheNextStatement(): void {
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    d.pause();
+    let r = call(inst, "f");
+    assertEq(where(d), "pause t.lyrs:6");
+    assertEq(intOf(try! d.resume(Budget { }, .On)), 3);
+}
+
+@Test
+fn aPauseFromAnotherThreadStopsARunningCall(): void {
+    let (inst, d) = debugged(
+        "pub fn spin(): void {\n    var n = 0\n    while (true) {\n        n += 1\n    }\n}\n"
+    );
+    try! inst.init(Budget { });
+    let pauser = Thread.spawn(() => {
+        try? sleep(Duration.ofMillis(100));
+        d.pause();
+    });
+    let _ = try! inst.call("spin", [], Budget { deadline = Duration.ofMillis(20000) });
+    assertEq(inst.haltedBy(), Halt.Stop);
+    assertTrue(where(d).startsWith("pause t.lyrs:"), where(d));
+    try! inst.abort();
+}
+
+@Test
+fn aBudgetsHaltIsNoStopAndGoesOnToOne(): void {
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [9]);
+    let r = try! inst.call("f", [], Budget { fuel = 2 });
+    assertEq(inst.haltedBy(), Halt.Fuel);
+    assertEq(where(d), "");
+    let _ = try! d.resume(Budget { }, .On);
+    assertEq(where(d), "break t.lyrs:9");
+    assertEq(intOf(try! inst.resume(Budget { })), 3);
+}
+
+@Test
+fn aStoppedCallIsGivenUp(): void {
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [7]);
+    let r = call(inst, "f");
+    let _ = try! inst.cancel(Budget { });
+    assertEq(inst.phase(), InstancePhase.Ready);
+    assertEq(where(d), "");
+}
+
+@Test
+fn aStartedCallStepsToItsStop(): void {
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [9]);
+    let step = try! inst.start("f", [], Budget { });
+    match (step) {
+        .Done(.Suspended) => { }
+        _ => assertTrue(false, "a stop ends the step"),
+    }
+    assertEq(where(d), "break t.lyrs:9");
+}
+
+let ticker: string = """
+var ticks = 0
+spawnDetached {
+    while (ticks < 3) {
+        sleep(Duration.ofMillis(1))
+        ticks += 1
+    }
+}
+pub fn get(): int = ticks
+""";
+
+@Test
+fn anIdleStopsAndGoesOnAsAnIdle(): void {
+    let (inst, d) = debugged(ticker);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [5]);
+    var rounds = 0;
+    var stops = 0;
+    while (rounds < 2000 && stops < 3) {
+        var r = try! inst.idle(Budget { });
+        while (where(d) != "") {
+            assertEq(inst.phase(), InstancePhase.Suspended);
+            stops += 1;
+            r = try! d.resume(Budget { }, .On);
+        }
+        match (r) {
+            .Ok(_) => { }
+            _ => assertTrue(false, "idle did not give Ok"),
+        }
+        assertEq(inst.phase(), InstancePhase.Ready);
+        try? sleep(Duration.ofMillis(1));
+        rounds += 1;
+    }
+    assertEq(stops, 3);
+}
+
+let tasks: string = """
+var seen = 0
+fn note(n: int): void {
+    seen += n
+}
+pub fn f(): int {
+    let t = spawn {
+        note(10)
+    }
+    note(1)
+    t.await()
+    return seen
+}
+""";
+
+@Test
+fn aStepStaysInItsTaskAndABreakpointStopsAny(): void {
+    let (inst, d) = debugged(tasks);
+    try! inst.init(Budget { });
+    let _ = d.breakAt("t.lyrs", [6]);
+    let r = call(inst, "f");
+    let _ = d.breakAt("t.lyrs", []);
+    // over a spawn: the new task's statements are not this one's
+    assertEq(
+        walk(d, r, .Into),
+        "break t.lyrs:6, step t.lyrs:9, step t.lyrs:3, step t.lyrs:10, step t.lyrs:11, 11"
+    );
+    let _ = d.breakAt("t.lyrs", [3]);
+    let again = call(inst, "f");
+    assertEq(walk(d, again, .On), "break t.lyrs:3, break t.lyrs:3, 22");
+}
+
+@Test
+fn theDebuggersMistakesAreThrown(): void {
+    let vm = vmOf();
+    let plain = try! vm.load("t.lyrs", loop);
+    var refused = false;
+    try {
+        let _ = plain.debugger();
+    } catch (e: InstanceMisuse) {
+        refused = true;
+    }
+    assertTrue(refused, "no debugger without the option");
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    var twice = false;
+    try {
+        let _ = d.resume(Budget { }, .Into);
+    } catch (e: InstanceMisuse) {
+        twice = true;
+    }
+    assertTrue(twice, "no resume of a ready instance");
 }

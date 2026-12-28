@@ -1,0 +1,150 @@
+//! What the VM asks before each statement of an instance that has a debugger (S12a; spec 13 rule
+//! 17): whether to halt there. It knows no task and no register, only the numbers that tell one
+//! statement from another; `vm.debug` is what a host holds.
+
+import std.collections { Map, Set };
+import std.sync { Atomic };
+
+/// Why a run stopped: a breakpoint, the end of a step, or a pause.
+pub enum StopReason :: Equatable & Debug {
+    Breakpoint,
+    Step,
+    Pause,
+}
+
+/// Where a run stopped: why, and the file and line of the statement it stands before.
+pub struct Stop :: [Debug] {
+    reason: StopReason,
+    file: string,
+    line: int,
+}
+
+/// How a resumed run goes on: to the next breakpoint; to the next statement, going into calls;
+/// to the next statement of this frame or one that called it; or to the next statement of a
+/// caller.
+pub enum Go :: Equatable & Debug {
+    On,
+    Into,
+    Over,
+    Out,
+}
+
+/// The statement a run passed last, so that a line stops once a pass.
+struct Passed {
+    task: int,
+    depth: int,
+    function: int,
+    line: int,
+    pc: int,
+}
+
+/// The breakpoints and the step under way of one instance.
+pub class DebugState {
+    // the lines that stop, by file; "" is the entry's
+    breaks: Map<string, Set<int>> = Map<string, Set<int>>.new(),
+    // set from any thread, taken by the next statement
+    paused: Atomic<bool> = Atomic<bool>.new(false),
+    var go: Go = Go.On,
+    // the task and the frame the step under way started in
+    var stepTask: int = 0,
+    var stepDepth: int = 0,
+    var last: Passed = Passed { task = 0, depth = 0, function = -1, line = 0, pc = 0 },
+    /// Where the run stopped last; none once it went on.
+    var stopped: ?Stop = null,
+    /// How deep the run is in code no stop may halt: a default, a hook, a cancelled task.
+    var quiet: int = 0,
+    /// Whether the call that stopped is an `idle`, which ends as one when it goes on.
+    var idling: bool = false,
+    var tasks: int = 0,
+
+    /// A number for a task, never 0.
+    pub mut fn numberTask(): int {
+        this.tasks += 1;
+        return this.tasks;
+    }
+
+    /// Replaces the breakpoints of `file` with `lines`.
+    pub fn setLines(file: string, lines: int[]): void {
+        let set = Set<int>.new();
+        for (l in lines) {
+            set.insert(l);
+        }
+        this.breaks.insert(file, set);
+    }
+
+    /// The next statement stops.
+    pub fn pause(): void {
+        let paused = this.paused;
+        paused.store(true);
+    }
+
+    /// The run goes on `how`; a step measures from where it stands now, `task` at `depth`.
+    pub mut fn proceed(how: Go, task: int, depth: int): void {
+        this.go = how;
+        this.stepTask = task;
+        this.stepDepth = depth;
+        this.stopped = null;
+    }
+
+    /// Forgets the statement passed last: what runs next is another call.
+    pub mut fn forget(): void {
+        this.last = Passed { task = 0, depth = 0, function = -1, line = 0, pc = 0 };
+    }
+
+    /// The run is before the statement at `line` of `file`, the instruction `pc` of `function`,
+    /// in `task` with `depth` frames under it. Whether it stops; where it does, `stopped` says
+    /// why. A line stops once a pass: not again until the run left it, came back by a jump or
+    /// entered another frame.
+    pub mut fn reach(task: int, depth: int, function: int, pc: int, file: string, line: int): bool {
+        if (this.quiet > 0) {
+            return false;
+        }
+        let was = this.last;
+        this.last = Passed {
+            task = task,
+            depth = depth,
+            function = function,
+            line = line,
+            pc = pc,
+        };
+        let samePass = was.task == task
+            && was.depth == depth
+            && was.function == function
+            && was.line == line
+            && pc > was.pc;
+        if (samePass) {
+            return false;
+        }
+        let paused = this.paused;
+        var reason = StopReason.Step;
+        if (paused.compareAndSet(true, false)) {
+            reason = StopReason.Pause;
+        } else if (this.breaksAt(file, line)) {
+            reason = StopReason.Breakpoint;
+        } else if (!this.stepEnds(task, depth)) {
+            return false;
+        }
+        this.go = Go.On;
+        this.stopped = Stop { reason = reason, file = file, line = line };
+        return true;
+    }
+
+    fn breaksAt(file: string, line: int): bool {
+        if (let lines = this.breaks[file]) {
+            return lines.contains(line);
+        }
+        return false;
+    }
+
+    fn stepEnds(task: int, depth: int): bool {
+        if (task != this.stepTask) {
+            return false;
+        }
+        return match (this.go) {
+            .On => false,
+            .Into => true,
+            .Over => depth <= this.stepDepth,
+            .Out => depth < this.stepDepth,
+        };
+    }
+}

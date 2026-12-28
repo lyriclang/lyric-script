@@ -9,7 +9,7 @@ import lyric_script.compiler.checker { EntryForm };
 import lyric_script.embed { compileLoaded, vmOf };
 import lyric_script.loader { loadProgram };
 import lyric_script.vm.asm { disassemble };
-import lyric_script.vm.debug { Debugger };
+import lyric_script.vm.debug { Debugger, Frame, Variable };
 import lyric_script.vm.debugstate { Go, StopReason };
 import lyric_script.vm.interp { Budget, CallResult, Halt, Instance, InstanceMisuse, InstancePhase };
 import lyric_script.vm.module { DebugInfo, Function, Module, check };
@@ -437,4 +437,250 @@ fn theDebuggersMistakesAreThrown(): void {
         twice = true;
     }
     assertTrue(twice, "no resume of a ready instance");
+}
+
+// the frames as `function:line`, the innermost first
+fn trace(d: Debugger): string {
+    let out = List<string>.new();
+    let frames = try! d.frames();
+    for (f in frames) {
+        out.push(f"{f.function}:{f.line}");
+    }
+    return out.toArray().join(" ");
+}
+
+// variables as `name: type = text`, one per line
+fn shownVars(vars: Variable[]): string {
+    let out = List<string>.new();
+    for (v in vars) {
+        out.push(f"{v.name}: {v.type} = {v.text}");
+    }
+    return out.toArray().join("\n");
+}
+
+fn find(vars: Variable[], name: string): Variable {
+    for (v in vars) {
+        if (v.name == name) {
+            return v;
+        }
+    }
+    assertTrue(false, f"no variable {name} in {shownVars(vars)}");
+    return vars[0];
+}
+
+// runs `f` of `source` up to the breakpoint at `line`
+fn atLine(source: string, line: int): (Instance, Debugger) {
+    let (inst, d) = debugged(source);
+    try! inst.init(Budget { });
+    assertEq(d.breakAt("t.lyrs", [line]), [line]);
+    let _ = call(inst, "f");
+    assertEq(where(d), f"break t.lyrs:{line}");
+    return (inst, d);
+}
+
+let kinds: string = """
+import std.collections { Map };
+enum Colour { Red, Green }
+enum Shape { Dot, Circle(float) }
+class Point {
+    var x: int
+    var y: int
+}
+struct Pair { a: int, b: string }
+var top = 7
+pub fn f(): int {
+    let i = -3
+    let x = 1.5
+    let yes = true
+    let c = 'c'
+    let s = "a\\"b"
+    let none: ?int = null
+    let some: ?int = 4
+    let word: ?string = "w"
+    let t = (1, "two")
+    let colour = Colour.Green
+    let shape = Shape.Circle(2.0)
+    let p = Point { x = 1, y = 2 }
+    let pair = Pair { a = 5, b = "five" }
+    let list = [1, 2, 3]
+    let m = Map<string, int>.new()
+    m["one"] = 1
+    m["two"] = 2
+    return i + top
+}
+""";
+
+@Test
+fn everyKindOfValueIsRead(): void {
+    let (inst, d) = atLine(kinds, 28);
+    let vars = try! d.variables(0);
+    assertEq(
+        shownVars(vars),
+        "i: int = -3\nx: float = 1.5\nyes: bool = true\nc: char = 'c'\ns: string = \"a\\\"b\"\n"
+            + "none: ?int = null\nsome: ?int = 4\nword: ?string = \"w\"\nt: (int, string) = (1, \"two\")\n"
+            + "colour: Colour = Green\nshape: Shape = Shape.Circle\np: Point = Point\npair: Pair = Pair\n"
+            + "list: int[] = [1, 2, 3] (3)\nm: Map<string, int> = {\"one\": 1, \"two\": 2} (2)"
+    );
+    assertEq(shownVars(try! d.children(find(vars, "p").ref)), "x: int = 1\ny: int = 2");
+    assertEq(
+        shownVars(try! d.children(find(vars, "pair").ref)),
+        "a: int = 5\nb: string = \"five\""
+    );
+    assertEq(shownVars(try! d.children(find(vars, "t").ref)), "0: int = 1\n1: string = \"two\"");
+    assertEq(shownVars(try! d.children(find(vars, "list").ref, 1, 1)), "1: int = 2");
+    assertEq(shownVars(try! d.children(find(vars, "m").ref)), "\"one\": int = 1\n\"two\": int = 2");
+    assertEq(find(vars, "i").ref, 0);
+    assertEq(shownVars(try! d.globals()), "top: int = 7");
+    assertEq(trace(d), "f:28");
+    assertEq(intOf(try! d.resume(Budget { }, .On)), 4);
+    var stale = false;
+    try {
+        let _ = d.children(find(vars, "p").ref);
+    } catch (e: InstanceMisuse) {
+        stale = true;
+    }
+    assertTrue(stale, "a ref outlived the run");
+}
+
+let scopes: string = """
+fn outer(n: int): int {
+    let base = 10
+    var counted = 0
+    let add = (k: int) => {
+        counted += 1
+        base + k
+    }
+    if (n > 0) {
+        let base = "inner"
+        return add(n)
+    }
+    let late = 1
+    return late
+}
+pub fn f() = outer(1)
+""";
+
+@Test
+fn shadowedAndCapturedNamesAreRead(): void {
+    let (inst, d) = atLine(scopes, 10);
+    assertEq(trace(d), "outer:10 f:15");
+    let here = try! d.variables(0);
+    assertEq(find(here, "base").text, "\"inner\"");
+    assertEq(find(here, "n").text, "1");
+    assertTrue(!shownVars(here).contains("late"), shownVars(here));
+    let _ = d.breakAt("t.lyrs", [6]);
+    let _ = try! d.resume(Budget { }, .On);
+    assertEq(where(d), "break t.lyrs:6");
+    let inner = try! d.variables(0);
+    assertEq(find(inner, "k").text, "1");
+    assertEq(find(inner, "base").text, "10");
+    assertEq(find(inner, "counted").text, "1");
+    // the caller's frame, under the lambda's
+    assertEq(find(try! d.variables(1), "n").text, "1");
+    try! inst.abort();
+}
+
+let generic: string = """
+class Box {
+    var v: int
+}
+fn pick<T>(a: T, b: T): T {
+    let c = a
+    return b
+}
+fn count(): Coroutine<int> {
+    var i = 0
+    while (i < 3) {
+        yield i
+        i += 1
+    }
+}
+pub fn f(): int {
+    let x = pick(Box { v = 1 }, Box { v = 2 })
+    let y = pick(3, 4)
+    var sum = 0
+    for (k in count()) {
+        sum += k
+    }
+    return x.v + y + sum
+}
+""";
+
+@Test
+fn genericAndCoroutineFramesAreRead(): void {
+    let (inst, d) = atLine(generic, 6);
+    let shared = try! d.variables(0);
+    assertEq(find(shared, "a").type, "T");
+    assertEq(find(shared, "a").text, "Box");
+    assertEq(shownVars(try! d.children(find(shared, "a").ref)), "v: int = 1");
+    let _ = try! d.resume(Budget { }, .On);
+    assertEq(where(d), "break t.lyrs:6");
+    assertEq(find(try! d.variables(0), "a").text, "3");
+    let _ = d.breakAt("t.lyrs", [12]);
+    let _ = try! d.resume(Budget { }, .On);
+    assertEq(where(d), "break t.lyrs:12");
+    assertEq(trace(d), "<coroutine>:12 f:19");
+    assertEq(find(try! d.variables(1), "sum").text, "0");
+    try! inst.abort();
+}
+
+let big: string = """
+class Node {
+    var next: ?Node
+}
+pub fn f(): int {
+    let n = Node { next = null }
+    n.next = n
+    let list = [0]
+    for (k in 1..10000) {
+        list.push(k)
+    }
+    let long = "x".repeat(500)
+    return list.length()
+}
+""";
+
+@Test
+fn aValueThatHoldsItselfAndALongListAreRead(): void {
+    let (inst, d) = atLine(big, 12);
+    let vars = try! d.variables(0);
+    assertEq(find(vars, "list").text, "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, …] (10000)");
+    assertEq(
+        shownVars(try! d.children(find(vars, "list").ref, 9998)),
+        "9998: int = 9998\n9999: int = 9999"
+    );
+    assertTrue(find(vars, "long").text.endsWith("x…\""), find(vars, "long").text);
+    var node = find(vars, "n");
+    var k = 0;
+    while (k < 5) {
+        node = find(try! d.children(node.ref), "next");
+        assertEq(node.text, "Node");
+        k += 1;
+    }
+}
+
+@Test
+fn aBudgetsHaltHasItsFrames(): void {
+    let (inst, d) = debugged(deep);
+    try! inst.init(Budget { });
+    let _ = try! inst.call("f", [], Budget { fuel = 3 });
+    assertEq(inst.haltedBy(), Halt.Fuel);
+    assertTrue(trace(d).endsWith(" f:8"), trace(d));
+    assertTrue(trace(d).startsWith("down:"), trace(d));
+    let _ = try! d.variables(0);
+}
+
+@Test
+fn framesAndVariablesOfAReadyInstance(): void {
+    let (inst, d) = debugged(loop);
+    try! inst.init(Budget { });
+    assertEq(trace(d), "");
+    var none = false;
+    try {
+        let _ = d.variables(0);
+    } catch (e: InstanceMisuse) {
+        none = true;
+    }
+    assertTrue(none, "there is no frame");
+    assertEq(shownVars(try! d.globals()), "total: int = 0");
 }

@@ -4,9 +4,63 @@
 
 import std.collections { List, Set };
 import lyric_script.vm.debugstate { DebugState, Go, Stop };
-import lyric_script.vm.interp { Budget, CallResult, Halt, Instance, InstanceMisuse };
-import lyric_script.vm.module { Module };
+import lyric_script.vm.heap { HeapRef, Nil, ScriptArray, ScriptObject, ScriptString, nil };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    FrameStack,
+    Halt,
+    Instance,
+    InstanceMisuse,
+    InstancePhase,
+    RunShared,
+    TaskState,
+};
+import lyric_script.vm.module { DebugField, DebugInfo, DebugKind, DebugObject, Function, Module };
 import lyric_script.vm.op { Op };
+
+/// A frame of a halted call: the function, and the file and line of the statement it stands at.
+pub struct Frame :: [Debug] {
+    function: string,
+    file: string,
+    line: int,
+}
+
+/// A value a debugger reads: its name, the text of its type, the value in short form, and `ref`,
+/// which `children` takes; 0 for a value without parts.
+pub struct Variable :: [Debug] {
+    name: string,
+    type: string,
+    text: string,
+    ref: int,
+}
+
+// a frame as the registers hold it
+struct RawFrame {
+    function: int,
+    pc: int,
+    s: uint64[],
+    r: HeapRef[],
+    bs: int,
+    br: int,
+}
+
+// what `children` can take apart: an object, a list, a map or the parts of a tuple
+enum Parts {
+    Object(ScriptObject, DebugObject),
+    Elements(ScriptArray, int),
+    Entries(ScriptArray, ScriptArray, ScriptArray, int, int),
+    Tuple(int, uint64[], HeapRef[]),
+}
+
+/// How many characters of a string a value's text holds.
+let shownChars: int = 200;
+
+/// How many elements of a list, a map or a tuple a value's text holds.
+let shownElements: int = 10;
+
+/// How deep a value's text goes into lists, tuples and maps: a value may hold itself.
+let shownDepth: int = 3;
 
 extend Instance {
     /// The debugger of this instance. `InstanceMisuse` where the script was not compiled for one.
@@ -22,6 +76,9 @@ extend Instance {
 pub class Debugger {
     instance: Instance,
     state: DebugState,
+    // what the `ref`s of the last reading stand for, and the run they were given in
+    refs: List<Parts> = List<Parts>.new(),
+    var readAt: int = 0,
 
     /// Replaces the breakpoints of `file` by one at each of `lines`, and says for each the line it
     /// took: the first at or after it that has a statement, -1 where none does. `file` is the name
@@ -73,6 +130,754 @@ pub class Debugger {
         }
         return null;
     }
+
+    /// The frames of the halted call, the innermost first, the standard library's among them; those
+    /// of a coroutine before those of what pulled it. Empty where no call is halted.
+    pub fn frames(): Frame[] throws InstanceMisuse {
+        var instance = this.instance;
+        try instance.take("frames");
+        defer {
+            instance.give();
+        }
+        let out = List<Frame>.new();
+        let module = instance.runningModule();
+        for (f in this.rawFrames()) {
+            let callee = module.functions[f.function];
+            let line = if (f.pc >= 0 && f.pc < callee.lines.length()) callee.lines[f.pc] else 0;
+            out.push(
+                Frame { function = callee.name, file = fileOf(module, callee, f.pc), line = line }
+            );
+        }
+        return out.toArray();
+    }
+
+    /// The variables bound in frame `frame` of `frames`, the innermost 0, each name once: the one
+    /// that shadows the others. The standard library's frames have none. A frame there is none of is
+    /// the host's mistake.
+    pub fn variables(frame: int): Variable[] throws InstanceMisuse {
+        var instance = this.instance;
+        try instance.take("variables");
+        defer {
+            instance.give();
+        }
+        let frames = this.rawFrames();
+        if (frame < 0 || frame >= frames.length()) {
+            throw InstanceMisuse { reason = f"there is no frame {frame}" };
+        }
+        this.fresh();
+        let module = instance.runningModule();
+        let at = frames[frame];
+        let callee = module.functions[at.function];
+        let out = List<Variable>.new();
+        if (module.debug == null) {
+            return out.toArray();
+        }
+        let info = module.debug!;
+        // of the locals of one name bound here, the one bound last shadows the others
+        let bound = List<(int, Variable)>.new();
+        var k = 0;
+        for (l in callee.locals) {
+            var shadowed = !(at.pc >= l.from && at.pc < l.to);
+            var j = 0;
+            for (other in callee.locals) {
+                if (j != k && other.name == l.name && at.pc >= other.from && at.pc < other.to) {
+                    shadowed = shadowed || other.from > l.from || (other.from == l.from && j > k);
+                }
+                j += 1;
+            }
+            k += 1;
+            if (shadowed || l.type < 0 || l.type >= info.types.length()) {
+                continue;
+            }
+            let t = info.types[l.type];
+            var ss: uint64[] = [];
+            var rs: HeapRef[] = [];
+            if (l.captured) {
+                let env = refAt(at.r, at.br);
+                if (env is ScriptObject) {
+                    if (l.boxed) {
+                        let box = refAt(env.refs, l.r);
+                        if (box is ScriptObject) {
+                            ss = slotsAt(box.scalars, 0, t.ns);
+                            rs = refsAt(box.refs, 0, t.nr);
+                        }
+                    } else {
+                        ss = slotsAt(env.scalars, l.s, t.ns);
+                        rs = refsAt(env.refs, l.r, t.nr);
+                    }
+                }
+            } else if (l.boxed) {
+                let box = refAt(at.r, at.br + l.r);
+                if (box is ScriptObject) {
+                    ss = slotsAt(box.scalars, 0, t.ns);
+                    rs = refsAt(box.refs, 0, t.nr);
+                }
+            } else {
+                ss = slotsAt(at.s, at.bs + l.s, t.ns);
+                rs = refsAt(at.r, at.br + l.r, t.nr);
+            }
+            // in the order they were bound: the compiler lists those of a block as it ends
+            var at2 = bound.length();
+            while (at2 > 0 && bound[at2 - 1].0 > l.from) {
+                at2 -= 1;
+            }
+            bound.insert(at2, (l.from, this.variable(info, l.name, l.type, ss, rs)));
+        }
+        for ((_, v) in bound) {
+            out.push(v);
+        }
+        return out.toArray();
+    }
+
+    /// The top-level bindings of the script's modules, those whose initializer has run. Only while
+    /// no call runs.
+    pub fn globals(): Variable[] throws InstanceMisuse {
+        var instance = this.instance;
+        try instance.take("globals");
+        defer {
+            instance.give();
+        }
+        this.fresh();
+        let shared = instance.shared;
+        let module = shared.module;
+        let out = List<Variable>.new();
+        if (module.debug == null) {
+            return out.toArray();
+        }
+        let info = module.debug!;
+        var k = 0;
+        for (g in module.state) {
+            let n = k;
+            k += 1;
+            if (n >= info.globals.length() || !writtenName(g.name)) {
+                continue;
+            }
+            let id = info.globals[n];
+            if (id < 0 || id >= info.types.length()) {
+                continue;
+            }
+            let t = info.types[id];
+            let rs = refsAt(shared.gr, g.firstR, t.nr);
+            // where the top level did not run to its end, a reference not yet set is `nil`
+            if (!shared.whole && t.kind != DebugKind.Optional && rs.length() > 0 && rs[0] is Nil) {
+                continue;
+            }
+            out.push(this.variable(info, g.name, id, slotsAt(shared.gs, g.firstS, t.ns), rs));
+        }
+        return out.toArray();
+    }
+
+    /// The parts of the value `ref` names, `count` from the one at `from`: the fields of an object,
+    /// the elements of a list by their index, the values of a map by their keys, a tuple's
+    /// elements. A `ref` lasts until the instance runs again; another is the host's mistake.
+    pub fn children(ref: int, from: int = 0, count: int = 100): Variable[] throws InstanceMisuse {
+        var instance = this.instance;
+        try instance.take("children");
+        defer {
+            instance.give();
+        }
+        if (ref <= 0 || ref > this.refs.length() || this.readAt != instance.shared.runs) {
+            throw InstanceMisuse { reason = f"there is no value {ref}: the instance ran since" };
+        }
+        let module = instance.runningModule();
+        let out = List<Variable>.new();
+        if (module.debug == null) {
+            return out.toArray();
+        }
+        let info = module.debug!;
+        // no value has more parts than this; the sum cannot overflow
+        let most = 1000000000;
+        let first = if (from < 0) 0 else if (from > most) most else from;
+        let last = first + (if (count < 0) 0 else if (count > most) most else count);
+        match (this.refs[ref - 1]) {
+            .Object(o, shape) => {
+                var k = 0;
+                for (field in shape.fields) {
+                    if (k >= first
+                        && k < last
+                        && field.type >= 0
+                        && field.type < info.types.length()) {
+                        let t = info.types[field.type];
+                        out.push(
+                            this.variable(
+                                info,
+                                field.name,
+                                field.type,
+                                slotsAt(o.scalars, field.s, t.ns),
+                                refsAt(o.refs, field.r, t.nr)
+                            )
+                        );
+                    }
+                    k += 1;
+                }
+            }
+            .Elements(a, type) => {
+                var k = first;
+                while (k < last && k < a.n) {
+                    out.push(this.element(info, f"{k}", type, a, k));
+                    k += 1;
+                }
+            }
+            .Entries(keys, values, live, kType, vType) => {
+                var k = 0;
+                var n = 0;
+                while (n < last && k < keys.n) {
+                    if (alive(live, k)) {
+                        if (n >= first) {
+                            let key = this.element(info, f"key {n}", kType, keys, k);
+                            if (key.ref > 0) {
+                                out.push(key);
+                            }
+                            out.push(this.element(info, key.text, vType, values, k));
+                        }
+                        n += 1;
+                    }
+                    k += 1;
+                }
+            }
+            .Tuple(type, ss, rs) => {
+                var s = 0;
+                var r = 0;
+                var k = 0;
+                for (part in info.types[type].parts) {
+                    let t = info.types[part];
+                    if (k >= first && k < last) {
+                        out.push(
+                            this.variable(
+                                info,
+                                f"{k}",
+                                part,
+                                slotsAt(ss, s, t.ns),
+                                refsAt(rs, r, t.nr)
+                            )
+                        );
+                    }
+                    s += t.ns;
+                    r += t.nr;
+                    k += 1;
+                }
+            }
+        }
+        return out.toArray();
+    }
+
+    // the `ref`s of a run before are gone
+    fn fresh(): void {
+        if (this.readAt != this.instance.shared.runs) {
+            this.refs.clear();
+            this.readAt = this.instance.shared.runs;
+        }
+    }
+
+    // the frames of the halted call: the task that goes on first, its innermost frame first
+    fn rawFrames(): List<RawFrame> {
+        let out = List<RawFrame>.new();
+        let instance = this.instance;
+        if (instance.phase() != InstancePhase.Suspended) {
+            return out;
+        }
+        let shared = instance.shared;
+        var next = shared.first;
+        if (shared.head < shared.queue.length()) {
+            next = shared.queue[shared.head];
+        }
+        if (next == null) {
+            return out;
+        }
+        let t = next;
+        // a debugger's halt stands behind its `stmt`, a budget's before the instruction it runs
+        let pc = if (shared.halt == Halt.Stop) t.pc - 1 else t.pc;
+        out.push(RawFrame { function = t.fi, pc = pc, s = t.s, r = t.r, bs = t.bs, br = t.br });
+        callers(out, t.frames, t.s, t.r);
+        var k = t.pullers.length() - 1;
+        while (k >= 0) {
+            let x = t.pullers[k].ctx;
+            out.push(
+                RawFrame { function = x.fi, pc = x.pc - 1, s = x.s, r = x.r, bs = x.bs, br = x.br }
+            );
+            callers(out, x.frames, x.s, x.r);
+            k -= 1;
+        }
+        return out;
+    }
+
+    // the value of type `id` in the slots `ss` and `rs`, under `name`
+    fn variable(info: DebugInfo, name: string, id: int, ss: uint64[], rs: HeapRef[]): Variable {
+        let t = info.types[id];
+        return Variable {
+            name = name,
+            type = t.text,
+            text = this.text(info, id, ss, rs, 0),
+            ref = this.refOf(info, id, ss, rs),
+        };
+    }
+
+    // element `k` of the list `a` of the type `type`; -1 where the list alone says what it holds
+    fn element(info: DebugInfo, name: string, type: int, a: ScriptArray, k: int): Variable {
+        let ss = slotsAt(a.s.toArray(), k * a.ns, a.ns);
+        let rs = refsAt(a.r.toArray(), k * a.nr, a.nr);
+        if (type >= 0
+            && type < info.types.length()
+            && info.types[type].ns == a.ns
+            && info.types[type].nr == a.nr) {
+            return this.variable(info, name, type, ss, rs);
+        }
+        let v = if (rs.length() == 1 && a.ns == 0) rs[0] else null;
+        return Variable {
+            name = name,
+            type = "?",
+            text = if (v == null) "?" else this.dynamic(info, v, 0),
+            ref = if (v == null) 0 else this.dynamicRef(info, v),
+        };
+    }
+
+    // a value in short form
+    fn text(info: DebugInfo, id: int, ss: uint64[], rs: HeapRef[], depth: int): string {
+        let t = info.types[id];
+        if (ss.length() < t.ns || rs.length() < t.nr) {
+            return "?";
+        }
+        match (t.kind) {
+            .Int => {
+                return if (ss.length() > 0) f"{ss[0] as int}" else "?";
+            }
+            .Float => {
+                return if (ss.length() > 0) f"{float.fromBits(ss[0])}" else "?";
+            }
+            .Bool => {
+                return if (ss.length() > 0) f"{ss[0] != 0}" else "?";
+            }
+            .Char => {
+                return if (ss.length() > 0) f"'{charOf(ss[0])}'" else "?";
+            }
+            .Enum => {
+                let k = if (ss.length() > 0) ss[0] as int else -1;
+                return if (k >= 0 && k < t.names.length()) t.names[k] else "?";
+            }
+            .Str => {
+                return if (rs.length() > 0) this.dynamic(info, rs[0], depth) else "?";
+            }
+            .Optional => {
+                if (let (inner, s, r) = present(info, id, ss, rs)) {
+                    return this.text(info, inner, s, r, depth);
+                }
+                return "null";
+            }
+            .Tuple => {
+                if (depth >= shownDepth) {
+                    return "(…)";
+                }
+                let parts = List<string>.new();
+                var s = 0;
+                var r = 0;
+                for (part in t.parts) {
+                    let p = info.types[part];
+                    parts.push(
+                        this.text(info, part, slotsAt(ss, s, p.ns), refsAt(rs, r, p.nr), depth + 1)
+                    );
+                    s += p.ns;
+                    r += p.nr;
+                }
+                return f"({joined(parts)})";
+            }
+            .List => {
+                if (rs.length() > 0) {
+                    let list = rs[0];
+                    if (list is ScriptArray) {
+                        return this.listText(info, t.parts[0], list, depth);
+                    }
+                }
+                return "null";
+            }
+            .Map => {
+                if (rs.length() > 0) {
+                    if (let (keys, values, live) = mapParts(
+                        info,
+                        this.instance.runningModule(),
+                        rs[0]
+                    )) {
+                        return this.mapText(
+                            info,
+                            t.parts[0],
+                            t.parts[1],
+                            keys,
+                            values,
+                            live,
+                            depth
+                        );
+                    }
+                }
+                return t.text;
+            }
+            .Object => {
+                return if (rs.length() > 0) this.dynamic(info, rs[0], depth) else t.text;
+            }
+            .Other => {
+                // a shape the tables do not read: the value's own word, or none
+                return if (rs.length() == 1 && t.ns == 0) this.dynamic(info, rs[0], depth)
+                    else t.text;
+            }
+        }
+    }
+
+    // a value that says itself what it is
+    fn dynamic(info: DebugInfo, v: HeapRef, depth: int): string {
+        if (v is Nil) {
+            return "null";
+        }
+        if (v is ScriptString) {
+            return quoted(v.text);
+        }
+        if (v is ScriptArray) {
+            return this.listText(info, -1, v, depth);
+        }
+        if (v is ScriptObject) {
+            if (let shape = shapeOf(info, this.instance.runningModule(), v)) {
+                if (shape.boxed && shape.fields.length() == 1 && depth < shownDepth) {
+                    let field = shape.fields[0];
+                    if (field.type >= 0 && field.type < info.types.length()) {
+                        let t = info.types[field.type];
+                        return this.text(
+                            info,
+                            field.type,
+                            slotsAt(v.scalars, field.s, t.ns),
+                            refsAt(v.refs, field.r, t.nr),
+                            depth + 1
+                        );
+                    }
+                }
+            }
+            return v.typeDesc.name;
+        }
+        if (let d = v.desc()) {
+            return d.name;
+        }
+        return "<value>";
+    }
+
+    fn listText(info: DebugInfo, type: int, a: ScriptArray, depth: int): string {
+        if (depth >= shownDepth) {
+            return f"[…] ({a.n})";
+        }
+        let parts = List<string>.new();
+        var k = 0;
+        while (k < a.n && k < shownElements) {
+            let ss = slotsAt(a.s.toArray(), k * a.ns, a.ns);
+            let rs = refsAt(a.r.toArray(), k * a.nr, a.nr);
+            if (type >= 0
+                && type < info.types.length()
+                && info.types[type].ns == a.ns
+                && info.types[type].nr == a.nr) {
+                parts.push(this.text(info, type, ss, rs, depth + 1));
+            } else if (rs.length() == 1 && a.ns == 0) {
+                parts.push(this.dynamic(info, rs[0], depth + 1));
+            } else {
+                parts.push("?");
+            }
+            k += 1;
+        }
+        let more = if (a.n > k) ", …" else "";
+        return f"[{joined(parts)}{more}] ({a.n})";
+    }
+
+    fn mapText(
+        info: DebugInfo,
+        kType: int,
+        vType: int,
+        keys: ScriptArray,
+        values: ScriptArray,
+        live: ScriptArray,
+        depth: int
+    ): string {
+        var n = 0;
+        var k = 0;
+        let parts = List<string>.new();
+        while (k < keys.n) {
+            if (alive(live, k)) {
+                if (depth < shownDepth && n < shownElements) {
+                    let key = slotsText(this, info, kType, keys, k, depth);
+                    let value = slotsText(this, info, vType, values, k, depth);
+                    parts.push(f"{key}: {value}");
+                }
+                n += 1;
+            }
+            k += 1;
+        }
+        let more = if (n > parts.length()) ", …" else "";
+        return "{" + joined(parts) + more + "} (" + f"{n})";
+    }
+
+    // the `ref` of a value with parts, 0 for one without
+    fn refOf(info: DebugInfo, id: int, ss: uint64[], rs: HeapRef[]): int {
+        let t = info.types[id];
+        if (ss.length() < t.ns || rs.length() < t.nr) {
+            return 0;
+        }
+        match (t.kind) {
+            .Optional => {
+                if (let (inner, s, r) = present(info, id, ss, rs)) {
+                    return this.refOf(info, inner, s, r);
+                }
+                return 0;
+            }
+            .Tuple => {
+                return this.keep(Parts.Tuple(id, ss, rs));
+            }
+            .List => {
+                if (rs.length() > 0) {
+                    let list = rs[0];
+                    if (list is ScriptArray) {
+                        return this.keep(Parts.Elements(list, t.parts[0]));
+                    }
+                }
+                return 0;
+            }
+            .Map => {
+                if (rs.length() > 0) {
+                    if (let (keys, values, live) = mapParts(
+                        info,
+                        this.instance.runningModule(),
+                        rs[0]
+                    )) {
+                        return this.keep(Parts.Entries(keys, values, live, t.parts[0], t.parts[1]));
+                    }
+                }
+                return 0;
+            }
+            .Object | .Other => {
+                return if (rs.length() == 1 && t.ns == 0) this.dynamicRef(info, rs[0]) else 0;
+            }
+            _ => {
+                return 0;
+            }
+        }
+    }
+
+    fn dynamicRef(info: DebugInfo, v: HeapRef): int {
+        if (v is ScriptArray) {
+            return this.keep(Parts.Elements(v, -1));
+        }
+        if (v is ScriptObject) {
+            if (let shape = shapeOf(info, this.instance.runningModule(), v)) {
+                if (shape.boxed) {
+                    if (shape.fields.length() != 1) {
+                        return 0;
+                    }
+                    let field = shape.fields[0];
+                    if (field.type < 0
+                        || field.type >= info.types.length()
+                        || info.types[field.type].kind == DebugKind.Object) {
+                        return 0;
+                    }
+                    let t = info.types[field.type];
+                    return this.refOf(
+                        info,
+                        field.type,
+                        slotsAt(v.scalars, field.s, t.ns),
+                        refsAt(v.refs, field.r, t.nr)
+                    );
+                }
+                return if (shape.fields.length() > 0) this.keep(Parts.Object(v, shape)) else 0;
+            }
+        }
+        return 0;
+    }
+
+    fn keep(parts: Parts): int {
+        this.refs.push(parts);
+        return this.refs.length();
+    }
+}
+
+fn slotsText(d: Debugger, info: DebugInfo, type: int, a: ScriptArray, k: int, depth: int): string {
+    let ss = slotsAt(a.s.toArray(), k * a.ns, a.ns);
+    let rs = refsAt(a.r.toArray(), k * a.nr, a.nr);
+    if (type >= 0
+        && type < info.types.length()
+        && info.types[type].ns == a.ns
+        && info.types[type].nr == a.nr) {
+        return d.text(info, type, ss, rs, depth + 1);
+    }
+    return if (rs.length() == 1 && a.ns == 0) d.dynamic(info, rs[0], depth + 1) else "?";
+}
+
+// the callers' frames of one context, the innermost first; a marker under a call is none
+fn callers(out: List<RawFrame>, frames: FrameStack, s: uint64[], r: HeapRef[]): void {
+    var k = frames.length() - 1;
+    while (k >= 0) {
+        let fr = frames.get(k);
+        if (fr.function >= 0) {
+            out.push(
+                RawFrame {
+                    function = fr.function,
+                    pc = fr.pc - 1,
+                    s = s,
+                    r = r,
+                    bs = fr.baseS,
+                    br = fr.baseR,
+                }
+            );
+        }
+        k -= 1;
+    }
+}
+
+// the file of the statement at `pc` of `fn`: its own, the entry's for none; the top level is
+// made of every module's statements, so there the last `stmt` before says it
+fn fileOf(module: Module, callee: Function, pc: int): string {
+    var file = callee.file;
+    if (file == "") {
+        if (let info = module.debug) {
+            var k = if (pc < callee.code.length()) pc else callee.code.length() - 1;
+            while (k >= 0) {
+                let ins = callee.code[k];
+                if (ins.op == .Stmt && (ins.a as int) < info.files.length()) {
+                    file = info.files[ins.a as int];
+                    break;
+                }
+                k -= 1;
+            }
+        }
+    }
+    return if (file == "") module.name else file;
+}
+
+// the fields of the object's type, if the tables have it
+fn shapeOf(info: DebugInfo, module: Module, o: ScriptObject): ?DebugObject {
+    for (shape in info.objects) {
+        if (shape.desc >= 0
+            && shape.desc < module.types.length()
+            && module.types[shape.desc] == o.typeDesc) {
+            return shape;
+        }
+    }
+    return null;
+}
+
+// the keys, the values and the live marks of a map of the script's, a `std.collections.Map`
+fn mapParts(info: DebugInfo, module: Module, v: HeapRef): ?(ScriptArray, ScriptArray, ScriptArray) {
+    if (v is ScriptObject) {
+        if (let shape = shapeOf(info, module, v)) {
+            var keys: ?ScriptArray = null;
+            var values: ?ScriptArray = null;
+            var live: ?ScriptArray = null;
+            for (f in shape.fields) {
+                let x = refAt(v.refs, f.r);
+                if (x is ScriptArray) {
+                    if (f.name == "ks") {
+                        keys = x;
+                    } else if (f.name == "vs") {
+                        values = x;
+                    } else if (f.name == "live") {
+                        live = x;
+                    }
+                }
+            }
+            if (keys != null && values != null && live != null) {
+                return (keys, values, live);
+            }
+        }
+    }
+    return null;
+}
+
+fn alive(live: ScriptArray, k: int): bool {
+    return k < live.n && k * live.ns < live.s.length() && live.s[k * live.ns] != 0;
+}
+
+// the type and the slots of an optional's value, none where it is absent
+fn present(info: DebugInfo, id: int, ss: uint64[], rs: HeapRef[]): ?(int, uint64[], HeapRef[]) {
+    let t = info.types[id];
+    let inner = t.parts[0];
+    let v = info.types[inner];
+    // a reference that is no optional is its own absence, by `nil`; any other has a mark
+    if (t.ns == v.ns) {
+        if (rs.length() > 0 && rs[0] is Nil) {
+            return null;
+        }
+        return (inner, ss, rs);
+    }
+    if (ss.length() < t.ns || t.ns == 0 || ss[t.ns - 1] == 0) {
+        return null;
+    }
+    return (inner, slotsAt(ss, 0, v.ns), rs);
+}
+
+// `n` slots from `at`, fewer where the registers end before: a table may say anything
+fn slotsAt(all: uint64[], at: int, n: int): uint64[] {
+    let out = List<uint64>.new();
+    var k = 0;
+    while (k < n && at >= 0 && at + k < all.length()) {
+        out.push(all[at + k]);
+        k += 1;
+    }
+    return out.toArray();
+}
+
+fn refsAt(all: HeapRef[], at: int, n: int): HeapRef[] {
+    let out = List<HeapRef>.new();
+    var k = 0;
+    while (k < n && at >= 0 && at + k < all.length()) {
+        out.push(all[at + k]);
+        k += 1;
+    }
+    return out.toArray();
+}
+
+// the reference at `at`, `nil` where there is none
+fn refAt(all: HeapRef[], at: int): HeapRef {
+    let found = refsAt(all, at, 1);
+    return if (found.length() == 1) found[0] else nil;
+}
+
+fn charOf(v: uint64): char {
+    if (v > 1114111) {
+        return '\u{FFFD}';
+    }
+    return char.fromUint32(v as uint32) ?? '\u{FFFD}';
+}
+
+// a string in quotes, as a literal writes it, cut after `shownChars` characters
+fn quoted(text: string): string {
+    let out = List<string>.new();
+    var n = 0;
+    for (c in text.chars()) {
+        if (n == shownChars) {
+            out.push("…");
+            break;
+        }
+        out.push(
+            match (c) {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                _ => f"{c}",
+            }
+        );
+        n += 1;
+    }
+    return "\"" + joinedWith(out, "") + "\"";
+}
+
+fn joined(parts: List<string>): string {
+    return joinedWith(parts, ", ");
+}
+
+fn joinedWith(parts: List<string>, between: string): string {
+    var out = "";
+    var first = true;
+    for (p in parts) {
+        out = if (first) p else out + between + p;
+        first = false;
+    }
+    return out;
+}
+
+// whether a top-level binding's name is one the source wrote
+fn writtenName(name: string): bool {
+    return name != "" && name != "_" && !name.startsWith("__") && !name.startsWith("<");
 }
 
 // the lines of `file` that have a statement: those of its `stmt`s

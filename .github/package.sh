@@ -45,15 +45,15 @@ if [ "$ext" = zip ]; then
 else
     ln -s lyric-script "$stage/lys"
 fi
-cp "$root/LICENSE" "$root/README.md" "$stage/"
+cp "$root/LICENSE" "$root/README.md" "$root/THIRD_PARTY_NOTICES" "$stage/"
 
 if [ "$ext" = zip ]; then
     # Windows' own tar writes a zip; the tar of Git Bash cannot
     "$SYSTEMROOT/System32/tar.exe" -a -cf "$(cygpath -w "$archive")" -C "$(cygpath -w "$stage")" \
-        lyric-script.exe lys.exe LICENSE README.md
+        lyric-script.exe lys.exe LICENSE README.md THIRD_PARTY_NOTICES
 else
     # without it the tar of macOS adds a ._ file for every extended attribute
-    COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" lyric-script lys LICENSE README.md
+    COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" lyric-script lys LICENSE README.md THIRD_PARTY_NOTICES
 fi
 
 echo "$archive"

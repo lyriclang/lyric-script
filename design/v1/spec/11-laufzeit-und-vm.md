@@ -55,7 +55,7 @@ die Dispatch-Probe (`design/v1/probes/dispatch/`) und die Werte-Probe (`design/v
 | Scheduler | einer je Instanz; I/O über Lyric-5-Tasks; *standalone* wartet auf Abschlüsse, `step()` blockiert nie |
 | Rechte | Rechtetabelle je Modul und Host-Tags in der VM; Natives-Tabelle je Instanz als Funktionszeiger |
 | std | vorkompiliert (trusted Bytecode) im Binary; die Lyric-5-Natives sind in die VM gelinkt; native Module (00 Z5) statisch in ein eigenes Binary gelinkt oder dynamisch geladen (A1) |
-| Debugger | Zeilentabellen je Funktion, Breakpoints, Schrittmodi; DAP in Bereich 13 |
+| Debugger | Zeilentabellen je Funktion, Breakpoints, Schrittmodi; DAP in Bereich 13. *Ergänzt (S12a):* Debuggen ist eine Lade-Option; der Compiler setzt dann vor jede Anweisung eigener Module `stmt` und legt Namen und Typen der Bindungen bei, ein Halt an einer Marke ist ein Halt wie beim Budget. |
 | JIT | **keiner in 1.0** (Tür); Inline-Caches für Interface-Aufrufe nur mit Messung |
 
 ## Anforderungen an Lyric 5 (Stand nach Bereich 11)

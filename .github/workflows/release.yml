@@ -1,0 +1,138 @@
+# A release (design/v1, 14 S13a): a tag v1.* builds the archive of every target (package.yml) and
+# publishes them with their SHA256SUMS. Started by hand it is a dry run: the same files as an
+# artifact of the run, nothing public.
+name: Release
+
+on:
+  push:
+    tags: ['v1.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    name: versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # One version in the manifest and in the program, and the tag's is that one; one Lyric 5 in
+      # the manifest and in lyric5.pin, which names the release the CI fetches.
+      - name: Check the versions
+        id: check
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          manifest=$(sed -n 's/^version = "\(.*\)"$/\1/p' lyric.toml)
+          program=$(sed -n 's/^pub let version: string = "\(.*\)";$/\1/p' src/toolchain.lyr)
+          pin=$(tr -d '[:space:]' < lyric5.pin)
+          toolchain=$(sed -n 's/^toolchain = "\(.*\)"$/\1/p' lyric.toml)
+          echo "lyric.toml: $manifest, src/toolchain.lyr: $program"
+          echo "lyric5.pin: $pin, lyric.toml toolchain: $toolchain"
+          [ -n "$manifest" ] && [ "$manifest" = "$program" ] || { echo "::error::lyric.toml and src/toolchain.lyr differ"; exit 1; }
+          [ -n "$pin" ] && [ "$pin" = "$toolchain" ] || { echo "::error::lyric5.pin and lyric.toml differ"; exit 1; }
+          if [ "$EVENT" = push ]; then
+            [ "${TAG#v}" = "$manifest" ] || { echo "::error::the tag $TAG is not version $manifest"; exit 1; }
+            # the release notes are the tag's text; the checkout keeps only the commit it points at
+            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+            [ "$(git cat-file -t "refs/tags/$TAG")" = tag ] || { echo "::error::the tag $TAG is not annotated"; exit 1; }
+          fi
+          echo "version=$manifest" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: versions
+    uses: ./.github/workflows/package.yml
+    with:
+      version: ${{ needs.versions.outputs.version }}
+
+  collect:
+    name: collect
+    needs: [versions, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: files
+
+      - name: Write SHA256SUMS
+        shell: bash
+        env:
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          cd files
+          ls -l
+          [ "$(find . -type f | wc -l)" -eq 4 ]
+          sha256sum "lyric-script-$VERSION-linux-x64.tar.gz" "lyric-script-$VERSION-linux-arm64.tar.gz" \
+            "lyric-script-$VERSION-win-x64.zip" "lyric-script-$VERSION-osx-arm64.tar.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload the files of the release
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: files/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only here may the token write, and only for a pushed tag: a dry run ends with `collect`.
+  publish:
+    name: publish
+    needs: [versions, collect]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Fetch the files of the release
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: files
+
+      - name: Create the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.versions.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::a release of $TAG exists already"; exit 1
+          fi
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          # subject and body, without the signature of a signed tag
+          git for-each-ref "refs/tags/$TAG" --format='%(contents:subject)%0a%0a%(contents:body)' > "$RUNNER_TEMP/notes.md"
+          cat >> "$RUNNER_TEMP/notes.md" <<'NOTES'
+
+          ## How to install and check
+
+          Download the archive of your platform and `SHA256SUMS` into one folder, then check it
+          (macOS: `shasum -a 256` in place of `sha256sum`; Windows: compare with `Get-FileHash`):
+
+          ```
+          grep "  <archive>$" SHA256SUMS | sha256sum -c -
+          ```
+
+          Unpack it into a folder of its own and put that folder on your `PATH`. `lys` is the short name
+          of `lyric-script`.
+          NOTES
+          pre=
+          case $VERSION in *-*) pre=--prerelease ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "Lyric-Script $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" $pre files/*

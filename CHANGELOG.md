@@ -187,3 +187,13 @@ From 1.0.0 on every release has an archive for Linux (x64, arm64), Windows (x64)
   `pause`, frames, variables and the values of names and paths from them, the script's output, and its exit code.
   The script runs in a process of its own; the rights are those of `run`, asked for in the launch (`allow`).
 - New diagnostic: `LYS-CLI0018` (a message `dap` cannot read).
+
+### What 1.0 fixes (milestone S14)
+
+- `@NonExhaustive` marks an enum that a later release may add variants to: a `match` over it outside its package
+  writes a `_` (`LYS-SEM0050`). The kinds of errors, keys, mouse and terminal events, signals, platforms and type
+  kinds of `std` are so marked: `IoErrorKind`, `HttpErrorKind`, `DecodeErrorKind`, `CliErrorKind`,
+  `TimeErrorKind`, `ParseErrorKind`, `KeyCode`, `MouseKind`, `TermEvent`, `TypeKind`, `Signal`, `Platform`,
+  `Arch`. In the embedding API `Halt`, `StopReason`, `Value`, `Boundary` and the reload's fates are marked.
+- A host takes what a script prints: `Vm.load(…, output = f)` and `lyrs_options_output` in C.
+- A panic or an uncaught error in an imported module's initializer names that module's file.

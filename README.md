@@ -21,6 +21,17 @@ A host reloads a script that runs with `Vm.reload` (Lyric 5) or `lyrs_instance_r
 same name and type keeps its value, the objects of a class that gained a field stay the same objects, and
 `@Migrate` changes the type of a `var`. The example hosts in [`examples/hosts`](examples/hosts) show it.
 
+## Install
+
+From 1.0.0 on the [releases page](https://github.com/lyriclang/lyric-script/releases) holds an archive per platform.
+Check it against `SHA256SUMS`, unpack it into a folder of its own and put that folder on your `PATH`.
+`lys` is the short name of the same program as `lyric-script`.
+
+The macOS program is not notarised: if macOS refuses to start a
+downloaded one, run `xattr -d com.apple.quarantine lyric-script` in its folder.
+
+From source: `lyric build --profile release` with the Lyric 5 that [`lyric5.pin`](lyric5.pin) names.
+
 ## The family
 
 - **[Lyric 5](https://github.com/lyriclang/lyric)** is the native language: performance,

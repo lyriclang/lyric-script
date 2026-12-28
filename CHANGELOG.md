@@ -9,6 +9,11 @@ Lyric-Script 1.0 is a new language of the Lyric family, written in Lyric 5, not 
 Lyric 4.x: nothing of the 4.x toolchain carries over, and 4.x programs reach it through
 `lyric-script fix --from-4` (design 14). The design is [`design/v1/spec/`](design/v1/spec/).
 
+### Distribution (milestone S13)
+
+From 1.0.0 on every release has an archive for Linux (x64, arm64), Windows (x64) and macOS (arm64), holding
+`lyric-script` and its short name `lys`, with a `SHA256SUMS` beside them.
+
 ### The script character (milestone SC)
 
 **Running programs**

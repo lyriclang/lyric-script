@@ -89,7 +89,7 @@ Lyric 4.x status up to the 4.6 cut is archived at
 | S10 | std rest | L | — |
 | S11 | Tools I | L | **done** 2026-12-28 in the cut of 1.0 (`test`, `fmt`, `explain`) |
 | S12 | Tools II | XL | — |
-| S13 | Distribution | M | — |
+| S13 | Distribution | M | in the cut of 1.0 built 2026-12-28 (archives per target); not yet run on GitHub |
 | S14 | Migration, spec, guide | L | — |
 | S15 | Release 1.0.0 | M | — |
 
@@ -710,6 +710,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P78 | **Workarounds for faults that Lyric 5.1.1 has fixed still stand** (S10k): lyric#612 (`checker.lyr`, the scopes in a class of their own), #747 (`embed.lyr`), #749 (`checker.lyr`, a comment beside its arm), #745 (`tests/scriptapi.lyr`), #667 (`bench/suite.lyrs`). They cost nothing a user sees. → 1.x, each with a test that the fault is gone. | S10k |
 | P79 | **The bounds on time are not shown to hold** (S10k): measured on a machine at full load, where an empty C program takes 74 ms. A cold `hello` took 30 ms at measurement point 3 (S7k, Linux) and lies 90–95 ms over a warm one here: ≤ 50 ms is open, since the prelude grew; warm ≤ 10 ms, the first instance ≤ 5 ms and a call through the C ABI ≤ 5 µs are open; memory holds (10.9 KiB of 100). Measured again on a quiet machine before 1.0; what then misses is written down as it is, not promised. | S10k |
 | P80 | **A host cannot take what a script prints** (found while cutting S12b): `print` and `std.io`'s streams write to the process's standard streams, whichever program embeds the VM; one with a window, a log or a protocol on those streams has no way to them. An option of the load, `output`, in Lyric 5 and in C → **before 1.0**, with S14a. | S12 |
+| P81 | **Lyric 5.1.1 builds a program for the CPU, the glibc and the macOS of the machine it is built on** (S13a): it names zig no target where the target is its own, not with `--target` either, so a binary given to others may stop at an instruction their CPU lacks. The archives go through `.github/zig-portable`, which names the target, and the CI checks the glibc and that no AVX register is used. Goes when Lyric 5 names it. Whoever builds from source for other machines needs the same. | S13 |
 | P51 | **(closed, SC0f)** **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **Decided (2026-12-15, the maintainer): Script follows `v5.0.0`**, but a list keeps `indexOf` (its `find` takes a predicate). Slices SC0a–SC0f in plan 14. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |
 
@@ -724,7 +725,7 @@ Every open point was read for one question: would settling it after 1.0 break a 
 pairs), P68 (a constant of a generic type is one per type and read as `Grid.size`; `Grid<int>.size` could be added).
 
 **1.x, since it only adds** (what is refused today becomes allowed, or a message or a time gets better): P5, P6, P7, P8, P15, P29, P37, P38, P41, P42, P43
-(the attributes left), P44, P57, P59, P63, P64, P66, P67, P73, P74, P78. P11 meets development builds only; P12 and P47 are internal; P1 is Lyric 5's; P16's form
+(the attributes left), P44, P57, P59, P63, P64, P66, P67, P73, P74, P78, P81. P11 meets development builds only; P12 and P47 are internal; P1 is Lyric 5's; P16's form
 is not promised.
 
 **The promise.** A program that compiles without an error and runs under 1.0 does so under every 1.x, with the same result, except where it rests on a

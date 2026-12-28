@@ -3888,7 +3888,7 @@ Einbettung selbst ist seine Sache. Der Schnitt gilt vor den Zeilen S11 bis S15 o
 | **S11c `explain`** ✔ 2026-12-28 | `explain LYS-…` aus `diagnostics.toml`, ins Programm eingebettet | Fälle |
 | **S12a Haltepunkte in der VM** | die Einbettungs-API hält an Datei und Zeile, geht Schritt für Schritt, zeigt Rahmen, Namen und Werte; ohne Debugger kostet es nichts Messbares | Unit-Tests, Kapitel 13 |
 | **S12b `dap`** | `lyric-script dap`: das Debug-Protokoll über die Standardströme, auf S12a | ein Testclient, ein gängiger Editor |
-| **S13a Archive** | je Tier-1-Ziel ein Archiv mit `lyric-script` und `lys`, `SHA256SUMS`, gebaut von der CI am Tag | herunterladen, entpacken, `hello` läuft |
+| **S13a Archive** (gebaut 2026-12-28; ✔ nach dem ersten Probelauf der CI auf allen vier Zielen) | je Tier-1-Ziel ein Archiv mit `lyric-script` und `lys`, den Lizenzhinweisen Dritter und einem festen Ziel (Grundausstattung der CPU, glibc 2.31, macOS 13), `SHA256SUMS`, gebaut von der CI am Tag | herunterladen, entpacken, `hello` läuft |
 | **S14a Durchsicht** | jeder offene Punkt in STATUS: Was nach 1.0 ein Bruch wäre, wird vorher entschieden; der Rest bekommt „1.x" | STATUS |
 | **S14b Guide, Spec** | ein kurzer Guide (Einstieg, Skripte, Einbetten), CHANGELOG, die Spec auf 1.0.0 | Beispiele des Guides laufen in der CI |
 | **S15 Release** | Checkliste, Tag `v1.0.0` | ein fremdes Paket bindet den Tag als Git-Abhängigkeit ein und läuft |

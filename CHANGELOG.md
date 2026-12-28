@@ -183,3 +183,7 @@ From 1.0.0 on every release has an archive for Linux (x64, arm64), Windows (x64)
   steps into, over and out, `pause`, and the frames, variables, globals and parts of a value. A stop halts the
   call as a budget does; `Halt.Stop`. The C API does not debug yet. Without the option the bytecode is as
   before, but for its format number.
+- `lyric-script dap` debugs a script from an editor that speaks the Debug Adapter Protocol: breakpoints, steps,
+  `pause`, frames, variables and the values of names and paths from them, the script's output, and its exit code.
+  The script runs in a process of its own; the rights are those of `run`, asked for in the launch (`allow`).
+- New diagnostic: `LYS-CLI0018` (a message `dap` cannot read).

@@ -21,6 +21,22 @@ A host reloads a script that runs with `Vm.reload` (Lyric 5) or `lyrs_instance_r
 same name and type keeps its value, the objects of a class that gained a field stay the same objects, and
 `@Migrate` changes the type of a `var`. The example hosts in [`examples/hosts`](examples/hosts) show it.
 
+## Debugging
+
+An editor that starts a debug adapter as a program (Debug Adapter Protocol, standard input and output) starts it
+with:
+
+```
+lyric-script dap
+```
+
+The script to debug and its rights are in the `launch` request, whose fields are `program`, `args`, `cwd`, `env`,
+`allow`, `allowAll`, `stopOnEntry` and `noDebug`:
+
+```json
+{ "program": "tally.lyrs", "args": ["words.txt"], "allow": ["file"], "stopOnEntry": true }
+```
+
 ## Install
 
 From 1.0.0 on the [releases page](https://github.com/lyriclang/lyric-script/releases) holds an archive per platform.

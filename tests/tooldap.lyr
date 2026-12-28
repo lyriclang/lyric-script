@@ -1,0 +1,1045 @@
+// `lyric-script dap` (S12b): the protocol's bytes, each request against a script in this process,
+// and sessions with the binary `lyric build` made, a small client of the protocol in this file.
+import std.collections { List };
+import std.fs { absolute, createDir, exists, metadata, readDir, removeAll, tempDir, writeText };
+import std.io;
+import std.json { JsonValue, parse };
+import std.net { IpAddr, SocketAddr, TcpListener, TcpStream };
+import std.os { Platform, platform };
+import std.process { Child, Command, PipeReader, PipeWriter, Stdio };
+import std.task { sleep, spawn, spawnDetached };
+import std.test { assertEq, assertTrue };
+import std.time { Duration };
+import lyric_script.tools.dap { Session, launchOf };
+import lyric_script.tools.dapproc { accepted };
+import lyric_script.tools.dapwire {
+    Framer,
+    FramingError,
+    Piece,
+    Splitter,
+    framed,
+    intAt,
+    markOf,
+    member,
+    messageOf,
+    number,
+    object,
+    jsonText,
+    textAt,
+};
+
+// ---------------------------------------------------------------------------------------------
+// The bytes
+// ---------------------------------------------------------------------------------------------
+
+fn bodies(framer: Framer, bytes: Slice<uint8>): string[] {
+    var f = framer;
+    f.feed(bytes);
+    let out = List<string>.new();
+    try {
+        while (let body = f.next()) {
+            out.push(body);
+        }
+    } catch (e: FramingError) {
+        out.push(f"fault: {e.reason}");
+    }
+    return out.toArray();
+}
+
+fn message(body: string): uint8[] {
+    return f"Content-Length: {body.bytes().length()}\r\n\r\n{body}".bytes();
+}
+
+@Test
+fn aMessageCutAnywhereIsReadWhole(): void {
+    let bytes = message("{\"a\":\"ä€\"}");
+    var cut = 0;
+    while (cut <= bytes.length()) {
+        let framer = Framer { };
+        let first = bodies(framer, bytes[..cut]);
+        let second = bodies(framer, bytes[cut..]);
+        assertEq(first.length() + second.length(), 1, f"cut at {cut}");
+        assertEq(if (first.length() == 1) first[0] else second[0], "{\"a\":\"ä€\"}");
+        cut += 1;
+    }
+}
+
+@Test
+fn twoMessagesInOneReadAreBothRead(): void {
+    let both = List<uint8>.new();
+    both.pushAll(message("{\"n\":1}"));
+    both.pushAll(message("{\"n\":2}"));
+    let got = bodies(Framer { }, both.toArray()[..]);
+    assertEq(got.length(), 2);
+    assertEq(got[1], "{\"n\":2}");
+}
+
+@Test
+fn aHeaderThatIsNoneIsRefused(): void {
+    fn fault(head: string): string {
+        let got = bodies(Framer { }, head.bytes()[..]);
+        return if (got.length() == 1) got[0] else "none";
+    }
+    assertTrue(fault("Length: 2\r\n\r\n{}").contains("without Content-Length"), "no length");
+    assertTrue(fault("Content-Length: x\r\n\r\n").contains("no number"), "no number");
+    assertTrue(fault("hello\r\n\r\n").contains("without ':'"), "no colon");
+    // refused by the header alone, before a byte of the body came
+    assertTrue(fault("Content-Length: 67108865\r\n\r\n").contains("more than"), "too long");
+    assertEq(bodies(Framer { }, "Content-Length: 67108864\r\n\r\n".bytes()[..]).length(), 0);
+    let endless = "x" * 5000;
+    assertTrue(fault(endless).contains("without an end"), "no end");
+    // another header beside the length is no fault
+    let two = "Content-Type: a\r\nContent-Length: 2\r\n\r\n{}";
+    assertEq(bodies(Framer { }, two.bytes()[..])[0], "{}");
+}
+
+@Test
+fn aBodyThatIsNoObjectIsRefused(): void {
+    for (body in ["{", "[1]", "7"]) {
+        var refused = false;
+        try {
+            let _ = messageOf(body);
+        } catch (_: FramingError) {
+            refused = true;
+        }
+        assertTrue(refused, body);
+    }
+}
+
+fn pieces(splitter: Splitter, bytes: Slice<uint8>): string {
+    var s = splitter;
+    let out = List<string>.new();
+    for (p in s.feed(bytes)) {
+        match (p) {
+            .Text(t) => {
+                out.push(t);
+            }
+            .Mark(n) => {
+                out.push(f"<{n}>");
+            }
+        }
+    }
+    return out.toArray().join("");
+}
+
+@Test
+fn aStreamCutAnywhereKeepsItsMarksAndCharacters(): void {
+    let zero = "\u{0}";
+    let all = f"ä {zero} €{markOf("tk", 12)}{zero}lyrs-dap x{markOf("tk", 13)}end";
+    let bytes = all.bytes();
+    var cut = 0;
+    while (cut <= bytes.length()) {
+        let splitter = Splitter.new("tk");
+        let got = pieces(splitter, bytes[..cut]) + pieces(splitter, bytes[cut..]);
+        assertEq(got, f"ä {zero} €<12>{zero}lyrs-dap x<13>end", f"cut at {cut}");
+        cut += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The requests, against a script in this process
+// ---------------------------------------------------------------------------------------------
+
+// an editor in this process: the session and what it said so far
+class Editor {
+    session: Session,
+    seen: List<JsonValue> = List<JsonValue>.new(),
+    var read: int = 0,
+    var seq: int = 0,
+
+    mut fn pull(): void {
+        var s = this.session;
+        for (m in s.take()) {
+            this.seen.push(m);
+        }
+    }
+
+    /// Sends a request and answers its response.
+    mut fn send(command: string, arguments: string = "{}"): JsonValue {
+        this.seq += 1;
+        var s = this.session;
+        s.request(
+            object(
+                [
+                    ("seq", number(this.seq)),
+                    ("type", jsonText("request")),
+                    ("command", jsonText(command)),
+                    ("arguments", try! parse(arguments)),
+                ]
+            )
+        );
+        this.pull();
+        for (m in this.seen) {
+            if (intAt(m, "request_seq") == this.seq) {
+                return m;
+            }
+        }
+        assertTrue(false, f"no response to {command}");
+        return JsonValue.Null;
+    }
+
+    /// The body of a request that succeeds.
+    mut fn ask(command: string, arguments: string = "{}"): JsonValue {
+        let r = this.send(command, arguments);
+        assertTrue(member(r, "success") == JsonValue.Bool(true), f"{command}: {r.show()}");
+        return member(r, "body");
+    }
+
+    /// The message of a request that is refused.
+    mut fn refused(command: string, arguments: string = "{}"): string {
+        let r = this.send(command, arguments);
+        assertTrue(member(r, "success") == JsonValue.Bool(false), f"{command}: {r.show()}");
+        return textAt(r, "message") ?? "";
+    }
+
+    /// Runs the script until the event `name` comes after those already read, and answers its body.
+    mut fn until(name: string): JsonValue {
+        var slices = 0;
+        while (slices < 400) {
+            while (this.read < this.seen.length()) {
+                let m = this.seen[this.read];
+                this.read += 1;
+                if (textAt(m, "event") == name) {
+                    return member(m, "body");
+                }
+            }
+            var s = this.session;
+            if (!s.running()) {
+                break;
+            }
+            s.advance();
+            this.pull();
+            slices += 1;
+        }
+        let said = List<string>.new();
+        for (m in this.seen) {
+            said.push(m.show());
+        }
+        assertTrue(false, f"no event {name}:\n{said.toArray().join("\n")}");
+        return JsonValue.Null;
+    }
+
+    /// The reason of the next stop.
+    mut fn stop(): string {
+        return textAt(this.until("stopped"), "reason") ?? "";
+    }
+
+    // what was said as output, so far
+    fn output(): string {
+        var out = "";
+        for (m in this.seen) {
+            if (textAt(m, "event") == "output") {
+                out = out + (textAt(member(m, "body"), "output") ?? "");
+            }
+        }
+        return out;
+    }
+
+    /// The frames of the stop, each `function:line`.
+    mut fn frames(): string {
+        let body = this.ask("stackTrace");
+        let out = List<string>.new();
+        for (f in member(body, "stackFrames").asArray()!) {
+            out.push(f"{textAt(f, "name") ?? ""}:{intAt(f, "line") ?? -1}");
+        }
+        return out.toArray().join(" ");
+    }
+
+    mut fn frameId(at: int): int {
+        let body = this.ask("stackTrace");
+        return intAt(member(body, "stackFrames").at(at)!, "id")!;
+    }
+
+    /// The reference of the scope `name` of the frame `at`.
+    mut fn scope(name: string, at: int = 0): int {
+        let id = this.frameId(at);
+        let body = this.ask("scopes", f"{{\"frameId\":{id}}}");
+        for (s in member(body, "scopes").asArray()!) {
+            if (textAt(s, "name") == name) {
+                return intAt(s, "variablesReference")!;
+            }
+        }
+        assertTrue(false, f"no scope {name}");
+        return 0;
+    }
+
+    /// The variables of a reference, each `name=value`.
+    mut fn values(ref: int, more: string = ""): string {
+        let body = this.ask("variables", f"{{\"variablesReference\":{ref}{more}}}");
+        let out = List<string>.new();
+        for (v in member(body, "variables").asArray()!) {
+            out.push(f"{textAt(v, "name") ?? ""}={textAt(v, "value") ?? ""}");
+        }
+        return out.toArray().join("; ");
+    }
+
+    mut fn eval(expression: string): string {
+        let body = this.ask(
+            "evaluate",
+            object([("expression", jsonText(expression)), ("context", jsonText("hover"))]).show()
+        );
+        return textAt(body, "result") ?? "";
+    }
+
+    mut fn breakAt(path: string, lines: string): string {
+        let body = this.ask(
+            "setBreakpoints",
+            f"{{\"source\":{{\"path\":{jsonText(path).show()}}},\"breakpoints\":[{lines}]}}"
+        );
+        let out = List<string>.new();
+        for (b in member(body, "breakpoints").asArray()!) {
+            let verified = member(b, "verified") == JsonValue.Bool(true);
+            out.push(f"{intAt(b, "line") ?? -1}{if (verified) "" else "?"}");
+        }
+        return out.toArray().join(",");
+    }
+}
+
+fn inDir(body: fn(string) -> void): void {
+    let dir = try! tempDir();
+    body(dir);
+    try? removeAll(dir);
+}
+
+fn put(dir: string, name: string, lines: string[]): string {
+    let path = f"{dir}/{name}";
+    try! writeText(path, lines.join("\n") + "\n");
+    return path;
+}
+
+// a session with the script at `path` launched, its `initialized` seen
+fn launched(path: string, more: string = ""): Editor {
+    var e = Editor { session = Session { } };
+    let _ = e.ask("initialize");
+    let _ = e.ask("launch", f"{{\"program\":{jsonText(path).show()}{more}}}");
+    let _ = e.until("initialized");
+    return e;
+}
+
+fn counting(dir: string): string {
+    return put(
+        dir,
+        "count.lyrs",
+        [
+            "fn twice(n: int): int {",
+            "    let both = n * 2",
+            "    return both",
+            "}",
+            "var total = 0",
+            "let names = [\"a\", \"b\"]",
+            "var long: int[] = []",
+            "for (i in 0..500) {",
+            "    long.push(i)",
+            "}",
+            "let ages = [\"ada\": 36]",
+            "for (i in 1..4) {",
+            "    total += twice(i)",
+            "}",
+            "total += 1",
+        ]
+    );
+}
+
+@Test
+fn aBreakpointStopsAndTheValuesAreRead(): void {
+    inDir((dir) => {
+        let path = counting(dir);
+        var e = launched(path);
+        assertEq(e.breakAt(path, "{\"line\":13},{\"line\":400}"), "13,400?");
+        assertEq(e.breakAt(f"{dir}/nothing.lyrs", "{\"line\":1}"), "1?");
+        let _ = e.ask("configurationDone");
+        assertEq(e.stop(), "breakpoint");
+        let threads = e.ask("threads");
+        assertEq(intAt(member(threads, "threads").at(0)!, "id"), 1);
+        assertTrue(e.frames().endsWith(":13"), e.frames());
+
+        let globals = e.scope("Globals");
+        let shown = e.values(globals);
+        assertTrue(shown.contains("total=0"), shown);
+        assertTrue(shown.contains("names=[\"a\", \"b\"] (2)"), shown);
+        // a long list says how many, and is read in windows
+        let body = e.ask("variables", f"{{\"variablesReference\":{globals}}}");
+        var long = 0;
+        for (v in member(body, "variables").asArray()!) {
+            if (textAt(v, "name") == "long") {
+                assertEq(intAt(v, "indexedVariables"), 500);
+                long = intAt(v, "variablesReference")!;
+            } else {
+                assertEq(intAt(v, "indexedVariables"), null);
+            }
+        }
+        assertEq(
+            e.values(long, ",\"start\":250,\"count\":2,\"filter\":\"indexed\""),
+            "250=250; 251=251"
+        );
+        assertEq(e.values(long, ",\"filter\":\"named\""), "");
+
+        // a name, and a path from one
+        assertEq(e.eval("total"), "0");
+        assertEq(e.eval("long[499]"), "499");
+        assertEq(e.eval("names[1]"), "\"b\"");
+        assertEq(e.eval("ages[\"ada\"]"), "36");
+        for (bad in ["total + 1", "names.length()", "long[500]", "names[x]", "nothing", "", "1"]) {
+            let _ = e.refused("evaluate", object([("expression", jsonText(bad))]).show());
+        }
+
+        let old = e.frameId(0);
+        let _ = e.ask("continue");
+        // what was read before the program went on is gone
+        assertTrue(
+            e.refused("variables", f"{{\"variablesReference\":{globals}}}").contains("running"),
+            "old"
+        );
+        assertEq(e.stop(), "breakpoint");
+        assertTrue(
+            e.refused("variables", f"{{\"variablesReference\":{globals}}}").contains("went on"),
+            "old"
+        );
+        assertTrue(e.refused("scopes", f"{{\"frameId\":{old}}}").contains("went on"), "old");
+        assertEq(e.eval("total"), "2");
+        assertEq(e.breakAt(path, ""), "");
+        let _ = e.ask("continue");
+        let exited = e.until("exited");
+        assertEq(intAt(exited, "exitCode"), 0);
+        let _ = e.until("terminated");
+        let _ = e.ask("disconnect");
+    });
+}
+
+@Test
+fn stepsGoInOverAndOut(): void {
+    inDir((dir) => {
+        let path = counting(dir);
+        var e = launched(path);
+        let _ = e.breakAt(path, "{\"line\":13}");
+        let _ = e.ask("configurationDone");
+        let _ = e.stop();
+        let _ = e.breakAt(path, "");
+        let _ = e.ask("stepIn");
+        assertEq(e.stop(), "step");
+        let inside = e.frames();
+        assertTrue(inside.startsWith("twice:2 "), inside);
+        assertEq(e.values(e.scope("Locals")), "n=1");
+        let _ = e.ask("next");
+        let _ = e.stop();
+        assertTrue(e.frames().startsWith("twice:3 "), e.frames());
+        assertEq(e.values(e.scope("Locals")), "n=1; both=2");
+        let _ = e.ask("stepOut");
+        let _ = e.stop();
+        assertTrue(!e.frames().contains("twice"), e.frames());
+        let _ = e.ask("next");
+        let _ = e.stop();
+        assertTrue(!e.frames().contains("twice"), e.frames());
+        let _ = e.ask("terminate");
+        let _ = e.until("terminated");
+    });
+}
+
+@Test
+fn theFirstLineStopsOnEntryAndTheClientsBasesAreKept(): void {
+    inDir((dir) => {
+        let path = put(dir, "a.lyrs", ["let a = 1", "let b = 2"]);
+        var e = Editor { session = Session { } };
+        let _ = e.ask("initialize", "{\"linesStartAt1\":false,\"columnsStartAt1\":false}");
+        let _ = e.ask("launch", f"{{\"program\":{jsonText(path).show()},\"stopOnEntry\":true}}");
+        let _ = e.ask("configurationDone");
+        assertEq(e.stop(), "entry");
+        assertTrue(e.frames().endsWith(":0"), e.frames());
+        let body = e.ask("stackTrace");
+        let top = member(body, "stackFrames").at(0)!;
+        assertEq(intAt(top, "column"), 0);
+        assertEq(textAt(member(top, "source"), "name"), "a.lyrs");
+        assertEq(e.breakAt(path, "{\"line\":1}"), "1");
+        let _ = e.ask("continue");
+        assertEq(e.stop(), "breakpoint");
+        assertTrue(e.frames().endsWith(":1"), e.frames());
+    });
+}
+
+@Test
+fn aBreakpointInAnImportedModuleStopsAndItsFrameNamesItsFile(): void {
+    inDir((dir) => {
+        try! createDir(f"{dir}/util");
+        let helper = put(
+            dir,
+            "util/words.lyrs",
+            ["pub fn shout(s: string): string {", "    return s + \"!\"", "}"]
+        );
+        let path = put(
+            dir,
+            "main.lyrs",
+            ["import util.words { shout }", "let loud = shout(\"a\")"]
+        );
+        var e = launched(path);
+        assertEq(e.breakAt(helper, "{\"line\":2}"), "2");
+        let _ = e.ask("configurationDone");
+        assertEq(e.stop(), "breakpoint");
+        let body = e.ask("stackTrace");
+        let top = member(body, "stackFrames").at(0)!;
+        let shown = textAt(member(top, "source"), "path") ?? "";
+        assertTrue(exists(shown) && shown.replace("\\", "/").endsWith("/util/words.lyrs"), shown);
+        assertEq(e.eval("s"), "\"a\"");
+    });
+}
+
+@Test
+fn theFramesOfTheStandardLibraryHaveNoSource(): void {
+    inDir((dir) => {
+        let path = put(
+            dir,
+            "a.lyrs",
+            [
+                "let xs = [1, 2]",
+                "let ys = xs.iter().map((x: int): int => {",
+                "    return x * 2",
+                "}).toList()",
+            ]
+        );
+        var e = launched(path);
+        let _ = e.breakAt(path, "{\"line\":3}");
+        let _ = e.ask("configurationDone");
+        let _ = e.stop();
+        let body = e.ask("stackTrace");
+        var subtle = 0;
+        for (f in member(body, "stackFrames").asArray()!) {
+            if (textAt(f, "presentationHint") == "subtle") {
+                assertTrue(member(f, "source").isNull(), f.show());
+                subtle += 1;
+            }
+        }
+        assertTrue(subtle > 0, body.show());
+        let part = e.ask("stackTrace", "{\"startFrame\":1,\"levels\":1}");
+        assertEq(member(part, "stackFrames").asArray()!.length(), 1);
+        assertEq(intAt(part, "totalFrames"), intAt(body, "totalFrames"));
+    });
+}
+
+@Test
+fn aLoopWithoutAnEndIsPausedAndGivenUpWithItsDefers(): void {
+    inDir((dir) => {
+        let path = put(
+            dir,
+            "a.lyrs",
+            [
+                "var n = 0",
+                "fn spin(): void {",
+                "    defer exit(7)",
+                "    while (true) {",
+                "        n += 1",
+                "    }",
+                "}",
+                "spin()",
+            ]
+        );
+        var e = launched(path);
+        let _ = e.ask("configurationDone");
+        var s = e.session;
+        s.advance();
+        s.advance();
+        assertTrue(s.running(), "it goes on");
+        // requests between two slices are answered while it runs
+        assertTrue(e.refused("stackTrace").contains("running"), "stackTrace");
+        assertEq(e.breakAt(path, "{\"line\":1}"), "1");
+        let _ = e.ask("pause");
+        assertEq(e.stop(), "pause");
+        assertTrue(e.frames().startsWith("spin:"), e.frames());
+        let _ = e.ask("continue");
+        s.advance();
+        let _ = e.ask("terminate");
+        assertEq(intAt(e.until("exited"), "exitCode"), 7);
+        let _ = e.until("terminated");
+        let _ = e.refused("stackTrace");
+        let _ = e.ask("disconnect");
+        assertTrue(s.gone(), "gone");
+    });
+}
+
+@Test
+fn aPauseInASleepTakesEffectAtTheNextStatement(): void {
+    inDir((dir) => {
+        let path = put(dir, "a.lyrs", ["sleep(Duration.ofMillis(300))", "let after = 1"]);
+        var e = launched(path);
+        let _ = e.ask("configurationDone");
+        var s = e.session;
+        s.advance();
+        let _ = e.ask("pause");
+        assertEq(e.stop(), "pause");
+        assertTrue(e.frames().endsWith(":2"), e.frames());
+    });
+}
+
+@Test
+fn theEndsAreSaidAsRunSaysThem(): void {
+    inDir((dir) => {
+        fn ends(dir: string, lines: string[], code: int, said: string): void {
+            let path = put(dir, "a.lyrs", lines);
+            var e = launched(path);
+            let _ = e.ask("configurationDone");
+            assertEq(intAt(e.until("exited"), "exitCode"), code, lines.join("\n"));
+            let _ = e.until("terminated");
+            assertTrue(e.output().contains(said), e.output());
+        }
+        ends(dir, ["exit(3)"], 3, "");
+        ends(dir, ["fn main(): int = 4"], 4, "");
+        ends(
+            dir,
+            ["struct Bad :: [Error] {", "    fn message(): string = \"bad\"", "}", "throw Bad { }"],
+            1,
+            "error: bad"
+        );
+        ends(dir, ["let xs: int[] = []", "let x = xs[0]"], 101, "panic [LYS-RT0003]");
+    });
+}
+
+@Test
+fn theArgumentsAreTheScriptsAndMainsParametersReadThem(): void {
+    inDir((dir) => {
+        let path = put(dir, "a.lyrs", ["fn main(count: int): int = count"]);
+        var e = launched(path, ",\"args\":[\"9\"]");
+        let _ = e.ask("configurationDone");
+        assertEq(intAt(e.until("exited"), "exitCode"), 9);
+        var none = launched(path);
+        let _ = none.ask("configurationDone");
+        assertEq(intAt(none.until("exited"), "exitCode"), 2);
+    });
+}
+
+@Test
+fn withoutDebuggingNothingStops(): void {
+    inDir((dir) => {
+        let path = put(dir, "a.lyrs", ["var n = 0", "n += 1"]);
+        var e = launched(path, ",\"noDebug\":true,\"stopOnEntry\":true");
+        assertEq(e.breakAt(path, "{\"line\":1}"), "1?");
+        let _ = e.refused("pause");
+        let _ = e.ask("configurationDone");
+        assertEq(intAt(e.until("exited"), "exitCode"), 0);
+    });
+}
+
+@Test
+fn aLaunchThatCannotBeIsRefused(): void {
+    inDir((dir) => {
+        var e = Editor { session = Session { } };
+        let _ = e.ask("initialize");
+        assertTrue(e.refused("attach").contains("launch"), "attach");
+        assertTrue(e.refused("source").contains("source"), "source");
+        assertTrue(e.refused("restartFrame").contains("unknown request"), "unknown");
+        assertTrue(e.refused("continue").contains("no program"), "continue");
+        assertTrue(e.refused("launch").contains("program"), "no program");
+        assertTrue(
+            e.refused("launch", "{\"program\":\"a\",\"args\":[1]}").contains("args"),
+            "args"
+        );
+        assertTrue(
+            e.refused("launch", "{\"program\":\"a\",\"allow\":[\"sky\"]}").contains("sky"),
+            "allow"
+        );
+        assertTrue(
+            e.refused("launch", f"{{\"program\":{jsonText(f"{dir}/none.lyrs").show()}}}").contains(
+                "cannot read"
+            ),
+            "none"
+        );
+
+        let broken = put(dir, "broken.lyrs", ["let a = 1", "let b: string = a", "nothing()"]);
+        let why = e.refused("launch", f"{{\"program\":{jsonText(broken).show()}}}");
+        assertTrue(why.startsWith("error[LYS-"), why);
+        // every diagnostic as output, the first in the response
+        assertTrue(e.output().contains("nothing"), e.output());
+        assertTrue(e.output().contains(":2:"), e.output());
+
+        let net = put(dir, "net.lyrs", ["import std.fs { exists }", "let there = exists(\"x\")"]);
+        let refusal = e.refused("launch", f"{{\"program\":{jsonText(net).show()}}}");
+        assertTrue(refusal.contains("LYS-CAP0001"), refusal);
+        assertTrue(refusal.contains("\"allow\": [\"file\"]"), refusal);
+        // and with the right it is launched
+        let _ = e.ask("launch", f"{{\"program\":{jsonText(net).show()},\"allow\":[\"file\"]}}");
+        assertTrue(
+            e.refused("launch", f"{{\"program\":{jsonText(net).show()}}}").contains("already"),
+            "twice"
+        );
+        let _ = e.ask("disconnect");
+    });
+}
+
+@Test
+fn onlyAConnectionThatShowsTheSecretIsTaken(): void {
+    let listener = try! TcpListener.bind(
+        SocketAddr { ip = IpAddr.V4(127u8, 0u8, 0u8, 1u8), port = 0u16 }
+    );
+    let address = try! listener.localAddr();
+    let client = spawn(() => {
+        var wrong = try! TcpStream.connect(address);
+        try! wrong.writeAll("guess token\n".bytes()[..]);
+        // it is closed, with nothing said
+        let buffer: uint8[] = [0u8] * 16;
+        var n = 0;
+        try {
+            n = wrong.read(buffer[..]);
+        } catch (_) {
+            n = 0;
+        }
+        assertEq(n, 0);
+        var silent = try! TcpStream.connect(address);
+        var right = try! TcpStream.connect(address);
+        try! right.writeAll("secret token\n".bytes()[..]);
+        try! sleep(Duration.ofMillis(200));
+        try? silent.close();
+        try? right.close();
+    });
+    let found = accepted(listener, "secret", Duration.ofMillis(10000));
+    assertTrue(found != null, "the right one");
+    assertEq(found!.token, "token");
+    try! client.await();
+}
+
+@Test
+fn nobodyWithTheSecretIsNobody(): void {
+    let listener = try! TcpListener.bind(
+        SocketAddr { ip = IpAddr.V4(127u8, 0u8, 0u8, 1u8), port = 0u16 }
+    );
+    assertTrue(accepted(listener, "secret", Duration.ofMillis(100)) == null, "none");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The binary
+// ---------------------------------------------------------------------------------------------
+
+fn binary(): string {
+    let name = if (platform() == Platform.Windows) "lyric-script.exe" else "lyric-script";
+    for (profile in ["debug", "release"]) {
+        try {
+            for (e in readDir(f"out/{profile}")) {
+                if (e.isDir) {
+                    let candidate = f"{e.path}/{name}";
+                    if (exists(candidate)) {
+                        return try! absolute(candidate);
+                    }
+                }
+            }
+        } catch (_: Error) { }
+    }
+    assertTrue(false, "no binary of lyric-script under out/: run `lyric build` before the tests");
+    return "";
+}
+
+// generous: a loaded machine takes its time
+let patience: int = 20;
+
+// a client of `lyric-script dap`: the process and the messages read from it so far
+class Client {
+    var child: Child,
+    inbox: List<JsonValue> = List<JsonValue>.new(),
+    var read: int = 0,
+    var seq: int = 0,
+    var closed: bool = false,
+    var stdout: string = "",
+    var stderr: string = "",
+
+    mut fn say(body: string): void {
+        var pipe = this.child.stdin!;
+        try! pipe.writeAll(message(body)[..]);
+    }
+
+    mut fn send(command: string, arguments: string = "{}"): int {
+        this.seq += 1;
+        this.say(
+            f"{{\"seq\":{this.seq},\"type\":\"request\",\"command\":\"{command}\",\"arguments\":{arguments}}}"
+        );
+        return this.seq;
+    }
+
+    // waits for the next message `wanted` takes, past those read
+    mut fn next(what: string, wanted: fn(JsonValue) -> bool): JsonValue {
+        var waited = 0;
+        while (waited < patience * 100) {
+            while (this.read < this.inbox.length()) {
+                let m = this.inbox[this.read];
+                this.read += 1;
+                if (textAt(m, "event") == "output") {
+                    let body = member(m, "body");
+                    if (textAt(body, "category") == "stdout") {
+                        this.stdout = this.stdout + (textAt(body, "output") ?? "");
+                    } else {
+                        this.stderr = this.stderr + (textAt(body, "output") ?? "");
+                    }
+                }
+                if (wanted(m)) {
+                    return m;
+                }
+            }
+            if (this.closed) {
+                break;
+            }
+            try? sleep(Duration.ofMillis(10));
+            waited += 1;
+        }
+        let said = List<string>.new();
+        for (m in this.inbox) {
+            said.push(m.show());
+        }
+        try? this.child.kill();
+        assertTrue(false, f"waiting for {what}; got:\n{said.toArray().join("\n")}");
+        return JsonValue.Null;
+    }
+
+    mut fn ask(command: string, arguments: string = "{}"): JsonValue {
+        let seq = this.send(command, arguments);
+        let r = this.next(command, (m) => intAt(m, "request_seq") == seq);
+        assertTrue(member(r, "success") == JsonValue.Bool(true), f"{command}: {r.show()}");
+        return member(r, "body");
+    }
+
+    mut fn event(name: string): JsonValue {
+        return member(this.next(name, (m) => textAt(m, "event") == name), "body");
+    }
+
+    mut fn top(): JsonValue {
+        let body = this.ask("stackTrace");
+        return member(body, "stackFrames").at(0)!;
+    }
+
+    /// The end of the adapter's process: its exit code.
+    mut fn leave(): int {
+        if (let pipe = this.child.stdin) {
+            var p = pipe;
+            try? p.close();
+        }
+        var c = this.child;
+        let status = try! c.wait();
+        return status.code() ?? -1;
+    }
+}
+
+fn client(dir: string): Client {
+    let child = try! Command {
+        program = binary(),
+        args = ["dap"],
+        cwd = dir,
+        env = [("LYRIC_SCRIPT_CONFIG", f"{dir}/config")],
+        stdin = Stdio.Piped,
+        stdout = Stdio.Piped,
+        stderr = Stdio.Piped,
+    }.spawn();
+    let c = Client { child = child };
+    var reader = child.stdout!;
+    spawnDetached(() => {
+        var into = c;
+        let framer = Framer { };
+        var f = framer;
+        let buffer: uint8[] = [0u8] * 4096;
+        try {
+            while (true) {
+                let n = reader.read(buffer[..]);
+                if (n <= 0) {
+                    break;
+                }
+                f.feed(buffer[..n]);
+                while (let body = f.next()) {
+                    into.inbox.push(messageOf(body));
+                }
+            }
+        } catch (_: Error) { }
+        into.closed = true;
+    });
+    return c;
+}
+
+fn started(dir: string, path: string, more: string = ""): Client {
+    var c = client(dir);
+    let _ = c.ask("initialize", "{\"adapterID\":\"lyric-script\"}");
+    let _ = c.ask("launch", f"{{\"program\":{jsonText(path).show()}{more}}}");
+    let _ = c.event("initialized");
+    return c;
+}
+
+@Test
+fn aSessionWithTheBinaryStepsReadsAndEnds(): void {
+    inDir((dir) => {
+        let path = counting(dir);
+        var c = started(dir, "count.lyrs", f",\"cwd\":{jsonText(dir).show()}");
+        let set = c.ask(
+            "setBreakpoints",
+            f"{{\"source\":{{\"path\":{jsonText(path).show()}}},\"breakpoints\":[{{\"line\":13}}]}}"
+        );
+        assertEq(member(member(set, "breakpoints").at(0)!, "verified"), JsonValue.Bool(true));
+        let _ = c.ask("configurationDone");
+        assertEq(textAt(c.event("stopped"), "reason"), "breakpoint");
+        assertEq(intAt(c.top(), "line"), 13);
+        let _ = c.ask("stepIn");
+        let _ = c.event("stopped");
+        assertEq(textAt(c.top(), "name"), "twice");
+        let _ = c.ask("next");
+        let _ = c.event("stopped");
+        assertEq(intAt(c.top(), "line"), 3);
+        let _ = c.ask("stepOut");
+        let _ = c.event("stopped");
+        assertTrue(textAt(c.top(), "name") != "twice", "out");
+        let value = c.ask("evaluate", "{\"expression\":\"ages[\\\"ada\\\"]\"}");
+        assertEq(textAt(value, "result"), "36");
+        let _ = c.ask(
+            "setBreakpoints",
+            f"{{\"source\":{{\"path\":{jsonText(path).show()}}},\"breakpoints\":[]}}"
+        );
+        let _ = c.ask("continue");
+        assertEq(intAt(c.event("exited"), "exitCode"), 0);
+        let _ = c.event("terminated");
+        let _ = c.ask("disconnect");
+        assertEq(c.leave(), 0);
+    });
+}
+
+@Test
+fn whatTheScriptAndItsProgramsWriteComesBeforeTheStopAndTheEnd(): void {
+    inDir((dir) => {
+        let path = put(
+            dir,
+            "a.lyrs",
+            [
+                "import std.os { env }",
+                "let exe = args[0]",
+                "print(\"no line end \")",
+                "eprintln(\"to the side ä\")",
+                "$`{exe} -e 'println(\"child\")'`",
+                "let here = 1",
+                "print(\"x\" * 100000)",
+                "println(env(\"LYRIC_SCRIPT_DAP_SECRET\") ?? \"\")",
+                "exit(3)",
+            ]
+        );
+        var c = started(
+            dir,
+            path,
+            f",\"args\":[{jsonText(binary()).show()}],\"allow\":[\"process\",\"os\"]"
+        );
+        let _ = c.ask(
+            "setBreakpoints",
+            f"{{\"source\":{{\"path\":{jsonText(path).show()}}},\"breakpoints\":[{{\"line\":6}}]}}"
+        );
+        let _ = c.ask("configurationDone");
+        let _ = c.event("stopped");
+        // all of it is there when the stop is
+        assertEq(c.stdout.replace("\r\n", "\n"), "no line end child\n");
+        assertEq(c.stderr.replace("\r\n", "\n"), "to the side ä\n");
+        let _ = c.ask("continue");
+        assertEq(intAt(c.event("exited"), "exitCode"), 3);
+        assertTrue(
+            c.stdout.replace("\r\n", "\n") == "no line end child\n" + "x" * 100000 + "\n",
+            "all"
+        );
+        let _ = c.event("terminated");
+        let _ = c.ask("disconnect");
+        assertEq(c.leave(), 0);
+    });
+}
+
+@Test
+fn anUncaughtErrorIsSaidAsOutput(): void {
+    inDir((dir) => {
+        let path = put(
+            dir,
+            "a.lyrs",
+            [
+                "struct Bad :: [Error] {",
+                "    fn message(): string = \"bad\"",
+                "}",
+                "println(\"one\")",
+                "throw Bad { }",
+            ]
+        );
+        var c = started(dir, path);
+        let _ = c.ask("configurationDone");
+        assertEq(intAt(c.event("exited"), "exitCode"), 1);
+        let _ = c.event("terminated");
+        assertEq(c.stdout.replace("\r\n", "\n"), "one\n");
+        assertTrue(c.stderr.contains("error: bad"), c.stderr);
+        let _ = c.ask("disconnect");
+        assertEq(c.leave(), 0);
+    });
+}
+
+@Test
+fn aLoopWithoutAnEndIsPausedThroughTheBinary(): void {
+    inDir((dir) => {
+        let path = put(dir, "a.lyrs", ["var n = 0", "while (true) {", "    n += 1", "}"]);
+        var c = started(dir, path);
+        let _ = c.ask("configurationDone");
+        try! sleep(Duration.ofMillis(300));
+        let _ = c.ask("pause");
+        assertEq(textAt(c.event("stopped"), "reason"), "pause");
+        let line = intAt(c.top(), "line")!;
+        assertTrue(line == 2 || line == 3, f"{line}");
+        let _ = c.ask("continue");
+        // a `disconnect` while it runs ends it
+        let _ = c.ask("disconnect");
+        assertEq(c.leave(), 0);
+    });
+}
+
+fn size(path: string): int {
+    let m = try? metadata(path);
+    return if (m == null) 0 else m.size;
+}
+
+@Test
+fn anEditorThatIsGoneLeavesNoProcess(): void {
+    inDir((dir) => {
+        let path = put(
+            dir,
+            "a.lyrs",
+            [
+                "import std.fs { appendText }",
+                "while (true) {",
+                "    appendText(\"beat\", \".\")",
+                "    sleep(Duration.ofMillis(20))",
+                "}",
+            ]
+        );
+        var c = started(dir, path, f",\"allow\":[\"file\"],\"cwd\":{jsonText(dir).show()}");
+        let _ = c.ask("configurationDone");
+        var waited = 0;
+        while (size(f"{dir}/beat") == 0 && waited < patience * 100) {
+            try! sleep(Duration.ofMillis(10));
+            waited += 1;
+        }
+        assertTrue(size(f"{dir}/beat") > 0, "it runs");
+        assertEq(c.leave(), 0);
+        try! sleep(Duration.ofMillis(200));
+        let after = size(f"{dir}/beat");
+        try! sleep(Duration.ofMillis(400));
+        assertEq(size(f"{dir}/beat"), after, "it runs no more");
+    });
+}
+
+@Test
+fn aLaunchThatFailsThroughTheBinaryIsAnsweredAndAMessageThatIsNoneEndsIt(): void {
+    inDir((dir) => {
+        let path = put(dir, "a.lyrs", ["nothing()"]);
+        var c = client(dir);
+        let _ = c.ask("initialize");
+        let seq = c.send("launch", f"{{\"program\":{jsonText(path).show()}}}");
+        let r = c.next("launch", (m) => intAt(m, "request_seq") == seq);
+        assertEq(member(r, "success"), JsonValue.Bool(false));
+        assertTrue((textAt(r, "message") ?? "").contains("nothing"), r.show());
+        assertTrue(c.stderr.contains("error[LYS-"), c.stderr);
+        var pipe = c.child.stdin!;
+        try! pipe.writeAll("Content-Length: 3\r\n\r\nno!".bytes()[..]);
+        var errors = c.child.stderr!;
+        let said = string.fromUtf8Lossy((try! errors.readToEnd())[..]);
+        assertTrue(said.contains("LYS-CLI0018"), said);
+        assertEq(c.leave(), 2);
+    });
+}
+
+@Test
+fn theDebuggeesVerbIsNoCommand(): void {
+    inDir((dir) => {
+        let done = try! Command { program = binary(), args = ["dap-debuggee"], cwd = dir }.output();
+        assertEq(done.status.code(), 2);
+        let said = string.fromUtf8Lossy(done.stderr[..]);
+        assertTrue(said.contains("LYS-CLI0001"), said);
+        let help = try! Command { program = binary(), args = ["help"], cwd = dir }.output();
+        let listed = string.fromUtf8Lossy(help.stdout[..]);
+        assertTrue(listed.contains("dap ") && !listed.contains("dap-debuggee"), listed);
+    });
+}

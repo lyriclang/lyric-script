@@ -1,0 +1,810 @@
+//! The processes of `lyric-script dap` (S12b). The adapter speaks the protocol on its standard
+//! streams, so what the script prints must not reach them: it starts this binary again as the
+//! debuggee, whose output goes to two pipes and whose input is empty, and the two speak over a
+//! loopback socket. The adapter takes the first connection that shows a secret, turns the pipes into
+//! `output` events and passes the messages between the editor and the debuggee, which holds the VM.
+//!
+//! Over the socket a message of the debuggee stands in an envelope, `{"message": …}`; an event has
+//! a `"mark"` too. The debuggee writes that mark on both pipes before it sends the event, and the
+//! adapter holds the event until both have passed it: what the script wrote before a stop or its end
+//! arrives before it.
+import std.collections { List };
+import std.crypto { constantTimeEq, randomBytes };
+import std.encoding { Hex };
+import std.ffi { Ptr, alloc };
+import std.fs { absolute, metadata };
+import std.io { IoError, eprint, eprintln, flush, print, stdout };
+import std.json { JsonValue };
+import std.net { IpAddr, SocketAddr, TcpListener, TcpStream };
+import std.os { Platform, args, env, platform, setEnv };
+import std.process { Child, Command, PipeReader, Stdio };
+import std.task { Channel, Select, sleep, spawnDetached, yieldNow };
+import std.thread { Thread };
+import std.time { Duration };
+import lyric_script.tools.dap { Refused, Session, launchOf };
+import lyric_script.tools.dapwire {
+    Framer,
+    FramingError,
+    Splitter,
+    flag,
+    framed,
+    intAt,
+    markOf,
+    member,
+    messageOf,
+    number,
+    object,
+    jsonText,
+    textAt,
+};
+
+/// The environment's two values that say where a debuggee finds its adapter, and what it shows it.
+let portVariable: string = "LYRIC_SCRIPT_DAP_PORT";
+
+let secretVariable: string = "LYRIC_SCRIPT_DAP_SECRET";
+
+// the internal verb that starts the debuggee
+let debuggeeVerb: string = "dap-debuggee";
+
+// how long the adapter waits for the debuggee to connect, how long for a `disconnect` to be
+// answered and the process to end, and how long for the pipes of a debuggee that ended
+let connectMillis: int = 10000;
+
+let leaveMillis: int = 3000;
+
+let drainMillis: int = 1000;
+
+// a poll of the descriptors a busy thread makes every 61 turns (`std.task`)
+let turns: int = 128;
+
+// the next of a channel, `null` once it is closed and empty
+fn received<T>(from: Channel<T>): ?T {
+    var channel = from;
+    return try channel.recv() catch (_) null;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The debuggee
+// ---------------------------------------------------------------------------------------------
+
+/// Runs the debuggee; `null` where the environment has not the two values of an adapter.
+fn debuggee(): ?int {
+    let port = env(portVariable);
+    let secret = env(secretVariable);
+    if (port == null || secret == null || port.isEmpty() || secret.isEmpty()) {
+        return null;
+    }
+    // neither the script nor what it starts sees them; `std.os` takes no variable away, so they
+    // are left empty
+    setEnv(portVariable, "");
+    setEnv(secretVariable, "");
+    let stream = try connectTo(port) catch (e) {
+        eprintln(f"error: the debuggee cannot connect: {e.message()}");
+        return 2;
+    };
+    var out = stream;
+    let token = Hex.encode(randomBytes(16)[..]);
+    try {
+        out.writeAll(f"{secret} {token}\n".bytes()[..]);
+    } catch (_) {
+        return 2;
+    }
+    let incoming = Channel<JsonValue>.new(1024);
+    readMessages(stream, incoming);
+    let link = Link { stream = stream, token = token };
+    serve(Session { }, incoming, link);
+    return 0;
+}
+
+fn connectTo(port: string): TcpStream throws Error {
+    let n = try int.parse(port);
+    return try TcpStream.connect(SocketAddr { ip = loopback(), port = n as uint16 });
+}
+
+fn loopback(): IpAddr {
+    return IpAddr.V4(127u8, 0u8, 0u8, 1u8);
+}
+
+// the task that puts the messages of the adapter into `into`, which closes at the stream's end
+fn readMessages(stream: TcpStream, into: Channel<JsonValue>): void {
+    spawnDetached {
+        var from = stream;
+        var to = into;
+        var framer = Framer { };
+        let buffer: uint8[] = [0u8] * 65536;
+        try {
+            while (true) {
+                let n = from.read(buffer[..]);
+                if (n == 0) {
+                    break;
+                }
+                framer.feed(buffer[..n]);
+                while (let body = framer.next()) {
+                    to.send(messageOf(body));
+                }
+            }
+        } catch (_) {
+            // the adapter is gone
+        }
+        to.close();
+    }
+}
+
+// the debuggee's side of the socket
+class Link {
+    stream: TcpStream,
+    token: string,
+    var marks: int = 0,
+
+    /// Sends what the session has to say; false where the adapter is gone.
+    mut fn send(messages: JsonValue[]): bool {
+        var out = this.stream;
+        for (message in messages) {
+            var envelope = object([("message", message)]);
+            if ((textAt(message, "type") ?? "") == "event") {
+                this.marks += 1;
+                // what was written before the event, on both pipes, ends with its mark
+                let mark = markOf(this.token, this.marks);
+                print(mark);
+                eprint(mark);
+                flush();
+                envelope = object([("mark", number(this.marks)), ("message", message)]);
+            }
+            try {
+                out.writeAll(framed(envelope)[..]);
+            } catch (_) {
+                return false;
+            }
+        }
+        flush();
+        return true;
+    }
+}
+
+// runs the script in slices and takes the requests between them, until the editor says goodbye or
+// the adapter is gone
+fn serve(session: Session, incoming: Channel<JsonValue>, link: Link): void {
+    var s = session;
+    var l = link;
+    var messages = incoming;
+    while (!s.gone()) {
+        var next: ?JsonValue = null;
+        var closed = false;
+        if (s.running()) {
+            s.advance();
+            if (!l.send(s.take())) {
+                closed = true;
+            }
+            // the task that reads the socket has its turns, then what came is taken
+            var k = 0;
+            while (k < turns) {
+                try? yieldNow();
+                k += 1;
+            }
+            try {
+                Select.on(messages) { m =>
+                    if (let message = m) {
+                        next = message;
+                    } else {
+                        closed = true;
+                    }
+                }
+                    .timeout(Duration.ofNanos(0)) { }
+                    .run();
+            } catch (_) {
+                closed = true;
+            }
+        } else {
+            next = received(messages);
+            closed = next == null;
+        }
+        if (closed) {
+            // the script's defers run, then the process ends
+            s.request(object([("type", jsonText("request")), ("command", jsonText("disconnect"))]));
+            return;
+        }
+        if (let message = next) {
+            s.request(message);
+            if (!l.send(s.take())) {
+                return;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The adapter
+// ---------------------------------------------------------------------------------------------
+
+/// The connection of the debuggee and the token of its marks.
+struct Connected {
+    stream: TcpStream,
+    token: string,
+}
+
+/// The first connection to `listener` that shows `secret` within `within`; `null` where none does.
+/// The listener is closed then.
+fn accepted(listener: TcpListener, secret: string, within: Duration): ?Connected {
+    let found = Channel<Connected>.new(16);
+    spawnDetached {
+        var from = listener;
+        try {
+            while (true) {
+                handshake(from.accept(), secret, found);
+            }
+        } catch (_) {
+            // closed
+        }
+    }
+    var out: ?Connected = null;
+    try {
+        Select.on(found) { c => out = c; }.timeout(within) { }.run();
+    } catch (_) {
+        out = null;
+    }
+    try? listener.close();
+    return out;
+}
+
+// reads a connection's first line, the secret and the token, in a task of its own
+fn handshake(stream: TcpStream, secret: string, found: Channel<Connected>): void {
+    spawnDetached {
+        var from = stream;
+        var to = found;
+        let line = List<uint8>.new();
+        let one: uint8[] = [0u8];
+        try {
+            while (line.length() < 200) {
+                if (from.read(one[..]) == 0) {
+                    break;
+                }
+                if (one[0] != 10u8) {
+                    line.push(one[0]);
+                    continue;
+                }
+                let words = string.fromUtf8Lossy(line.toArray()[..]);
+                let space = words.find(" ");
+                if (space != null
+                    && constantTimeEq(words[0..space].toString().bytes()[..], secret.bytes()[..])) {
+                    to.send(
+                        Connected {
+                            stream = from,
+                            token = words[space + 1..words.length()].toString(),
+                        }
+                    );
+                    return;
+                }
+                break;
+            }
+            from.close();
+        } catch (_) {
+            // not the debuggee
+        }
+    }
+}
+
+// what the adapter waits for
+enum Happening {
+    Editor(JsonValue),
+    EditorGone,
+    EditorBad(string),
+    Debuggee(JsonValue),
+    DebuggeeClosed,
+    Output(int, uint8[]),
+    OutputEnd(int),
+    Exited(int),
+    // the time for a goodbye, or for the pipes of a debuggee that ended, is up
+    Late,
+}
+
+/// Runs the adapter until the editor is done with it: 0, or 2 for a message it cannot read.
+fn adapter(): int {
+    let events = Channel<Happening>.new(1024);
+    readEditor(events);
+    var a = Adapter { events = events };
+    return a.run();
+}
+
+// standard input's bytes as the runtime reads them, waiting until some come
+extern "C" fn consoleRead(intoAt: uint, intoLength: int): int = "lyr_console_read";
+
+// Reads the editor's messages from standard input, on a thread of its own. `std.io` reads it on the
+// pool its writes run on too: a read that waits there holds back every write that pool's thread
+// takes, so the read is the runtime's, made here.
+fn readEditor(events: Channel<Happening>): void {
+    let _ = Thread.spawn(() => {
+        var to = events;
+        var framer = Framer { };
+        var buffer: Ptr<uint8>;
+        unsafe {
+            buffer = alloc<uint8>(65536);
+        }
+        try {
+            while (true) {
+                var n = 0;
+                unsafe {
+                    n = consoleRead(buffer.address(), 65536);
+                }
+                if (n <= 0) {
+                    to.send(Happening.EditorGone);
+                    return;
+                }
+                let bytes = List<uint8>.new();
+                var k = 0;
+                unsafe {
+                    while (k < n) {
+                        bytes.push(buffer.offset(k).read());
+                        k += 1;
+                    }
+                }
+                framer.feed(bytes.toArray()[..]);
+                while (let body = framer.next()) {
+                    to.send(Happening.Editor(messageOf(body)));
+                }
+            }
+        } catch (e: FramingError) {
+            try? to.send(Happening.EditorBad(e.message()));
+        } catch (_) {
+            // the adapter ends
+        }
+    });
+}
+
+fn readPipe(pipe: PipeReader, which: int, events: Channel<Happening>): void {
+    spawnDetached {
+        var from = pipe;
+        var to = events;
+        let buffer: uint8[] = [0u8] * 16384;
+        try {
+            while (true) {
+                var n = 0;
+                try {
+                    n = from.read(buffer[..]);
+                } catch (_: IoError) {
+                    n = 0;
+                }
+                if (n == 0) {
+                    break;
+                }
+                let bytes = List<uint8>.new();
+                for (b in buffer[..n]) {
+                    bytes.push(b);
+                }
+                to.send(Happening.Output(which, bytes.toArray()));
+            }
+            to.send(Happening.OutputEnd(which));
+        } catch (_) {
+            // the adapter ends
+        }
+    }
+}
+
+fn readDebuggee(stream: TcpStream, events: Channel<Happening>): void {
+    spawnDetached {
+        var from = stream;
+        var to = events;
+        var framer = Framer { };
+        let buffer: uint8[] = [0u8] * 65536;
+        try {
+            while (true) {
+                let n = from.read(buffer[..]);
+                if (n == 0) {
+                    break;
+                }
+                framer.feed(buffer[..n]);
+                while (let body = framer.next()) {
+                    to.send(Happening.Debuggee(messageOf(body)));
+                }
+            }
+        } catch (_) {
+            // the debuggee is gone
+        }
+        try? to.send(Happening.DebuggeeClosed);
+    }
+}
+
+fn waitFor(child: Child, events: Channel<Happening>): void {
+    spawnDetached {
+        var c = child;
+        var to = events;
+        var code = 1;
+        try {
+            code = c.wait().code() ?? 1;
+        } catch (_) {
+            code = 1;
+        }
+        try? to.send(Happening.Exited(code));
+    }
+}
+
+fn after(millis: int, events: Channel<Happening>): void {
+    spawnDetached {
+        var to = events;
+        try {
+            sleep(Duration.ofMillis(millis));
+            to.send(Happening.Late);
+        } catch (_) {
+            // the adapter ends
+        }
+    }
+}
+
+// how the binary that runs is named, so that it can be started again from another folder
+fn ownPath(): string {
+    let given = args()[0];
+    let names = if (platform() == Platform.Windows) [given, given + ".exe"] else [given];
+    for (name in names) {
+        let found = try? metadata(name);
+        if (found != null && found.isFile) {
+            return try absolute(name) catch (_) name;
+        }
+    }
+    // found along `PATH`
+    return given;
+}
+
+class Adapter {
+    events: Channel<Happening>,
+    // answers what comes before a program is launched
+    before: Session = Session { },
+    var initialize: ?JsonValue = null,
+    var stream: ?TcpStream = null,
+    var child: ?Child = null,
+    // the two pipes: what splits their marks off, the last mark each passed, and whether it ended
+    var splitters: Splitter[] = [],
+    seen: int[] = [0, 0],
+    ended: bool[] = [false, false],
+    // the debuggee's messages that wait for their marks
+    pending: List<(int, JsonValue)> = List<(int, JsonValue)>.new(),
+    var sent: int = 0,
+    var exitedSent: bool = false,
+    var terminatedSent: bool = false,
+    var closed: bool = false,
+    var exit: ?int = null,
+    var waiting: bool = false,
+    // the `disconnect` under way, and whether it was answered
+    var leaving: ?int = null,
+    var answered: bool = false,
+    var done: ?int = null,
+
+    mut fn run(): int {
+        var events = this.events;
+        while (this.done == null) {
+            let next = received(events);
+            if (next == null) {
+                break;
+            }
+            this.on(next);
+        }
+        return this.done ?? 0;
+    }
+
+    mut fn on(h: Happening): void {
+        match (h) {
+            .Editor(m) => {
+                this.fromEditor(m);
+            }
+            .EditorGone => {
+                this.abandon();
+                this.done = 0;
+            }
+            .EditorBad(reason) => {
+                eprintln(f"error[LYS-CLI0018]: {reason}");
+                this.abandon();
+                this.done = 2;
+            }
+            .Debuggee(m) => {
+                this.pending.push((intAt(m, "mark") ?? 0, member(m, "message")));
+                this.release(false);
+            }
+            .DebuggeeClosed => {
+                this.closed = true;
+                this.over();
+            }
+            .Output(which, bytes) => {
+                if (which < this.splitters.length()) {
+                    var splitter = this.splitters[which];
+                    for (piece in splitter.feed(bytes[..])) {
+                        match (piece) {
+                            .Text(said) => {
+                                this.output(which, said);
+                            }
+                            .Mark(n) => {
+                                this.seen[which] = n;
+                                this.release(false);
+                            }
+                        }
+                    }
+                }
+            }
+            .OutputEnd(which) => {
+                if (which < this.splitters.length()) {
+                    var splitter = this.splitters[which];
+                    if (let rest = splitter.finish()) {
+                        this.output(which, rest);
+                    }
+                }
+                this.ended[which] = true;
+                this.release(false);
+                this.over();
+            }
+            .Exited(code) => {
+                this.exit = code;
+                this.over();
+            }
+            .Late => {
+                this.finish();
+            }
+        }
+    }
+
+    // the debuggee ended: once its pipes are read out, or after a while, so is the adapter
+    mut fn over(): void {
+        if (!this.closed || this.exit == null) {
+            return;
+        }
+        if (this.ended[0] && this.ended[1]) {
+            this.finish();
+        } else if (!this.waiting) {
+            this.waiting = true;
+            after(drainMillis, this.events);
+        }
+    }
+
+    // the last of a debuggee that ended, or that a `disconnect` waited for long enough
+    mut fn finish(): void {
+        this.release(true);
+        if (let seq = this.leaving) {
+            if (!this.answered) {
+                this.respond(seq, "disconnect", true, null);
+            }
+        } else {
+            if (!this.exitedSent && !this.terminatedSent) {
+                this.event("exited", object([("exitCode", number(this.exit ?? 1))]));
+            }
+            if (!this.terminatedSent) {
+                this.event("terminated", JsonValue.Null);
+            }
+        }
+        if (this.exit == null) {
+            if (let c = this.child) {
+                try? c.kill();
+            }
+        }
+        this.done = 0;
+    }
+
+    // the editor is gone: the debuggee is told by the socket's end, and killed where it stays
+    mut fn abandon(): void {
+        if (let s = this.stream) {
+            try? s.shutdown(.Both);
+            try? s.close();
+        }
+        if (let c = this.child) {
+            if (this.exit == null) {
+                var events = this.events;
+                after(drainMillis * 2, events);
+                while (true) {
+                    let next = received(events);
+                    if (next == null) {
+                        break;
+                    }
+                    match (next) {
+                        .Exited(code) => {
+                            this.exit = code;
+                            return;
+                        }
+                        .Late => {
+                            break;
+                        }
+                        _ => { }
+                    }
+                }
+                try? c.kill();
+                while (true) {
+                    let next = received(events);
+                    if (next == null) {
+                        return;
+                    }
+                    match (next) {
+                        .Exited(_) => {
+                            return;
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ from the editor
+
+    mut fn fromEditor(message: JsonValue): void {
+        if ((textAt(message, "type") ?? "") != "request") {
+            return;
+        }
+        let command = textAt(message, "command") ?? "";
+        let seq = intAt(message, "seq") ?? 0;
+        if (command == "initialize") {
+            this.initialize = message;
+        }
+        if (this.stream == null) {
+            if (command == "launch") {
+                this.launch(message, seq);
+                return;
+            }
+            var before = this.before;
+            before.request(message);
+            for (m in before.take()) {
+                this.write(m);
+            }
+            if (before.gone()) {
+                this.done = 0;
+            }
+            return;
+        }
+        if (this.closed) {
+            this.respond(
+                seq,
+                command,
+                command == "disconnect",
+                if (command == "disconnect") null else "the program has ended"
+            );
+            if (command == "disconnect") {
+                this.done = 0;
+            }
+            return;
+        }
+        this.toDebuggee(message);
+        if (command == "disconnect" && this.leaving == null) {
+            this.leaving = seq;
+            after(leaveMillis, this.events);
+        }
+    }
+
+    mut fn toDebuggee(message: JsonValue): void {
+        if (let s = this.stream) {
+            var out = s;
+            // an end that cannot be written is read as the debuggee's end
+            try? out.writeAll(framed(message)[..]);
+        }
+    }
+
+    // starts the debuggee, takes its connection, and passes `initialize` and `launch` on
+    mut fn launch(message: JsonValue, seq: int): void {
+        let l = try launchOf(member(message, "arguments")) catch (e: Refused) {
+            this.respond(seq, "launch", false, e.reason);
+            return;
+        };
+        let listener = try TcpListener.bind(SocketAddr { ip = loopback(), port = 0u16 }) catch (e) {
+            this.respond(seq, "launch", false, f"cannot listen on 127.0.0.1: {e.message()}");
+            return;
+        };
+        let secret = Hex.encode(randomBytes(32)[..]);
+        let port = try listener.localAddr().port catch (e) {
+            this.respond(seq, "launch", false, f"cannot listen on 127.0.0.1: {e.message()}");
+            return;
+        };
+        let variables = List<(string, string)>.new();
+        variables.pushAll(l.env);
+        variables.push((secretVariable, secret));
+        variables.push((portVariable, f"{port}"));
+        let command = Command {
+            program = ownPath(),
+            args = [debuggeeVerb],
+            cwd = l.cwd,
+            env = variables.toArray(),
+            stdin = Stdio.Null,
+            stdout = Stdio.Piped,
+            stderr = Stdio.Piped,
+        };
+        let child = try command.spawn() catch (e: IoError) {
+            try? listener.close();
+            this.respond(seq, "launch", false, f"cannot start the debuggee: {e.message()}");
+            return;
+        };
+        this.child = child;
+        readPipe(child.stdout!, 0, this.events);
+        readPipe(child.stderr!, 1, this.events);
+        waitFor(child, this.events);
+        let found = accepted(listener, secret, Duration.ofMillis(connectMillis));
+        if (found == null) {
+            try? child.kill();
+            this.respond(seq, "launch", false, "the debuggee did not connect");
+            this.done = 0;
+            return;
+        }
+        this.stream = found.stream;
+        this.splitters = [Splitter.new(found.token), Splitter.new(found.token)];
+        readDebuggee(found.stream, this.events);
+        if (let first = this.initialize) {
+            this.toDebuggee(first);
+        }
+        this.toDebuggee(message);
+    }
+
+    // ------------------------------------------------------------------ to the editor
+
+    // sends on what waits no longer for a mark, in its order; `all` where no mark will come
+    mut fn release(all: bool): void {
+        while (!this.pending.isEmpty()) {
+            let (mark, message) = this.pending[0];
+            if (!all && mark > 0 && !(this.passed(0, mark) && this.passed(1, mark))) {
+                return;
+            }
+            let _ = this.pending.removeAt(0);
+            let command = textAt(message, "command") ?? "";
+            if ((textAt(message, "type") ?? "") == "response") {
+                // the adapter answered `initialize` itself
+                if (command == "initialize") {
+                    continue;
+                }
+                if (command == "disconnect") {
+                    this.answered = true;
+                }
+            }
+            this.write(message);
+        }
+    }
+
+    fn passed(which: int, mark: int): bool {
+        return this.ended[which] || this.seen[which] >= mark;
+    }
+
+    mut fn output(which: int, said: string): void {
+        if (said.isEmpty()) {
+            return;
+        }
+        let category = if (which == 0) "stdout" else "stderr";
+        this.event(
+            "output",
+            object([("category", jsonText(category)), ("output", jsonText(said))])
+        );
+    }
+
+    mut fn event(name: string, body: JsonValue): void {
+        let members = List<(string, JsonValue)>.new();
+        members.push(("type", jsonText("event")));
+        members.push(("event", jsonText(name)));
+        if (!body.isNull()) {
+            members.push(("body", body));
+        }
+        this.write(object(members.toArray()));
+    }
+
+    mut fn respond(seq: int, command: string, success: bool, fault: ?string): void {
+        let members = List<(string, JsonValue)>.new();
+        members.push(("type", jsonText("response")));
+        members.push(("request_seq", number(seq)));
+        members.push(("success", flag(success)));
+        members.push(("command", jsonText(command)));
+        if (let m = fault) {
+            members.push(("message", jsonText(m)));
+        }
+        this.write(object(members.toArray()));
+    }
+
+    // writes a message to the editor, numbered in the adapter's order
+    mut fn write(message: JsonValue): void {
+        let members = message.asObject();
+        if (members == null) {
+            return;
+        }
+        var numbered = members;
+        this.sent += 1;
+        numbered["seq"] = number(this.sent);
+        let name = textAt(message, "event") ?? "";
+        if (name == "exited") {
+            this.exitedSent = true;
+        } else if (name == "terminated") {
+            this.terminatedSent = true;
+        }
+        var out = stdout();
+        try {
+            out.writeAll(framed(message)[..]);
+            out.flush();
+        } catch (_) {
+            // the editor is gone: the end of its input says so
+        }
+    }
+}

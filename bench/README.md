@@ -7,7 +7,7 @@
 > **halten** — nachdem die erste Messung zeigte, dass jede Instanz ihren eigenen Code trug.
 >
 > **Messpunkt 5** (S10k, 2026-12-28), Release mit Lyric 5.1.1: [unten](#messpunkt-5-s10k). Auf der belasteten
-> Maschine ist nur die Größe der Instanz belegt; der Aufruf des Hosts liegt über seiner Grenze.
+> Maschine ist nur die Größe der Instanz belegt; der Aufruf aus C liegt unter dieser Last über seiner Grenze.
 
 Status: **gemessen und entschieden** (2026-10-28). Die Zahlen hier; die Entscheidung in
 design/v1/spec/11 (Offen) und 14 (S1): V3 bleibt A', kein Neuzuschnitt (verfehlt um weniger als
@@ -491,7 +491,7 @@ Konformanz besteht (1458 Fälle; ein Fall lief unter Last in die 60 s des Läufe
 | `hello.lyrs` kalt | ≤ 50 ms | 134 und 140 ms (Minimum 114 und 120; n = 80) | hier nicht messbar, siehe unten |
 | erste Instanz aus Bytecode, frischer Prozess | ≤ 5 ms | 7,0 ms (5,3 bis 14,6; n = 20) | hier nicht entscheidbar |
 | leere Instanz, lebend nach `init` | ≤ 100 KiB | 10,9 KiB (private Bytes 10–18 KiB) | hält |
-| ein Aufruf des Hosts | ≤ 5 µs | 12,4 bis 13,1 µs (7 Läufe, kleinster Block 10,1 µs) | **hier nicht gehalten** |
+| ein Aufruf des Hosts | ≤ 5 µs | 12,4 bis 13,1 µs (7 Läufe, kleinster Block 10,1 µs) | hier nicht entscheidbar, siehe unten |
 | `std.codec`, ungenutzt, beim Kaltstart | ≤ 2 % | Verhältnis 0,99 und 1,01 (Quartile 0,89 bis 1,11) | hier nicht messbar |
 | `std.toml` liest 1 MB | — | 2,7 s (2,3 bis 3,1; 9 Mal) | — |
 
@@ -499,8 +499,10 @@ Konformanz besteht (1458 Fälle; ein Fall lief unter Last in die 60 s des Läufe
   offen; der Abstand spricht dagegen.
 - **Aus Quelltext** lädt die eingebettete VM jetzt auch in Release (P48): die erste Instanz 82–163 ms, eine
   weitere bei warmer VM 6–8 ms (Messpunkt 4, Debug: 1,25 ms). Aus Bytecode warm 0,5–0,8 ms.
-- **Der Aufruf**: der Host wartet über einen Kanal auf den Task der VM. Wie viel davon Last und Windows ist,
-  ist nicht getrennt.
+- **Der Aufruf** zählt hier vier Funktionen der C-ABI: Argument, Aufruf, zweimal `lyrs_release`. Schon ein
+  `lyrs_release(0)` kostet hier mindestens 1,2 µs, Argument und Freigabe mindestens 2,3 µs, der Aufruf mit seinem
+  `lyrs_release` mindestens 7,6 µs, und dieselbe Runde schwankt von Lauf zu Lauf zwischen 11 und 103 µs. Ein Host in Lyric 5 ruft
+  ohne diese Grenze auf (S10j: unter 2 µs). Ob die 5 µs in C halten, entscheidet eine ruhige Maschine.
 - **`std.codec`**: verglichen mit dem Commit vor S10e (`bbe2f3b`, mit 5.1.1 gebaut), 80 Paare abwechselnd,
   zweimal. Der Vergleich enthält alles, was seither dazukam.
 - **Strukturprüfung** (P71): `check(module)` kostet 0,42 ms bei `hello` (0,3 % des kalten Laufs) und 1,8 ms

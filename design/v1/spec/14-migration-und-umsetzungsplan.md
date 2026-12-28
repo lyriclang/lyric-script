@@ -3886,7 +3886,7 @@ Einbettung selbst ist seine Sache. Der Schnitt gilt vor den Zeilen S11 bis S15 o
 | **S11a `test`** ✔ 2026-12-28 | `lyric-script test`: `@Test` in den Dateien eines Pakets oder in genannten, Filter, `--json`, Exit 0/1 | Fälle der Kommandozeile |
 | **S11b `fmt`** ✔ 2026-12-28 | `lyric-script fmt`, `--check`, `--diff`: ein Stil, Kommentare bleiben, zweimal formatiert ist einmal formatiert | die `std/*.lyrs` und alle Beispiele als Prüfmenge |
 | **S11c `explain`** ✔ 2026-12-28 | `explain LYS-…` aus `diagnostics.toml`, ins Programm eingebettet | Fälle |
-| **S12a Haltepunkte in der VM** | die Einbettungs-API hält an Datei und Zeile, geht Schritt für Schritt, zeigt Rahmen, Namen und Werte; ohne Debugger kostet es nichts Messbares | Unit-Tests, Kapitel 13 |
+| **S12a Haltepunkte in der VM** ✔ 2026-12-28 | die Einbettungs-API hält an Datei und Zeile, geht Schritt für Schritt, zeigt Rahmen, Namen und Werte; ohne Debugger kostet es nichts Messbares | Unit-Tests, Kapitel 13 |
 | **S12b `dap`** | `lyric-script dap`: das Debug-Protokoll über die Standardströme, auf S12a | ein Testclient, ein gängiger Editor |
 | **S13a Archive** (gebaut 2026-12-28; ✔ nach dem ersten Probelauf der CI auf allen vier Zielen) | je Tier-1-Ziel ein Archiv mit `lyric-script` und `lys`, den Lizenzhinweisen Dritter und einem festen Ziel (Grundausstattung der CPU, glibc 2.31, macOS 13), `SHA256SUMS`, gebaut von der CI am Tag | herunterladen, entpacken, `hello` läuft |
 | **S14a Durchsicht** | jeder offene Punkt in STATUS: Was nach 1.0 ein Bruch wäre, wird vorher entschieden; der Rest bekommt „1.x" | STATUS |

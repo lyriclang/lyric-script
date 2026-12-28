@@ -356,3 +356,97 @@ fn whatACallbackUsedCountsHoweverItEnds(): void {
         assertEq(used, first, f"under {b.fuel}, {b.alloc}");
     }
 }
+
+// what a call is refused with where the top level did not run to its end
+fn unwhole(inst: Instance): string {
+    var i = inst;
+    try {
+        let _ = i.call("read", [], Budget { });
+    } catch (e: InstanceMisuse) {
+        return e.reason;
+    }
+    return "taken";
+}
+
+fn readOf(inst: Instance): string {
+    var i = inst;
+    match (try! i.call("read", [], Budget { })) {
+        .Ok(.Str(s)) => {
+            return s;
+        }
+        _ => { }
+    }
+    return "no text";
+}
+
+let notRun: string = "a call on an instance whose top level did not run to its end";
+
+// a script whose top level fails at `failure`, between the `var`s before it and those after
+fn halfRun(failure: string): string {
+    return "var kept = 1\nkept += 1\n"
+        + failure
+        + "var late = 5\nvar list: int[] = [1, 2]\nfn read(): string = f\"{kept} {late} {list.length()}\"\n";
+}
+
+let mended: string = "var kept = 100\nvar late = 5\nvar list: int[] = [1, 2]\nfn read(): string = f\"{kept} {late} {list.length()}\"\n";
+
+@Test
+fn aTopLevelThatDidNotEndTakesNoCallUntilAReloadMendsIt(): void {
+    for (failure in [
+        "if (kept > 0) {\n    var z = [1]\n    z[3] = 1\n}\n",
+        "if (kept > 0) {\n    throw Exception(\"no\")\n}\n",
+        "while (kept > 0) {\n}\n",
+    ]) {
+        let vm = vmOf();
+        var inst = try! vm.load("t.lyrs", halfRun(failure));
+        match (try! inst.init(Budget { fuel = 500 })) {
+            .Suspended => {
+                let _ = try! inst.cancel(Budget { });
+            }
+            _ => { }
+        }
+        assertTrue(inst.phase() == InstancePhase.Ready);
+        assertEq(unwhole(inst), notRun);
+        var refused = "";
+        try {
+            let _ = inst.idle(Budget { });
+        } catch (e: InstanceMisuse) {
+            refused = e.reason;
+        }
+        assertEq(refused, "idle on an instance whose top level did not run to its end");
+        assertTrue((try! vm.reload(inst, "t.lyrs", mended, Budget { })).applied);
+        assertEq(readOf(inst), "2 5 2");
+    }
+}
+
+@Test
+fn aReloadWhoseTopLevelFailedIsMendedByTheNext(): void {
+    let vm = vmOf();
+    var inst = try! vm.load("t.lyrs", "var kept = 2\nfn read(): string = f\"{kept}\"\n");
+    try! inst.init(Budget { });
+    let failing = "var z = [1]\nz[3] = 1\nvar kept = 100\nvar late = 5\nvar list: int[] = [1, 2]\nfn read(): string = f\"{kept}\"\n";
+    assertTrue((try! vm.reload(inst, "t.lyrs", failing, Budget { })).applied);
+    assertEq(unwhole(inst), notRun);
+    assertTrue((try! vm.reload(inst, "t.lyrs", mended, Budget { })).applied);
+    assertEq(readOf(inst), "2 5 2");
+}
+
+@Test
+fn aHaltedTopLevelIsWholeOnceResumedUnlessItWasGivenUp(): void {
+    var inst = try! vmOf().load(
+        "t.lyrs",
+        "var k = 0\nwhile (k < 1000) {\n    k += 1\n}\nfn read(): string = f\"{k}\"\n"
+    );
+    assertEq(scalar(try! inst.init(Budget { fuel = 100 })), -3000);
+    try! inst.resume(Budget { });
+    assertEq(readOf(inst), "1000");
+    var given = try! vmOf().load(
+        "t.lyrs",
+        "var k = 0\ndefer {\n    var j = 0\n    while (j < 1000) {\n        j += 1\n    }\n}\nwhile (k >= 0) {\n    k = (k + 1) % 10\n}\nfn read(): string = \"\"\n"
+    );
+    assertEq(scalar(try! given.init(Budget { fuel = 100 })), -3000);
+    assertEq(scalar(try! given.cancel(Budget { fuel = 100 })), -3000);
+    try! given.resume(Budget { });
+    assertTrue(given.phase() == InstancePhase.Ready);
+    assertEq(unwhole(given), notRun);
+}

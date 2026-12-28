@@ -700,6 +700,10 @@ class RunShared {
     // are jumped over; none in a fresh instance. The first callback number a host may still call
     // with: a reload discards the callbacks it kept, which are `Stale` from then on
     var carriedDecls: Set<int> = Set<int>.new(),
+    // the `var` declarations of the version that runs whose initializer has ended, or whose value
+    // a reload carried; whether its top level has run to its end
+    var reached: Set<int> = Set<int>.new(),
+    var whole: bool = false,
     var firstCallback: int = 0,
     var callbackDepth: int = 0,
     var timerSeq: int = 0,
@@ -1050,11 +1054,21 @@ pub class Instance {
         return Step.Done(resultOf(out, this.pending, this.shared));
     }
 
+    // refuses `what` where the top level did not run to its end: its bindings may be unset
+    fn topLevelRan(what: string): void throws InstanceMisuse {
+        if (!this.shared.whole) {
+            throw InstanceMisuse {
+                reason = f"{what} on an instance whose top level did not run to its end",
+            };
+        }
+    }
+
     // the function `name` a host may call, with `args` in its registers; the host's mistakes thrown
     fn prepared(name: string, args: Value[]): ?Prepared throws InstanceMisuse {
         if (this.at != InstancePhase.Ready) {
             throw InstanceMisuse { reason = f"a call on an instance that is {phaseName(this.at)}" };
         }
+        try this.topLevelRan("a call");
         var known = this.shared.exports;
         if (known == null) {
             let all = Map<string, Callable>.new();
@@ -1149,6 +1163,7 @@ pub class Instance {
         if (this.at != InstancePhase.Ready) {
             throw InstanceMisuse { reason = f"idle on an instance that is {phaseName(this.at)}" };
         }
+        try this.topLevelRan("idle");
         let shared = this.shared;
         resetSpent(shared);
         if (shared.head >= shared.queue.length() && shared.timers.length() == 0) {
@@ -1235,6 +1250,7 @@ pub class Instance {
         if (this.at != InstancePhase.Ready) {
             throw InstanceMisuse { reason = f"create on an instance that is {phaseName(this.at)}" };
         }
+        try this.topLevelRan("create");
         let shared = this.shared;
         let m = shared.module;
         let found = shapeNamed(m, type);
@@ -1523,6 +1539,7 @@ pub class Instance {
                 reason = f"a callback's call on an instance that is {phaseName(this.at)}",
             };
         }
+        try this.topLevelRan("a callback's call");
         // a callback of an earlier version of the script is gone (S9c; 01 S7c)
         if (cb.instance == this.shared.serial && cb.id < this.shared.firstCallback) {
             return null;
@@ -1706,6 +1723,20 @@ pub class Instance {
                 };
             }
             _ => { }
+        }
+        // where the top level did not run to its end, a `var` whose initializer had not ended holds
+        // nothing: it is taken for a new one
+        if (!shared.whole) {
+            let unset: Set<string> = [];
+            for (b in plan.bindings) {
+                if (b.fate == BindingFate.Carried || b.fate == BindingFate.Migrated) {
+                    let decl = old.state[b.old].decl;
+                    if (decl >= 0 && !shared.reached.contains(decl)) {
+                        unset.insert(b.name);
+                    }
+                }
+            }
+            plan = demoted(plan, next, unset, BindingFate.Recomputed);
         }
         // b: what is really carried — decided now, after the `defer`s, which may have changed the
         // data or stored a function value in it
@@ -1930,6 +1961,13 @@ pub class Instance {
         shared.hosts = hosts;
         shared.exports = null;
         shared.carriedDecls = carried;
+        // what was carried is set; the new top level has the rest to run
+        let reached: Set<int> = [];
+        for (d in carried) {
+            reached.insert(d);
+        }
+        shared.reached = reached;
+        shared.whole = false;
         shared.callbacks.clear();
         shared.firstCallback = shared.nextCallback;
         for (id in lost) {
@@ -7211,6 +7249,14 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
             // S9c: a `var` the reload carried keeps its value: its initializer is not run
             .JumpCarried => {
                 pc = if (shared.carriedDecls.contains(a)) b else pc + 1;
+            }
+            .Reached => {
+                shared.reached.insert(a);
+                pc += 1;
+            }
+            .TopEnd => {
+                shared.whole = true;
+                pc += 1;
             }
             .ListChanges => {
                 let o = r[br + b];

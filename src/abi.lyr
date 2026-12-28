@@ -22,13 +22,22 @@ import lyric_script.vm.interp {
     Budget as VmBudget,
     CallResult,
     Caller,
+    HostWait,
     Instance,
     InstancePhase,
     Reloaded,
     Step,
 };
 import lyric_script.vm.reload { reportText };
-import lyric_script.vm.value { Callback, Handle, HostFailure, MapValue, StructValue, Value };
+import lyric_script.vm.value {
+    Callback,
+    Handle,
+    HostFailure,
+    MapValue,
+    ObjectRef,
+    StructValue,
+    Value,
+};
 
 /// The version of the C ABI (`lyrs_abi_version`): it changes with every incompatible change of an
 /// export.
@@ -63,6 +72,7 @@ enum Held {
     Bytes(uint8[]),
     Call(HostCallState),
     Options(LoadSettings),
+    Wait(HostWait),
 }
 
 /// What a load is given beside its source: a class, so that the host's later setters change what
@@ -80,6 +90,8 @@ class HostCallState {
     caller: Caller,
     var reason: ?string = null,
     var error: ?Value = null,
+    // whether it asked to answer later
+    var parked: bool = false,
 }
 
 /// A function of the host's as C gives it (S8h2): the host's `userdata`, the number of the call,
@@ -133,6 +145,13 @@ fn settingsOf(n: int): LoadSettings throws Error {
     return try optionsAt(n);
 }
 
+fn waitAt(n: int): HostWait throws Error {
+    return match (try heldAt(n)) {
+        .Wait(w) => w,
+        _ => throw AbiMisuse { reason = f"{n} is no wait" },
+    };
+}
+
 // a new number for `h`
 fn hold(h: Held): int throws Error {
     let n = lastNumber.addAndFetch(1);
@@ -181,6 +200,13 @@ fn callbackAt(n: int): Callback throws Error {
     return match (try valueAt(n)) {
         .Callback(cb) => cb,
         _ => throw AbiMisuse { reason = f"{n} is no callback" },
+    };
+}
+
+fn objectAt(n: int): ObjectRef throws Error {
+    return match (try valueAt(n)) {
+        .Object(o) => o,
+        _ => throw AbiMisuse { reason = f"{n} is no object" },
     };
 }
 
@@ -322,7 +348,8 @@ pub fn vmHost(vm: int, name: CStr, source: CStr): void throws Error {
 
 /// A load's options, with nothing set: no rights, no seed, no terminal. One number serves any
 /// number of loads; a load reads it and does not keep it, so what is set after a load changes
-/// later loads only. `lyrs_release` lets it go.
+/// later loads only, and is not set while another thread loads with the number. `lyrs_release`
+/// lets it go.
 @Export("lyrs_options_new")
 pub fn optionsNew(): int throws Error {
     return try hold(Held.Options(LoadSettings { allow = List<string>.new() }));
@@ -420,6 +447,10 @@ fn hostCall(
     for (n in given) {
         try? forget(n);
     }
+    // the answer comes later through the instance: what the function returned is not read
+    if (state.parked) {
+        return Value.Void;
+    }
     if (let e = state.error) {
         throw HostFailure { reason = state.reason ?? "the host's function threw", error = e };
     }
@@ -440,7 +471,7 @@ fn hostCall(
 /// Says why the function of the host's whose call `call` is fails, before it answers 0.
 @Export("lyrs_call_fail")
 pub fn callFail(call: int, reason: CStr): void throws Error {
-    let s = try callAt(call);
+    let s = try unparked(call);
     s.reason = try textOf(reason);
 }
 
@@ -448,8 +479,33 @@ pub fn callFail(call: int, reason: CStr): void throws Error {
 /// (S8f3b) — from the function whose call `call` is; it answers 0 after.
 @Export("lyrs_call_throw")
 pub fn callThrow(call: int, error: int): void throws Error {
-    let s = try callAt(call);
+    let s = try unparked(call);
     s.error = try valueAt(error);
+}
+
+// the call `n` where it is answered now: one that parked is answered through its instance
+fn unparked(n: int): HostCallState throws Error {
+    let s = try callAt(n);
+    if (s.parked) {
+        throw AbiMisuse { reason = f"{n} asked to answer later: its wait takes the answer" };
+    }
+    return s;
+}
+
+/// Has the call `call` answered later (rule 15): the script's task waits, and others run. The
+/// number of the wait, which outlives the call; `lyrs_instance_answer`, `lyrs_instance_fail` or
+/// `lyrs_instance_throw` answers it, and `lyrs_release` lets the number go. What the function
+/// returns after this is not read and not taken: return 0. A call that failed or threw takes none.
+@Export("lyrs_call_park")
+pub fn callPark(call: int): int throws Error {
+    let s = try callAt(call);
+    if (s.reason != null || s.error != null) {
+        throw AbiMisuse { reason = f"{call} failed already: it is not answered later" };
+    }
+    let wait = try s.caller.park();
+    let n = try hold(Held.Wait(wait));
+    s.parked = true;
+    return n;
 }
 
 /// Calls the callback `cb` the function was given, with the `count` values at `args`, to its end
@@ -501,12 +557,7 @@ pub fn bytes(n: int, buffer: ?Ptr<uint8>, capacity: int): int throws Error {
 /// An instance of the `count` bytes of bytecode at `code` the host trusts (01 S10), under
 /// `options` as `lyrs_vm_load` takes them.
 @Export("lyrs_vm_load_trusted")
-pub fn vmLoadTrusted(
-    vm: int,
-    code: ?Ptr<uint8>,
-    count: int,
-    options: int
-): int throws Error {
+pub fn vmLoadTrusted(vm: int, code: ?Ptr<uint8>, count: int, options: int): int throws Error {
     let machine = try vmAt(vm);
     let o = try settingsOf(options);
     let inst = try machine.loadTrusted(
@@ -588,6 +639,38 @@ pub fn instanceAbort(inst: int): int throws Error {
     return try hold(Held.Res((instanceAt(inst)).abort()));
 }
 
+/// The fuel units the last `init`, call, start, callback's call, `create` or reload used, its
+/// resumes and steps included (rule 13); counted with a budget and without one.
+@Export("lyrs_instance_spent_fuel")
+pub fn instanceSpentFuel(inst: int): int throws Error {
+    return (try instanceAt(inst)).spent().fuel;
+}
+
+/// The bytes it allocated, as `lyrs_instance_spent_fuel` counts.
+@Export("lyrs_instance_spent_bytes")
+pub fn instanceSpentBytes(inst: int): int throws Error {
+    return (try instanceAt(inst)).spent().alloc;
+}
+
+/// Where the halted call stands: the number of a value, a list of texts as a panic's trace has
+/// them, the innermost frame first; empty where no call is halted.
+@Export("lyrs_instance_halted_at")
+pub fn instanceHaltedAt(inst: int): int throws Error {
+    let lines = List<Value>.new();
+    for (line in (try instanceAt(inst)).haltedAt()) {
+        lines.push(Value.Str(line));
+    }
+    return try hold(Held.Val(Value.List(lines.toArray())));
+}
+
+/// Gives up the halted or waiting call and keeps the instance (rule 14): its `defer`s run within
+/// `budget`; the number of its result.
+@Export("lyrs_instance_cancel")
+pub fn instanceCancel(inst: int, budget: Budget): int throws Error {
+    let i = try instanceAt(inst);
+    return try hold(Held.Res(i.cancel(budgetOf(budget))));
+}
+
 /// Replaces the script of the instance with `source`, the new version of the module `name`, within
 /// `budget` (S9f1; 01 S7): compiled and checked by the VM the instance came from, as `lyrs_vm_load`
 /// would, then the instance is reloaded as `Instance.reload` does. The number of the reload, which
@@ -631,6 +714,47 @@ pub fn reloadAbandoned(r: int): int throws Error {
 @Export("lyrs_reload_result")
 pub fn reloadResult(r: int): int throws Error {
     return try hold(Held.Res((try reloadAt(r)).result));
+}
+
+/// Answers the wait with `value`, only while the instance is at rest: the script's task goes on at
+/// the next step or call. False where nobody waits any more (rule 15); an answer given twice and
+/// another instance's wait are the host's mistakes. The value's number stays the host's.
+@Export("lyrs_instance_answer")
+pub fn instanceAnswer(inst: int, wait: int, value: int): bool throws Error {
+    let i = try instanceAt(inst);
+    return try i.answer(waitAt(wait), valueAt(value));
+}
+
+/// Answers the wait as a function that fails with `reason`, a panic of the script; else as
+/// `lyrs_instance_answer`.
+@Export("lyrs_instance_fail")
+pub fn instanceFail(inst: int, wait: int, reason: CStr): bool throws Error {
+    let i = try instanceAt(inst);
+    let failure = HostFailure { reason = try textOf(reason) };
+    return try i.fail(waitAt(wait), failure);
+}
+
+/// Answers the wait as a function that throws `error`, a value of a struct of the host's it
+/// declares it throws; else as `lyrs_instance_answer`.
+@Export("lyrs_instance_throw")
+pub fn instanceThrow(inst: int, wait: int, error: int): bool throws Error {
+    let i = try instanceAt(inst);
+    let failure = HostFailure { reason = "the host's function threw", error = try valueAt(error) };
+    return try i.fail(waitAt(wait), failure);
+}
+
+/// Calls a kept callback as `lyrs_instance_invoke` does, but never waits: the number of its
+/// result, or 0 where it waits and takes `lyrs_instance_step`, as `lyrs_instance_start` answers.
+@Export("lyrs_instance_start_invoke")
+pub fn instanceStartInvoke(
+    inst: int,
+    cb: int,
+    args: ?Ptr<int>,
+    count: int,
+    budget: Budget
+): int throws Error {
+    let i = try instanceAt(inst);
+    return try stepped(i.startInvoke(callbackAt(cb), valuesAt(args, count), budgetOf(budget)));
 }
 
 /// Calls the callback `cb` a function of the host's kept (S8f3c), with the `count` values at `args`,
@@ -678,7 +802,8 @@ pub fn instancePhase(inst: int): int throws Error {
 
 /// Lets the number `n` go: what it stood for is the collector's once nothing else holds it. An
 /// instance it stood for is closed, which restores a terminal its script holds; one that runs a
-/// call takes no release.
+/// call takes no release. A value's number let go is C's alone: an object it named stays held until
+/// `lyrs_instance_release_object`.
 @Export("lyrs_release")
 pub fn release(n: int): void throws Error {
     match (try heldAt(n)) {
@@ -693,6 +818,73 @@ pub fn release(n: int): void throws Error {
     }
     try forget(n);
     try owners.lock { &m => m.remove(n); };
+}
+
+// objects the host makes and holds (rule 16): values of kind 11, numbers as any value. Letting
+// such a number go lets go of C's number, not of the object: `lyrs_instance_release_object` lets
+// the object go.
+
+/// Makes an object of `type`, a public class or struct of the script, with the `count` fields
+/// named at `names` and their values at `values`, in the same order; a field not named takes its
+/// default within `budget`. The number of its result: a class's object, held for the host, or a
+/// struct's copy.
+@Export("lyrs_instance_create")
+pub fn instanceCreate(
+    inst: int,
+    type: CStr,
+    names: ?Ptr<CStr>,
+    values: ?Ptr<int>,
+    count: int,
+    budget: Budget
+): int throws Error {
+    let i = try instanceAt(inst);
+    let named = try textsAt(names, count, "names");
+    let given = try valuesAt(values, count);
+    let fields = Map<string, Value>.new();
+    var k = 0;
+    while (k < named.length()) {
+        if (fields[named[k]] != null) {
+            throw AbiMisuse { reason = f"the field '{named[k]}' is given twice" };
+        }
+        fields[named[k]] = given[k];
+        k += 1;
+    }
+    return try hold(Held.Res(i.create(textOf(type), fields, budgetOf(budget))));
+}
+
+/// The value of the field `name` of a held object: a new number, or 0 where the object is stale,
+/// a reload having lost its class.
+@Export("lyrs_instance_get_field")
+pub fn instanceGetField(inst: int, object: int, name: CStr): int throws Error {
+    let i = try instanceAt(inst);
+    let found = try i.getField(objectAt(object), textOf(name));
+    if (let v = found) {
+        return try hold(Held.Val(v));
+    }
+    return 0;
+}
+
+/// Writes the `var` field `name` of a held object; false where the object, or one in `value`, is
+/// stale.
+@Export("lyrs_instance_set_field")
+pub fn instanceSetField(inst: int, object: int, name: CStr, value: int): bool throws Error {
+    let i = try instanceAt(inst);
+    return try i.setField(objectAt(object), textOf(name), valueAt(value));
+}
+
+/// Lets go of a held object: every value of it is gone, until the script gives it to the host
+/// again. The numbers the host has for it stay until it releases them.
+@Export("lyrs_instance_release_object")
+pub fn instanceReleaseObject(inst: int, object: int): void throws Error {
+    let i = try instanceAt(inst);
+    try i.releaseObject(objectAt(object));
+}
+
+/// The number of an object within its instance: two values are the same object where it is the
+/// same.
+@Export("lyrs_value_object")
+pub fn valueAsObject(v: int): int throws Error {
+    return (try objectAt(v)).id;
 }
 
 // the values (S8a3) — numbers too
@@ -779,7 +971,6 @@ pub fn valueKind(v: int): int throws Error {
         .Struct(_) => 8,
         .Handle(_) => 9,
         .Callback(_) => 10,
-        // held by the instance; the C ABI has no use of it yet
         .Object(_) => 11,
     };
 }

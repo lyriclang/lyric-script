@@ -47,6 +47,30 @@ No milestone may be marked done by intent alone. There must be an artifact.
 
 ---
 
+## Branches
+
+As in the Lyric 5 repository:
+
+| Branch | What it holds | What goes in |
+|---|---|---|
+| `main` | Released code. Every commit is a release or the preparation of one. | Pull requests from `develop` or `release/**` (a release) and from `hotfix/**` |
+| `develop` | What is in development. | Pull requests from `feature/**` and `fix/**` |
+| `feature/<name>`, `fix/<name>` | One change, cut from `develop` | Commits |
+| `release/<version>` | A release being finished while `develop` goes on, cut from `develop` | Fixes for that release |
+| `hotfix/<name>` | One urgent repair, cut from `main` | Commits |
+
+- Nothing is pushed to `main` or `develop` directly; both take pull requests, merged once CI is
+  green. The run on `develop` is read after every merge, before the next one.
+- A work branch is deleted when its pull request is merged or closed.
+- What reached `main` by a release or hotfix branch is merged back into `develop`, so that
+  `develop` never lacks a commit of `main`.
+- Tags `vX.Y.Z` stand on `main` only.
+- `develop` and `main` build with a published Lyric 5, the one `lyric5.pin` names. Work that needs
+  an unpublished preview of Lyric 5 stays on its `feature/` branch until a version with it can be
+  downloaded, because the CI has nothing to build it with before that.
+
+---
+
 ## How to add a language feature before 1.0
 
 Don't, unless its area document in [`design/v1/spec/`](design/v1/spec/) decides it. A door named
@@ -70,7 +94,7 @@ rejected by default and stays a door.
 ## How to fix a bug
 
 Bugs do not need the 7-day wait: add a failing test that demonstrates the bug, make it pass, open
-a PR. A bug found in Lyric 5 goes to `lyriclang/lyric` as an issue, not as a workaround here.
+a PR into `develop`. A bug found in Lyric 5 goes to `lyriclang/lyric` as an issue, not as a workaround here.
 
 ---
 

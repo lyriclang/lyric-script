@@ -90,7 +90,7 @@ Lyric 4.x status up to the 4.6 cut is archived at
 | S11 | Tools I | L | **done** 2026-12-28 in the cut of 1.0 (`test`, `fmt`, `explain`) |
 | S12 | Tools II | XL | **done** 2026-12-28 in the cut of 1.0 (breakpoints, `dap`), CI to confirm it on every target |
 | S13 | Distribution | M | in the cut of 1.0 built 2026-12-28 (archives per target); not yet run on GitHub |
-| S14 | Migration, spec, guide | L | — |
+| S14 | Migration, spec, guide | L | **done** 2026-12-29 in the cut of 1.0 (what 1.0 promises, guide, spec), CI to confirm it on every target |
 | S15 | Release 1.0.0 | M | — |
 
 Sizes are sessions, not dates: S days, M 1–2 weeks, L 3–4 weeks, XL more. A milestone more than
@@ -564,7 +564,7 @@ VM's call path, S7k measurement point 3.
   to port from 5.0.1.
 - **Toolchain until 1.0** (decided 2026-12-27, design 14): **Lyric 5.1.1**, in the tree since S10k; 5.2 comes in a 1.x. What SIMD and raw
   components (Lyric 5.3) give the compiler and the VM is an analysis for 5.3 or after 1.0.
-- Next: **S14a**, what 1.0 fixes. S10 was the rest of `std`; S9 was hot reload; SC was the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
+- Next: **S15**, the release: the CI on every target, a dry run of the archives, the bounds on time (P79), then `v1.0.0`. S10 was the rest of `std`; S9 was hot reload; SC was the script character (plan 14, "SC — Slices": SC0 the base on Lyric 5.0, SCa adapters at the collections, SCb
   `sortedByKey`/`words()`/`topwords`, SCc triple-quoted strings, SCd regex, SCe `json`, SCf the command
   literal, SCg rights at a terminal, SCh `main` as the command line, SCi one-liners, SCj the repo's own
   scripts, SCk the close). Exit criterion: `topwords`, `rename` and `grep` run in CI in the text of 15 C7; no
@@ -604,11 +604,17 @@ VM's call path, S7k measurement point 3.
   outlives a budget's halt; a reload stays compiled for it. Without the option the compiled code is the same, compared over 13 examples and 39
   modules of `std` (9 more name no module alone and were not compared). `bytecodeFormat` 62. 1261 tests and 1458 conformance cases in all, seen on Windows with the
   debug build; the cases passed with the option on, too, before the review's last changes. Open: the C API does not debug (1.x); what the new arm costs the dispatch loop is
-  not measured (P79); a panic in an imported module's initializer names no file (`<script> (line 1)`), clocked to S14a.
+  not measured (P79); a panic in an imported module's initializer names no file (closed, S14a).
   **S12b done** 2026-12-28 — `lyric-script dap` speaks the Debug Adapter Protocol on its standard streams (spec 14 rule 13, `src/tools/dap*.lyr`): it starts this binary
   again as the process of the script, its output on two pipes, and speaks to it over a loopback connection opened with a secret. The script runs in slices of 50 ms, between them
-  the requests are answered. `LYS-CLI0018`. What a debugger costs, on a loaded machine and so only a hint: `fib(28)` thirty times 1.04 s with `run`, 2.2 s under `dap` with debugging (P79). Not
-  seen: a real editor (plan 14 asks for a common one), Linux and macOS. No stop at a panic, its frames are gone when it is reported; the script has no input. 1288 tests and 1458 conformance cases in all, seen on Windows with the debug build.
+  the requests are answered. `LYS-CLI0018`. What a debugger costs, on a loaded machine and so only a hint: `fib(28)` thirty times 1.04 s with `run`, 2.2 s under `dap` with debugging (P79). Tried
+  2026-12-29 in VS Code on Windows: launch, breakpoints, steps, variables, `evaluate`, output, pause, stop, a script that does not compile. Not seen: Linux and macOS. No stop at a panic, its frames are gone when it is reported; the script has no input. 1288 tests and 1458 conformance cases in all, seen on Windows with the debug build.
+- **S14** (14, "Der Weg zur 1.0"): **S14a done** 2026-12-29 — `@NonExhaustive` on an enum: a `match` outside its package takes a `_`, so a 1.x may add a variant
+  (P76; 13 enums of `std` and the embedding API's have it); spec 18 says what 1.0 promises (P77); a host takes what a script prints, with `output` in
+  `Vm.load` and `lyrs_options_output` in C (P80); a top-level frame names its module's file; a debugger shows no name the compiler made. `bytecodeFormat` 63.
+  **S14b done** 2026-12-29 — the guide (`docs/guide`, seven chapters), whose pieces the CI runs (`.github/guide.py`); README, CHANGELOG and the spec at 1.0; a host in
+  Lyric 5 reads the debugger's results; `LYS-NYI0001` is gone, `[lints]` is refused as a section the manifest does not take. 1309 tests and 1465 conformance cases
+  in all, seen on Windows with the debug build. Not seen: Linux and macOS.
 
 ## Working mode
 
@@ -716,11 +722,11 @@ Collected while working autonomously; each one waits for a decision, none blocks
 | P74 | **Some long programs compile slowly** (S10i, debug build): 3000 `defer`s in one function 44 s, a chain of 2000 interfaces 337 s, frontmatter nested 200,000 deep more than 100 s. No crash, and no program anyone writes; but a host that compiles text of strangers has no bound on the time. Either the walks become linear, or a load gets a budget of its own. | S10i |
 | P75 | **(closed, S10l: an option of the load)** **A C host cannot give its terminal** (S10h): `load` of the C ABI has no option for it, so `TermSession.enter()` is `Unsupported` there. An option in the load's options struct, when a host asks for it. | S10h |
 | P72 | **(closed, S10b2)** **A generic member of an interface does nothing when called through a constraint** (found in S10b): `fn use<D :: [Maker]>(d: D): string = d.make(5)` with `fn make<T>(x: T): string` never ran the body and gave what the register held; a default body's `this.make(x)` too. Calls on the concrete type and static members were right. Older than S10. **Cause:** the call dropped the member's type arguments and ran the conformer's generic template, whose body only a copy resolves; no table slot was empty. **Fixed:** the call is the copy of the conformer's member at those arguments; an interface with a generic member is generic over `Self`; its table slot holds nothing and the compiler refuses a call left to one; growing copies are `LYS-SEM0197`. Spec 05 rule 10, 9 cases. Found beside it and fixed: a lambda over a list of a type parameter that is not the first read the wrong element type, or hung the compiler. | S10b |
-| P76 | **A library's enum cannot grow** (S14a, from P36): a `match` that names every variant is complete without a `_`, so a kind added in 1.1 would stop scripts that were right in 1.0. More than a dozen enums of `std` now are of that sort (kinds of errors, keys, events, signals). `@NonExhaustive` as in Lyric 5 comes **before 1.0**, for `std`, for packages and for the host's side of the embedding API. | S14a |
-| P77 | **Nothing says what 1.0 promises** (S14a): which changes a 1.x may make. Written in "What 1.0 fixes" below, a chapter of the spec with the slice that builds P76. | S14a |
+| P76 | **(closed, S14a)** **A library's enum cannot grow** (S14a, from P36): a `match` that names every variant is complete without a `_`, so a kind added in 1.1 would stop scripts that were right in 1.0. More than a dozen enums of `std` now are of that sort (kinds of errors, keys, events, signals). `@NonExhaustive` as in Lyric 5 comes **before 1.0**, for `std`, for packages and for the host's side of the embedding API. | S14a |
+| P77 | **(closed, S14a: spec 18)** **Nothing says what 1.0 promises** (S14a): which changes a 1.x may make. Written in "What 1.0 fixes" below, a chapter of the spec with the slice that builds P76. | S14a |
 | P78 | **Workarounds for faults that Lyric 5.1.1 has fixed still stand** (S10k): lyric#612 (`checker.lyr`, the scopes in a class of their own), #747 (`embed.lyr`), #749 (`checker.lyr`, a comment beside its arm), #745 (`tests/scriptapi.lyr`), #667 (`bench/suite.lyrs`). They cost nothing a user sees. → 1.x, each with a test that the fault is gone. | S10k |
 | P79 | **The bounds on time are not shown to hold** (S10k): measured on a machine at full load, where an empty C program takes 74 ms. A cold `hello` took 30 ms at measurement point 3 (S7k, Linux) and lies 90–95 ms over a warm one here: ≤ 50 ms is open, since the prelude grew; warm ≤ 10 ms, the first instance ≤ 5 ms and a call through the C ABI ≤ 5 µs are open; memory holds (10.9 KiB of 100). Measured again on a quiet machine before 1.0; what then misses is written down as it is, not promised. | S10k |
-| P80 | **A host cannot take what a script prints** (found while cutting S12b): `print` and `std.io`'s streams write to the process's standard streams, whichever program embeds the VM; one with a window, a log or a protocol on those streams has no way to them. An option of the load, `output`, in Lyric 5 and in C → **before 1.0**, with S14a. | S12 |
+| P80 | **(closed, S14a)** **A host cannot take what a script prints** (found while cutting S12b): `print` and `std.io`'s streams write to the process's standard streams, whichever program embeds the VM; one with a window, a log or a protocol on those streams has no way to them. An option of the load, `output`, in Lyric 5 and in C → **before 1.0**, with S14a. | S12 |
 | P81 | **Lyric 5.1.1 builds a program for the CPU, the glibc and the macOS of the machine it is built on** (S13a): it names zig no target where the target is its own, not with `--target` either, so a binary given to others may stop at an instruction their CPU lacks. The archives go through `.github/zig-portable`, which names the target, and the CI checks the glibc and that no AVX register is used. Goes when Lyric 5 names it. Whoever builds from source for other machines needs the same. | S13 |
 | P51 | **(closed, SC0f)** **The specification's base is older than the toolchain** (2026-12-10): `lyric-spec` branch `script` stands on `main` at `38ea610e`; Lyric 5.0 is the tag `v5.0.0`, 1358 lines added and 424 removed over 17 chapters since. One of the changes is `:: I & J` for a list of interfaces, where `:: [I, J]` now means one of them — Script still writes the list. Clocked to **SC0** (14): each changed rule is taken (the default, 00 Z3) or recorded as a deviation. **Decided (2026-12-15, the maintainer): Script follows `v5.0.0`**, but a list keeps `indexOf` (its `find` takes a predicate). Slices SC0a–SC0f in plan 14. | 2026-12-10 |
 | P50 | **P24 is decided by 15 C6** (2026-12-10): a range stays an `Iterable`, and the adapters stand at it as at a list — `(0..n).map(f)` answers a list. S7c6c2's note that `xs.iter().map(f)` is the one way is replaced there. | 2026-12-10 |
@@ -729,7 +735,7 @@ Collected while working autonomously; each one waits for a decision, none blocks
 
 Every open point was read for one question: would settling it after 1.0 break a program that ran?
 
-**Before 1.0:** P76, P77 and P80 (S14a), P79 (measured again). The release build (P31, P46, P48, P58) and P71 closed with S10k.
+**Before 1.0:** P76, P77 and P80 (closed with S14a), P79 (measured again, open). The release build (P31, P46, P48, P58) and P71 closed with S10k.
 
 **Fixed as it is**, since another answer later would break programs: P2, P3, P10 and P13 (how a line is read), P14 (an interface member that writes no
 `throws` throws what its implementations throw), P17 (tasks, channels and time in the prelude), P24, P27, P30, P32, P35, P39, P40 (`os.envs()` is a list of

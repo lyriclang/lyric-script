@@ -158,6 +158,11 @@ Funktionstabelle, zwei Wachstumsprüfungen, `spend` je Aufruf) ist der erste eig
 Messpunkt 3. A2d (ungeprüfter Zugriff) wird nach der Dispatch-Zeile erst gestellt, wenn das
 Ratchet der Bench-Suite verfehlt wird — offener Punkt für den Maintainer, ob schon jetzt.
 
+**Messpunkt 6 (S15, 2026-12-29, `bench/README.md`), Windows.** Eingebettet halten die Ziele: erste Instanz aus
+Bytecode 2,7 bis 3,0 ms, leere Instanz 10,9 KiB, ein Aufruf aus C 4,5 bis 5,3 µs. Der Start der Kommandozeile
+verfehlt sie dort: warm 18 ms statt 10, kalt 54 bis 55 ms statt 50, bei 7 ms für ein leeres Programm; auf Linux ist
+er nicht neu gemessen. Kein Ziel ist um mehr als 2× verfehlt, der Plan wird nicht neu geschnitten (STATUS P79).
+
 **Messpunkt 2 (S2h, 2026-10-28, `bench/startup/README.md`).** `hello.lyrs` startet warm in
 1,36 ms und kalt in 1,66 ms (release, Median) — die Ratchets ≤ 10 ms und ≤ 50 ms halten mit 7× und
 30× Abstand. Der Start ist fast ganz Prozess- und Laufzeit-Init; `hello` zu übersetzen kostet

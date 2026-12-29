@@ -8,6 +8,9 @@
 >
 > **Messpunkt 5** (S10k, 2026-12-28), Release mit Lyric 5.1.1: [unten](#messpunkt-5-s10k). Auf der belasteten
 > Maschine ist nur die Größe der Instanz belegt; der Aufruf aus C liegt unter dieser Last über seiner Grenze.
+>
+> **Messpunkt 6** (S15, 2026-12-29), dieselben Grenzen auf ruhiger Maschine: [unten](#messpunkt-6-s15). Eingebettet
+> **halten** alle; der Start der Kommandozeile **verfehlt** auf Windows beide, kalt knapp.
 
 Status: **gemessen und entschieden** (2026-10-28). Die Zahlen hier; die Entscheidung in
 design/v1/spec/11 (Offen) und 14 (S1): V3 bleibt A', kein Neuzuschnitt (verfehlt um weniger als
@@ -518,3 +521,31 @@ zig cc -O2 bench/embed/measure.c -I out/release/<target> out/release/<target>/li
 ./measure                                          # schreibt small.lyrsc
 ./measure --bytecode small.lyrsc
 ```
+
+# Messpunkt 6 (S15)
+
+Die Grenzen von Messpunkt 5 noch einmal, auf ruhiger Maschine: Release-Build mit Lyric 5.1.1 (`d3b47af`), Intel
+Core Ultra 5 228V, Windows 11, Netzbetrieb, kein Build und kein Test daneben. Gewertet sind zwei Durchgänge zu je
+100 Runden, in jeder Runde alle Fälle in wechselnder Reihenfolge; alle Ausgaben stimmten. Zwei Durchgänge davor
+liefen noch in Nachläufer der letzten Builds: dort streut schon das leere Programm um das Vierfache. Sie stehen mit in
+`results/bounds.txt` (warm 22 ms, kalt 60 und 61 ms, der Aufruf aus C 5,0 bis 6,0 µs).
+
+| Messung | Grenze | Gemessen (Median) | Urteil |
+|---|---|---|---|
+| `hello.lyrs` warm, ganzer Prozess | ≤ 10 ms | 17,8 und 18,3 ms (Minimum 14,3) | **verfehlt** |
+| `hello.lyrs` kalt, ganzer Prozess | ≤ 50 ms | 55,1 und 54,0 ms (Minimum 43,4) | **verfehlt**, um ein Zehntel |
+| erste Instanz aus Bytecode, frischer Prozess | ≤ 5 ms | 2,7 und 3,0 ms (n = 30) | hält |
+| leere Instanz, lebend nach `init` | ≤ 100 KiB | 10,9 KiB (private Bytes 14 KiB) | hält |
+| ein Aufruf des Hosts aus C, mit Argument und Freigaben | ≤ 5 µs | 4,5 bis 5,3 µs, 8 von 10 Läufen unter 5 | hält, knapp, nur auf ruhiger Maschine |
+
+- **Woraus der Start besteht:** ein leeres C-Programm braucht hier 7,3 und 7,4 ms, `lyric-script --version` 11,8 ms, `hello`
+  warm 18 ms. Über dem leeren Programm liegen warm also 10,5 bis 11 ms und kalt 47 bis 48 ms. Messpunkt 2 (warm
+  1,4 ms) und Messpunkt 3 (kalt 30 ms) liefen auf Linux, wo ein Prozess weit weniger kostet; auf Linux ist Messpunkt
+  6 **nicht** gemessen.
+- **Die erste Instanz aus Quelltext** kostet 31 bis 43 ms, das ist das Übersetzen des Preludes; ein Host, dem das zu viel
+  ist, behält den Bytecode.
+- **Bench-Suite**, nur Script (kein 4.6 auf dieser Maschine): `fib` 189, `loop` 199, `objects` 139, `words` 257, `sort` 27, `sortby` 111,
+  `map` 292, `strings` 388 ms. Gegen Messpunkt 3 (Linux, Lyric 5.0) sind das ohne den Start bei `objects` und `sort` weniger
+  oder gleich viel, sonst 22 bis 43 % mehr. An der VM seit SC liegt es nicht: `sc-complete`, `s8-complete`, `s9-complete`,
+  S10k und dieser Stand, alle mit 5.1.1 gebaut und abwechselnd gemessen, zeigen keine Richtung (unter Last, nur ein
+  Hinweis). Ob es Windows ist oder der C-Code von Lyric 5.1.1, ist offen; das Verhältnis zu 4.6 ist hier nicht belegt.

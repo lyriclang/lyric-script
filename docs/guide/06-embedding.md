@@ -350,7 +350,7 @@ fn reloadMod(vm: Vm, inst: Instance, what: string, source: string): void {
     } catch (e: InstanceMisuse) {
         println(f"reload {what}: the host's mistake: {e.message()}");
     } catch (e: MigrateError) {
-        println(f"reload {what}: the hook does not fit: {e.message()}");
+        println(f"reload {what}: the hook of '{e.binding}' does not fit");
     }
 }
 ```
@@ -454,13 +454,64 @@ lyrs_release(options);
 
 ## Debugging
 
-A host of Lyric 5 can load a script for debugging, `vm.load(…, debug: true)`, and then has
-`inst.debugger()` (module `lyric_script.vm.debug`). `breakAt(file, lines)` sets breakpoints; a stop halts the
-call as a budget does, `resume(budget, how)` goes on, stepping into, over or out, and `pause()` stops at the
-next statement. `stopped()`, `frames()`, `variables(frame)`, `globals()` and `children(ref)` read where it
-stands and what it holds, without running code of the script. A script loaded without `debug` pays nothing.
-The C API does not debug. The [rules](https://github.com/lyriclang/lyric-spec/blob/script/spec/13-embedding.md)
-are rule 17. An editor debugs a script with [`lyric-script dap`](07-debugging.md).
+A host of Lyric 5 loads a script for debugging with `debug: true` and then has `inst.debugger()`. `breakAt`
+sets breakpoints. A stop halts the call as a budget does, and `resume(budget, how)` goes on: `Go.On` to the
+next breakpoint, or `Into`, `Over` or `Out` of a function. The host reads where the script stands and what it
+holds, without running code of the script:
+
+```lyric from=examples/hosts/jobs/src/main.lyr#debug
+// a script the host debugs: the line of each statement matters below
+let sum: string = """
+pub fn total(): int {
+    let prices = [4, 5]
+    var sum = 0
+    for (price in prices) {
+        sum += price
+    }
+    return sum
+}
+""";
+
+// loaded for debugging, a script can stop before each statement
+fn debugScene(vm: Vm): void {
+    let inst = try! vm.load("sum.lyrs", sum, debug: true);
+    try! inst.init(Budget { });
+    let debugger = try! inst.debugger();
+    println(f"breakpoint at line {debugger.breakAt("sum.lyrs", [3])[0]}");
+
+    // a stop halts the call, as a budget does
+    try! inst.call("total", [], Budget { });
+    look(debugger);
+    try! debugger.resume(Budget { }, Go.Over);
+    look(debugger);
+    println(f"total: {shown(try! debugger.resume(Budget { }, Go.On))}");
+}
+
+// where the script stands, and what it holds there
+fn look(debugger: Debugger): void {
+    let at = debugger.stopped()!;
+    println(f"{at.reason:?} at {at.file}:{at.line}");
+    let frames = try! debugger.frames();
+    for (frame in frames) {
+        println(f"  in {frame.function}, {frame.file}:{frame.line}");
+    }
+    let locals = try! debugger.variables(0);
+    for (v in locals) {
+        println(f"  {v.name}: {v.type} = {v.text}");
+        if (v.ref != 0) {
+            let parts = try! debugger.children(v.ref);
+            for (part in parts) {
+                println(f"    {part.name} = {part.text}");
+            }
+        }
+    }
+}
+```
+
+`pause()` stops a running script at its next statement, and `globals()` reads the top level's bindings. A
+script loaded without `debug` pays nothing. The C API does not debug. The
+[rules](https://github.com/lyriclang/lyric-spec/blob/script/spec/13-embedding.md) are rule 17. An editor
+debugs a script with [`lyric-script dap`](07-debugging.md).
 
 ## Threads
 

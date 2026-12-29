@@ -24,6 +24,7 @@ The pieces are fenced blocks; the first word of the info string says what a bloc
 
 The files of a chapter share one folder, made new and removed afterwards, with its own bytecode
 cache and trust list. Where a run writes that folder's path, the chapter writes `<dir>`.
+The line numbers behind `std/….lyrs:` in a backtrace are not compared.
 """
 import json
 import os
@@ -148,7 +149,11 @@ class Chapter:
         return said.replace(self.folder.resolve().as_posix(), "<dir>")
 
     def same(self, block, what, wanted, got):
-        if wanted.rstrip("\n") != got.rstrip("\n"):
+        # a line of a standard module moves with every edit of it: any number will do there
+        def loose(said):
+            return re.sub(r"(std/[\w/]+\.lyrs:)\d+", r"\1N", said).rstrip("\n")
+
+        if loose(wanted) != loose(got):
             self.fail(block, f"{what} differs\n--- the guide\n{wanted}--- the run\n{got}---")
 
     def script(self, block, following):

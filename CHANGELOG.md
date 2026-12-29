@@ -68,6 +68,7 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - `lyric-script explain CODE` says what a diagnostic means.
 - `lyric-script dap` debugs a script from an editor that speaks the Debug Adapter Protocol.
 - `--json` writes diagnostics and test results as JSON lines.
+- There are no lints yet: a manifest with `[lints]` is refused.
 
 ### Reload
 

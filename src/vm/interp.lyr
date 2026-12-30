@@ -1778,16 +1778,17 @@ pub class Instance {
     }
 
     /// Answers a call that waits for the host (`Caller.park`) with `value`, only while the instance
-    /// is at rest: its task goes on at the next `step`, `idle` or call. A value of another type
-    /// than the function declares is a panic of the script then, as a returned one is. `false`
-    /// where nobody waits any more — the task was cancelled, or its version reloaded away —; an
-    /// answer given twice is the host's mistake.
+    /// is at rest: its task goes on at the next `step`, `idle` or call. `false` where nobody waits
+    /// any more — the task was cancelled, or its version reloaded away —, whatever the value; an
+    /// answer given twice is the host's mistake, and so is a value of another type than the
+    /// function declares: an `InstanceMisuse`, the wait still open for another answer.
     pub mut fn answer(wait: HostWait, value: Value): bool throws InstanceMisuse {
         return try this.reply(wait, value, null);
     }
 
     /// Answers a call that waits for the host with what it could not do, as a function that throws
-    /// `failure`; the rules of `answer`.
+    /// `failure`; the rules of `answer`, the error of a `failure` as the value of an answer: one
+    /// the function does not declare is refused.
     pub mut fn fail(wait: HostWait, failure: HostFailure): bool throws InstanceMisuse {
         return try this.reply(wait, Value.Void, failure);
     }
@@ -1809,6 +1810,10 @@ pub class Instance {
             || wait.state != WaitState.Waiting
             || wait.generation != shared.generation) {
             return false;
+        }
+        // what `answeredBy` would panic for is refused here, the wait left open for another answer
+        if (let why = wrongAnswer(wait.decl!, value, failure, shared.module)) {
+            throw InstanceMisuse { reason = why };
         }
         var mine = wait;
         mine.state = WaitState.Answered;
@@ -4543,11 +4548,8 @@ fn givenBy(
     ri: int,
     shared: RunShared
 ): ?NativeFault {
-    if (!fits(v, decl.result, shared.module)) {
-        return NativeFault {
-            code = "LYS-RT0900",
-            message = f"{hostName(decl)} gave a value of another type than it declares",
-        };
+    if (let why = wrongValue(decl, v, shared.module)) {
+        return NativeFault { code = "LYS-RT0900", message = why };
     }
     if (isScalarAt(decl.result)) {
         s[x] = bitsOf(v);
@@ -4555,6 +4557,42 @@ fn givenBy(
         r[ri] = refOf(v, decl.result, shared.module, shared.seed);
     }
     return null;
+}
+
+// why `v` is no result of the function `decl` of the host; none where it is one
+fn wrongValue(decl: HostDecl, v: Value, module: Module): ?string {
+    if (fits(v, decl.result, module)) {
+        return null;
+    }
+    return f"{hostName(decl)} gave a value of another type than it declares";
+}
+
+// the type among those the function `decl` declares to throw that `thrown` is of
+fn declaredError(decl: HostDecl, thrown: Value, module: Module): ?Boundary {
+    for (t in decl.throws) {
+        if (fits(thrown, t, module)) {
+            return t;
+        }
+    }
+    return null;
+}
+
+fn undeclared(decl: HostDecl): string {
+    return f"{hostName(decl)} threw an error it does not declare";
+}
+
+// why an answer to a wait for `decl` would be a panic of the script for its type: the value, or
+// the error of the failure; a failure without an error is one the script is to see
+fn wrongAnswer(decl: HostDecl, v: Value, failure: ?HostFailure, module: Module): ?string {
+    if (let e = failure) {
+        if (let thrown = e.error) {
+            if (declaredError(decl, thrown, module) == null) {
+                return undeclared(decl);
+            }
+        }
+        return null;
+    }
+    return wrongValue(decl, v, module);
 }
 
 /// What the function `decl` of the host could not do: an error it declares is thrown by its stub,
@@ -4569,18 +4607,13 @@ fn failedBy(
     shared: RunShared
 ): ?NativeFault {
     if (let thrown = e.error) {
-        for (t in decl.throws) {
-            if (fits(thrown, t, shared.module)) {
-                // the stub throws it: the error where a reference result goes, the flag set
-                r[ri] = refOf(thrown, t, shared.module, shared.seed);
-                s[x + 1] = 1;
-                return null;
-            }
+        if (let t = declaredError(decl, thrown, shared.module)) {
+            // the stub throws it: the error where a reference result goes, the flag set
+            r[ri] = refOf(thrown, t, shared.module, shared.seed);
+            s[x + 1] = 1;
+            return null;
         }
-        return NativeFault {
-            code = "LYS-RT0900",
-            message = f"{hostName(decl)} threw an error it does not declare",
-        };
+        return NativeFault { code = "LYS-RT0900", message = undeclared(decl) };
     }
     return NativeFault { code = "LYS-RT0900", message = f"{hostName(decl)} failed: {e.message()}" };
 }

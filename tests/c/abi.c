@@ -785,6 +785,9 @@ static void later(void) {
     refused(lyrs_instance_answer(inst, twenty, twenty, &waited), "is no wait", "a value as a wait");
     refused(lyrs_instance_answer(inst, first, vm, &waited), "is no value", "a VM as an answer");
     refused(lyrs_value_int(first, &code), "is no value", "a wait as a value");
+    int64_t word = strValue("twenty");
+    refused(lyrs_instance_answer(inst, first, word, &waited), "gave a value of another type", "a wrong answer");
+    ok(lyrs_release(word), 0, "the refused answer is the host's");
     ok(lyrs_instance_answer(inst, first, twenty, &waited), 0, "answer");
     check(waited, "somebody waited");
     refused(lyrs_instance_answer(inst, first, twenty, &waited), "answered already", "answered twice");
@@ -806,6 +809,7 @@ static void later(void) {
     ok(lyrs_instance_start(inst, "loads", NULL, 0, unlimited, &done), 0, "start loads");
     code = intValue(7);
     ok(lyrs_struct("later.Bad", &code, 1, &error), 0, "an error");
+    refused(lyrs_instance_throw(inst, waitNumber, code, &waited), "does not declare", "an int thrown");
     ok(lyrs_instance_throw(inst, waitNumber, error, &waited), 0, "throw");
     ok(lyrs_instance_step(inst, false, unlimited, &done), 0, "step");
     check(kindOf(done) == 0 && resultInt(done) == 7, "the script caught it");

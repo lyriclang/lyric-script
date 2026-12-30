@@ -313,6 +313,11 @@ lyrs_release(v);
 lyrs_release(done);
 ```
 
+An answer is checked where it is given. A value of another type than the function declares, or an error it
+does not declare, is the host's mistake: `answer` and `fail` throw `InstanceMisuse` (`LYR_ERROR` in C), and
+the call keeps waiting for another answer. A function that *returns* such a value at once is a panic of the
+script.
+
 A callback is a script function a host function was given. The host calls it while it runs, or keeps it and
 calls it later.
 

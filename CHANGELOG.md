@@ -87,7 +87,8 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - Modules of the host with functions, handles, structs, errors, maps and callbacks, with `@Requires`;
   `@ScriptApi` makes one from a Lyric 5 struct.
 - Two handles are equal, and one key of a `Map`, where their class and the host's number are.
-- Started calls and `step` for a host that must not block; a host function may answer later.
+- Started calls and `step` for a host that must not block; a host function may answer later, and an
+  answer of another type than it declares is refused to the host, the call still waiting.
 - A host makes and holds objects of a script's classes, across reloads, and takes what a script prints.
 - A panic and an error come with their frames as text and as values (function, file, line), a halted call too; of
   more than 100 frames the 50 innermost and the 50 outermost are kept.

@@ -617,7 +617,8 @@ VM's call path, S7k measurement point 3.
   in all, seen on Windows with the debug build. Not seen: Linux and macOS.
   **S14c begun** 2026-12-30, what a first host and its scripts found — the frames of a panic, an error and a halted call as values (`Frame`); of more than 100
   frames the 50 innermost and the 50 outermost; the standard library's frames name their files; a panic in a function of the host's, its `output` too, is the
-  script's (`LYS-RT0902`) and no longer the end of the instance; `InstancePhase` is `@NonExhaustive`.
+  script's (`LYS-RT0902`) and no longer the end of the instance; `InstancePhase` is `@NonExhaustive`. Handles are equal and hash by class and number, a type
+  with an `equals` of its own is a key only with its `hash`; a block ends at the statement that never comes out; a name nothing declares says which was meant.
 
 ## Working mode
 

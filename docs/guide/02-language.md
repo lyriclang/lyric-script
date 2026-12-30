@@ -120,7 +120,8 @@ println(xs[1..3])
 ## Maps and sets
 
 `Map<K, V>` keeps its keys in the order they came. `m[k]` is the value or `null`, and `m[k] = null` takes the
-key out — in a map of optional values too, where `m.insert(k, null)` keeps it with `null`. `Set<T>` and `Deque<T>` are there the same way, without an import.
+key out — in a map of optional values too, where `m.insert(k, null)` keeps it with `null`. A struct is a key by its
+fields; one that writes its own `equals` writes `hash` too. `Set<T>` and `Deque<T>` are there the same way, without an import.
 
 ```lyrs
 var counts: Map<string, int> = [:]

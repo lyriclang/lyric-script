@@ -398,6 +398,11 @@ static void reloadMod(int64_t inst, const char *what, const char *source) {
 The instance must be at rest. `@Migrate` on a function carries a `var` whose type changes; the
 [rules](https://github.com/lyriclang/lyric-spec/blob/script/spec/17-host.md) say what is carried.
 
+The report names what did not carry over: `report.lost` has each `var`, and each field as `Type.field`, with
+the reason — `its type changed from 'int' to 'string'`, `it is gone`, `it is new` —, and the text has a line
+`lost: name: reason` for each. One change of type keeps the value: an `int` that is a `float` now is converted,
+for a `var` and for a field, and named in `report.converted`.
+
 ## Held objects
 
 A host can make an object of a public class of the script, keep it, read and write its `pub` fields, pass it to

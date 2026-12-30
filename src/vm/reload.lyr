@@ -21,6 +21,8 @@ pub enum BindingFate :: Equatable & Debug {
     Reset,
     /// a binding the new version no longer has
     Dropped,
+    /// a `var` that was an `int` and is a `float`: its value stays, as the float of that number
+    Converted,
 }
 
 pub struct BindingPlan :: [Debug] {
@@ -33,6 +35,8 @@ pub struct BindingPlan :: [Debug] {
     /// names of the plan's types with a fate other than `Same` that this binding's value can
     /// hold, sorted; empty unless both sides exist
     pub reaches: string[],
+    /// why the old value does not carry over; empty where it does, or there was none to lose
+    pub reason: string = "",
 }
 
 /// What a reload does with a field of a type that is in both versions.
@@ -44,6 +48,8 @@ pub enum FieldFate :: Equatable & Debug {
     Removed,
     /// in both, with another type
     Changed,
+    /// an `int` that is a `float`: the value stays, as the float of that number
+    Converted,
 }
 
 pub struct FieldPlan :: [Debug] {
@@ -53,6 +59,8 @@ pub struct FieldPlan :: [Debug] {
     pub old: int,
     /// index in the new shape's fields, -1 if none
     pub new: int,
+    /// why the old value does not carry over, or why there is none; empty where it does
+    pub reason: string = "",
 }
 
 @NonExhaustive
@@ -105,13 +113,13 @@ pub fn planReload(old: Module, new: Module): ReloadPlan {
 fn together(new: Module, bindings: BindingPlan[]): BindingPlan[] {
     let split: Set<int> = [];
     for (b in bindings) {
-        if (b.new >= 0 && b.fate != .Carried && b.fate != .Dropped) {
+        if (b.new >= 0 && b.fate != .Carried && b.fate != .Converted && b.fate != .Dropped) {
             split.insert(new.state[b.new].decl);
         }
     }
     let out = List<BindingPlan>.new();
     for (b in bindings) {
-        if (b.fate == .Carried && b.new >= 0) {
+        if ((b.fate == .Carried || b.fate == .Converted) && b.new >= 0) {
             let d = new.state[b.new].decl;
             if (d >= 0 && split.contains(d)) {
                 out.push(
@@ -121,6 +129,7 @@ fn together(new: Module, bindings: BindingPlan[]): BindingPlan[] {
                         old = b.old,
                         new = b.new,
                         reaches = b.reaches,
+                        reason = "its declaration runs again",
                     }
                 );
                 continue;
@@ -134,8 +143,8 @@ fn together(new: Module, bindings: BindingPlan[]): BindingPlan[] {
 /// `plan` with the bindings named in `names` demoted to `to` — `Reset` for a value the walk of the
 /// heap found no way to carry (S9c; for a `Migrated` binding, none to hand to its hook, S9e),
 /// `Recomputed` for a `var` never set — and the other bindings of their declarations `Recomputed`,
-/// as `planReload` does for a `var` whose type changed. A name that is no `Carried` or `Migrated`
-/// binding of the plan changes nothing.
+/// as `planReload` does for a `var` whose type changed. A name that is no `Carried`, `Converted` or
+/// `Migrated` binding of the plan changes nothing.
 pub fn demoted(
     plan: ReloadPlan,
     new: Module,
@@ -144,7 +153,8 @@ pub fn demoted(
 ): ReloadPlan {
     let out = List<BindingPlan>.new();
     for (b in plan.bindings) {
-        if ((b.fate == .Carried || b.fate == .Migrated) && names.contains(b.name)) {
+        if ((b.fate == .Carried || b.fate == .Converted || b.fate == .Migrated)
+            && names.contains(b.name)) {
             out.push(
                 BindingPlan {
                     name = b.name,
@@ -152,6 +162,11 @@ pub fn demoted(
                     old = b.old,
                     new = b.new,
                     reaches = b.reaches,
+                    reason = if (to == .Reset) {
+                        "its value cannot be carried over"
+                    } else {
+                        "its initializer had not run"
+                    },
                 }
             );
         } else {
@@ -191,6 +206,7 @@ fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
         let at = inOld.get(n.name) ?? -1;
         var fate = BindingFate.Recomputed;
         var reaches: string[] = [];
+        var reason = "";
         if (at >= 0) {
             let o = old.state[at];
             if (n.isVar && o.isVar) {
@@ -198,9 +214,18 @@ fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
                     BindingFate.Carried
                 } else if (hookOf(new, n.name, o.sig) >= 0) {
                     BindingFate.Migrated
+                } else if (widens(o.sig, n.sig)) {
+                    BindingFate.Converted
                 } else {
                     BindingFate.Reset
                 };
+                if (fate == .Reset) {
+                    reason = typeChanged(o.sig, n.sig);
+                }
+            } else if (o.isVar) {
+                reason = "it is a 'let' now";
+            } else if (n.isVar) {
+                reason = "it was a 'let'";
             }
             // a migrated value is the old one for the hook: only the old type is reached
             let sigs = if (fate == .Reset) {
@@ -211,8 +236,19 @@ fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
                 [n.sig]
             };
             reaches = reachesOf(old, new, sigs, changed);
+        } else if (n.isVar) {
+            reason = "it is new";
         }
-        out.push(BindingPlan { name = n.name, fate = fate, old = at, new = k, reaches = reaches });
+        out.push(
+            BindingPlan {
+                name = n.name,
+                fate = fate,
+                old = at,
+                new = k,
+                reaches = reaches,
+                reason = reason,
+            }
+        );
         k += 1;
     }
     k = 0;
@@ -220,7 +256,14 @@ fn bindingPlans(old: Module, new: Module, changed: Set<string>): BindingPlan[] {
         let o = old.state[k];
         if (!inNew.contains(o.name)) {
             out.push(
-                BindingPlan { name = o.name, fate = .Dropped, old = k, new = -1, reaches = [] }
+                BindingPlan {
+                    name = o.name,
+                    fate = .Dropped,
+                    old = k,
+                    new = -1,
+                    reaches = [],
+                    reason = "it is gone",
+                }
             );
         }
         k += 1;
@@ -287,6 +330,15 @@ pub fn mismatches(old: Module, new: Module): Mismatch[] {
     return out.toArray();
 }
 
+// the one change of type that keeps a value: the text of the old type and of the new one
+fn widens(from: string, to: string): bool {
+    return from == "int" && to == "float";
+}
+
+fn typeChanged(from: string, to: string): string {
+    return f"its type changed from '{from}' to '{to}'";
+}
+
 fn sameField(a: FieldDecl, b: FieldDecl): bool {
     return a.name == b.name
         && a.sig == b.sig
@@ -332,17 +384,34 @@ fn fieldPlans(o: TypeShape, n: TypeShape): FieldPlan[] {
             FieldFate.Added
         } else if (o.fields[at].sig == f.sig) {
             FieldFate.Kept
+        } else if (widens(o.fields[at].sig, f.sig)) {
+            FieldFate.Converted
         } else {
             FieldFate.Changed
         };
-        out.push(FieldPlan { name = f.name, fate = fate, old = at, new = k });
+        let reason = if (fate == .Added) {
+            "it is new"
+        } else if (fate == .Changed) {
+            typeChanged(o.fields[at].sig, f.sig)
+        } else {
+            ""
+        };
+        out.push(FieldPlan { name = f.name, fate = fate, old = at, new = k, reason = reason });
         k += 1;
     }
     k = 0;
     while (k < o.fields.length()) {
         let f = o.fields[k];
         if (fieldIndex(n.fields, f.name) < 0) {
-            out.push(FieldPlan { name = f.name, fate = .Removed, old = k, new = -1 });
+            out.push(
+                FieldPlan {
+                    name = f.name,
+                    fate = .Removed,
+                    old = k,
+                    new = -1,
+                    reason = "it is gone",
+                }
+            );
         }
         k += 1;
     }
@@ -551,6 +620,12 @@ pub fn reachesChanged(old: Module, new: Module, plan: ReloadPlan, name: string):
     return reachesOf(old, new, [name], changedOf(plan));
 }
 
+/// A binding, or a field as `Type.field`, whose value did not carry over to the new version, and why.
+pub struct Lost :: [Debug] {
+    pub name: string,
+    pub reason: string,
+}
+
 /// What a reload did, as names: the report of `run --watch` (01 S7a).
 pub struct ReloadReport :: [Debug] {
     pub carried: string[],
@@ -563,6 +638,10 @@ pub struct ReloadReport :: [Debug] {
     pub rebuilt: string[],
     /// types with the fate `Gone`
     pub gone: string[],
+    /// bindings, and fields as `Type.field`, whose `int` value is a `float` now
+    pub converted: string[] = [],
+    /// bindings, then fields, whose value did not carry over
+    pub lost: Lost[] = [],
     /// the warnings of the new version; no part of the report's text
     pub var warnings: Finding[] = [],
 }
@@ -576,13 +655,19 @@ pub fn reportOf(plan: ReloadPlan): ReloadReport {
     let dropped = List<string>.new();
     let rebuilt = List<string>.new();
     let gone = List<string>.new();
+    let converted = List<string>.new();
+    let lost = List<Lost>.new();
     for (b in plan.bindings) {
+        if (b.reason != "") {
+            lost.push(Lost { name = b.name, reason = b.reason });
+        }
         match (b.fate) {
             .Carried => carried.push(b.name),
             .Migrated => migrated.push(b.name),
             .Recomputed => recomputed.push(b.name),
             .Reset => reset.push(b.name),
             .Dropped => dropped.push(b.name),
+            .Converted => converted.push(b.name),
         }
     }
     for (t in plan.types) {
@@ -590,6 +675,14 @@ pub fn reportOf(plan: ReloadPlan): ReloadReport {
             .Rebuilt => rebuilt.push(t.name),
             .Gone => gone.push(t.name),
             _ => { }
+        }
+        for (f in t.fields) {
+            let name = f"{t.name}.{f.name}";
+            if (f.fate == .Converted) {
+                converted.push(name);
+            } else if (f.reason != "") {
+                lost.push(Lost { name = name, reason = f.reason });
+            }
         }
     }
     return ReloadReport {
@@ -600,21 +693,45 @@ pub fn reportOf(plan: ReloadPlan): ReloadReport {
         dropped = dropped.toArray(),
         rebuilt = rebuilt.toArray(),
         gone = gone.toArray(),
+        converted = converted.toArray(),
+        lost = lost.toArray(),
     };
 }
 
-/// One line for each list that is not empty, `carried: a, b`, in the order of the fields, joined
-/// by newlines with none at the end; the empty report is the empty string.
+/// One line for each list that is not empty, `carried: a, b`, in the order of the fields, then one
+/// for each value lost, `lost: name: reason`, joined by newlines with none at the end; the empty
+/// report is the empty string.
 pub fn reportText(r: ReloadReport): string {
     let lines = List<string>.new();
-    let labels = ["carried", "migrated", "recomputed", "reset", "dropped", "rebuilt", "gone"];
-    let lists = [r.carried, r.migrated, r.recomputed, r.reset, r.dropped, r.rebuilt, r.gone];
+    let labels = [
+        "carried",
+        "migrated",
+        "converted",
+        "recomputed",
+        "reset",
+        "dropped",
+        "rebuilt",
+        "gone",
+    ];
+    let lists = [
+        r.carried,
+        r.migrated,
+        r.converted,
+        r.recomputed,
+        r.reset,
+        r.dropped,
+        r.rebuilt,
+        r.gone,
+    ];
     var k = 0;
     while (k < lists.length()) {
         if (lists[k].length() > 0) {
             lines.push(f"{labels[k]}: {lists[k].join(", ")}");
         }
         k += 1;
+    }
+    for (l in r.lost) {
+        lines.push(f"lost: {l.name}: {l.reason}");
     }
     return lines.toArray().join("\n");
 }
@@ -679,7 +796,8 @@ pub fn defaultUsable(m: Module, fi: int): bool {
 /// How one field of an object comes to its new place when the object is rebuilt (S9d): a kept
 /// field is copied, `countS` scalar slots from `fromS` of the old object to `toS` of the new, and
 /// likewise the reference slots; one the new version adds or changes has `init`, the function of the
-/// new module that gives its value, run once for each object (`fromS` and `fromR` are -1).
+/// new module that gives its value, run once for each object (`fromS` and `fromR` are -1). One whose
+/// `int` is a `float` now is copied and converted (`widen`).
 pub struct Move :: [Debug] {
     pub fromS: int,
     pub toS: int,
@@ -688,6 +806,7 @@ pub struct Move :: [Debug] {
     pub toR: int,
     pub countR: int,
     pub init: int,
+    pub widen: bool = false,
 }
 
 /// What a reload does to the objects of one type it rebuilds in place (S9d): the descriptors of the
@@ -772,7 +891,7 @@ fn movesOf(old: TypeShape, new: TypeShape, t: TypePlan): Move[] {
             continue;
         }
         let n = new.fields[f.new];
-        if (f.fate == .Kept) {
+        if (f.fate == .Kept || f.fate == .Converted) {
             let o = old.fields[f.old];
             out.push(
                 Move {
@@ -783,6 +902,7 @@ fn movesOf(old: TypeShape, new: TypeShape, t: TypePlan): Move[] {
                     toR = n.firstR,
                     countR = n.countR,
                     init = -1,
+                    widen = f.fate == .Converted,
                 }
             );
         } else {

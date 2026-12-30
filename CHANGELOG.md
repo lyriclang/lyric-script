@@ -77,6 +77,8 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - `run --watch` reloads a program when its files change, `run --reload` loads new versions in turn.
 - A `var` of the same name and type keeps its value, objects of a changed class are rebuilt in place, and
   `@Migrate` changes the type of a `var`. A source that does not compile changes nothing.
+- An `int` that becomes a `float` keeps its number, for a `var` and a field. The report names what did not
+  carry over, each binding and field with the reason.
 
 ### Embedding in Lyric 5 and C
 

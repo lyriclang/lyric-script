@@ -378,44 +378,101 @@ pub fn execute(
 /// What `job` gives, run on a Lyric 5 task of its own: a panic of the VM itself becomes
 /// `Outcome.Panic` with the code `LYS-ICE0001`.
 ///
-/// The caller gives way once, which is all a job that does not wait takes. One that waits leaves the
-/// thread to the other tasks and wakes the caller with its end; a job that panicked sends nothing,
-/// and the timer finds it. A cancel of the caller does not reach the job.
-fn onOwnTask(job: fn() -> Outcome): Outcome {
-    let done = Channel<bool>.new(1);
-    let task = spawn(() => {
-        let out = job();
-        try? done.send(true);
-        return out;
-    });
-    try? yieldNow();
-    while (!task.isDone()) {
-        try {
-            Select.on(done, (_) => { }).timeout(Duration.ofMillis(20), () => { }).run();
-        } catch (_) {
-            // in a cancelled caller no wait waits: a scope still lets the job run
-            let scope = TaskScope.new();
-            scope.spawn(() => { });
-            try! scope.close();
+/// A panic while a function of the host's runs, the output's too, is not the VM's: the task that
+/// called it panics with `LYS-RT0902`, as of any panic of its own, and `again` goes on with the
+/// run of `shared`, given the run's end where that task's was one.
+fn onOwnTask(
+    job: fn() -> Outcome,
+    shared: ?RunShared = null,
+    again: ?fn(RunShared, ?Outcome) -> Outcome = null
+): Outcome {
+    var step = job;
+    while (true) {
+        let done = Channel<bool>.new(1);
+        let body = step;
+        let task = spawn(() => {
+            let out = body();
+            try? done.send(true);
+            return out;
+        });
+        try? yieldNow();
+        while (!task.isDone()) {
+            try {
+                Select.on(done, (_) => { }).timeout(Duration.ofMillis(20), () => { }).run();
+            } catch (_) {
+                // in a cancelled caller no wait waits: a scope still lets the job run
+                let scope = TaskScope.new();
+                scope.spawn(() => { });
+                try! scope.close();
+            }
+        }
+        match (task.status()) {
+            .Done(outcome) => {
+                return outcome;
+            }
+            .Panicked(p) => {
+                var caller: ?Caller = null;
+                var writing = false;
+                if (let run = shared) {
+                    caller = run.inHost;
+                    writing = run.inOutput;
+                }
+                if (caller == null && !writing) {
+                    return vmFailed(f"the VM failed: {p.code}: {p.message}", [p.trace]);
+                }
+                let run = shared!;
+                let at = run.hostTask!;
+                run.inHost = null;
+                run.inOutput = false;
+                run.hostTask = null;
+                run.parking = null;
+                var what = "output";
+                if (let c = caller) {
+                    let decl = c.decl!;
+                    what = f"function '{decl.module}.{decl.name}'";
+                    endCall(c, c.lent!);
+                }
+                let out = Outcome.Panic(
+                    panicWith(
+                        "LYS-RT0902",
+                        f"the host's {what} panicked: {p.code}: {p.message}",
+                        traceOf(run.module, at.frames, at.fi, at.pc)
+                    )
+                );
+                // a callback's task or a default's is run by itself: its panic is its end
+                if (at.handle == null && !isFirst(run, at)) {
+                    return out;
+                }
+                let then = again;
+                step = () => {
+                    count(run);
+                    let end = taskEnded(run, at, out);
+                    if (let goOn = then) {
+                        return goOn(run, end);
+                    }
+                    if (let over = end) {
+                        closeRun(run, over);
+                        return over;
+                    }
+                    return schedule(run);
+                };
+            }
+            _ => {
+                return vmFailed("the VM's task ended without a result", []);
+            }
         }
     }
-    return match (task.status()) {
-        .Done(outcome) => outcome,
-        .Panicked(p) => Outcome.Panic(
-            ScriptPanic {
-                code = "LYS-ICE0001",
-                message = f"the VM failed: {p.code}: {p.message}",
-                trace = [p.trace],
-            }
-        ),
-        _ => Outcome.Panic(
-            ScriptPanic {
-                code = "LYS-ICE0001",
-                message = "the VM's task ended without a result",
-                trace = [],
-            }
-        ),
-    };
+}
+
+fn vmFailed(message: string, trace: string[]): Outcome {
+    return Outcome.Panic(ScriptPanic { code = "LYS-ICE0001", message = message, trace = trace });
+}
+
+fn isFirst(shared: RunShared, t: TaskState): bool {
+    if (let first = shared.first) {
+        return same(first, t);
+    }
+    return false;
 }
 
 /// S12a: what an entry of the host's starts with: no step under way, and stops halt.
@@ -693,6 +750,12 @@ class RunShared {
     // for the host; a count that drops the waits of the tasks a reload dropped
     var parking: ?HostWait = null,
     var hostWaits: int = 0,
+    // the call of a function of the host that runs, and the task it was made from, whose `fi`,
+    // `pc` and `frames` say where: a panic of the function is told from these
+    var inHost: ?Caller = null,
+    var hostTask: ?TaskState = null,
+    // whether the host's function for the output runs, called from `hostTask` as well
+    var inOutput: bool = false,
     var generation: int = 0,
     // what the call in flight used, its resumes and steps included: fuel and bytes; the fuel left
     // at the last count, and the thread's byte count where the scheduler was entered
@@ -1066,10 +1129,13 @@ pub class Instance {
         let alloc = budget.alloc;
         this.at = InstancePhase.Running;
         // the thread the VM runs on counts the allocations: the budget starts there (S8c)
-        let out = onOwnTask(() => {
-            startBudget(shared, fuel, deadline, alloc);
-            return schedule(shared);
-        });
+        let out = onOwnTask(
+            () => {
+                startBudget(shared, fuel, deadline, alloc);
+                return schedule(shared);
+            },
+            shared
+        );
         if (idling) {
             this.pending = Boundary.Void;
             return match (this.idled(out)) {
@@ -1131,7 +1197,7 @@ pub class Instance {
         if (this.at == InstancePhase.Started) {
             shared.pumping = false;
             this.at = InstancePhase.Running;
-            return this.stepped(onOwnTask(() => schedule(shared)));
+            return this.stepped(onOwnTask(() => schedule(shared), shared));
         }
         if (this.at == InstancePhase.Suspended && !shared.pumping) {
             if (let b = budget) {
@@ -1143,10 +1209,13 @@ pub class Instance {
                 }
                 this.at = InstancePhase.Running;
                 return this.stepped(
-                    onOwnTask(() => {
-                        startBudget(shared, fuel, deadline, alloc);
-                        return schedule(shared);
-                    })
+                    onOwnTask(
+                        () => {
+                            startBudget(shared, fuel, deadline, alloc);
+                            return schedule(shared);
+                        },
+                        shared
+                    )
                 );
             }
             throw InstanceMisuse { reason = "a halted call goes on with a new budget" };
@@ -1291,10 +1360,13 @@ pub class Instance {
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
         this.at = InstancePhase.Running;
-        let out = onOwnTask(() => {
-            startBudget(shared, fuel, deadline, alloc);
-            return schedule(shared);
-        });
+        let out = onOwnTask(
+            () => {
+                startBudget(shared, fuel, deadline, alloc);
+                return schedule(shared);
+            },
+            shared
+        );
         return this.idled(out);
     }
 
@@ -1363,10 +1435,13 @@ pub class Instance {
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
         this.at = InstancePhase.Running;
-        let out = onOwnTask(() => {
-            startBudget(shared, fuel, deadline, alloc);
-            return schedule(shared);
-        });
+        let out = onOwnTask(
+            () => {
+                startBudget(shared, fuel, deadline, alloc);
+                return schedule(shared);
+            },
+            shared
+        );
         if (idling) {
             return this.idled(out);
         }
@@ -1465,41 +1540,44 @@ pub class Instance {
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
         this.at = InstancePhase.Running;
-        return onOwnTask(() => {
-            startBudget(shared, fuel, deadline, alloc);
-            shared.countedBytes = threadAllocatedBytes();
-            var end = Outcome.Void;
-            for (f in fields) {
-                let out = runAlone(taskOf(shared.module, f.init, [], []), shared);
-                match (out) {
-                    .Scalar(bits) => {
-                        made.scalars[f.firstS] = bits;
-                    }
-                    .Ref(x) => {
-                        made.refs[f.firstR] = x;
-                    }
-                    .Slots(ss, rs) => {
-                        var k = 0;
-                        while (k < f.countS && k < ss.length()) {
-                            made.scalars[f.firstS + k] = ss[k];
-                            k += 1;
+        return onOwnTask(
+            () => {
+                startBudget(shared, fuel, deadline, alloc);
+                shared.countedBytes = threadAllocatedBytes();
+                var end = Outcome.Void;
+                for (f in fields) {
+                    let out = runAlone(taskOf(shared.module, f.init, [], []), shared);
+                    match (out) {
+                        .Scalar(bits) => {
+                            made.scalars[f.firstS] = bits;
                         }
-                        k = 0;
-                        while (k < f.countR && k < rs.length()) {
-                            made.refs[f.firstR + k] = rs[k];
-                            k += 1;
+                        .Ref(x) => {
+                            made.refs[f.firstR] = x;
                         }
-                    }
-                    .Void => { }
-                    _ => {
-                        end = out;
-                        break;
+                        .Slots(ss, rs) => {
+                            var k = 0;
+                            while (k < f.countS && k < ss.length()) {
+                                made.scalars[f.firstS + k] = ss[k];
+                                k += 1;
+                            }
+                            k = 0;
+                            while (k < f.countR && k < rs.length()) {
+                                made.refs[f.firstR + k] = rs[k];
+                                k += 1;
+                            }
+                        }
+                        .Void => { }
+                        _ => {
+                            end = out;
+                            break;
+                        }
                     }
                 }
-            }
-            count(shared);
-            return end;
-        });
+                count(shared);
+                return end;
+            },
+            shared
+        );
     }
 
     /// The value of the field `name` of a held object; `null` where the object is stale: a reload
@@ -1633,7 +1711,7 @@ pub class Instance {
         let deadline = nanosOf(budget);
         let alloc = budget.alloc;
         this.at = InstancePhase.Running;
-        let out = onOwnTask(() => callIn(shared, main, fuel, deadline, alloc));
+        let out = onOwnTask(() => callIn(shared, main, fuel, deadline, alloc), shared);
         this.settle(out);
         return out;
     }
@@ -1836,7 +1914,9 @@ pub class Instance {
             deadlineAt = if (nanosOf(budget) < 0) -1 else nowNs(shared) + nanosOf(budget),
         };
         let ended = onOwnTask(
-            () => cancelAll(shared, spend.fuel, untilDeadline(shared, spend), spend.alloc)
+            () => cancelAll(shared, spend.fuel, untilDeadline(shared, spend), spend.alloc),
+            shared,
+            cancelRest
         );
         // whatever still waited for the host is dropped with its task
         shared.generation += 1;
@@ -2046,7 +2126,8 @@ pub class Instance {
             let g = given[at];
             let main = taskOf(next, g.function, g.s, g.r);
             let res = onOwnTask(
-                () => callIn(shared, main, spend.fuel, untilDeadline(shared, spend), spend.alloc)
+                () => callIn(shared, main, spend.fuel, untilDeadline(shared, spend), spend.alloc),
+                shared
             );
             spendOf(shared, spend);
             match (res) {
@@ -2297,7 +2378,8 @@ fn stage(
             }
             let main = taskOf(next, m.init, [], []);
             let res = onOwnTask(
-                () => callIn(shared, main, spend.fuel, untilDeadline(shared, spend), spend.alloc)
+                () => callIn(shared, main, spend.fuel, untilDeadline(shared, spend), spend.alloc),
+                shared
             );
             spendOf(shared, spend);
             match (res) {
@@ -2375,7 +2457,28 @@ fn cancelAll(shared: RunShared, fuel: int, deadline: int, alloc: int): Outcome {
     shared.first = null;
     shared.failed = null;
     forgetEnded(shared);
+    return cancelRest(shared, null);
+}
+
+// `cancelAll` from the end a run of it came to, if it did
+fn cancelRest(shared: RunShared, ended: ?Outcome): Outcome {
+    var end = ended;
     while (true) {
+        if (let out = end) {
+            match (out) {
+                .Suspended | .Exit(_) => {
+                    return out;
+                }
+                .Panic(p) => {
+                    // the scheduler's end with no task to end it, and a detached task's panic,
+                    // are told to nobody; a failure of the VM is told
+                    if (p.code == "LYS-ICE0001") {
+                        return out;
+                    }
+                }
+                _ => { }
+            }
+        }
         var fresh = 0;
         for (h in shared.tasks.toArray()) {
             if (h.result == null && !h.cancelled) {
@@ -2386,20 +2489,7 @@ fn cancelAll(shared: RunShared, fuel: int, deadline: int, alloc: int): Outcome {
         if (fresh == 0) {
             return Outcome.Void;
         }
-        let out = schedule(shared);
-        match (out) {
-            .Suspended | .Exit(_) => {
-                return out;
-            }
-            .Panic(p) => {
-                // the scheduler's end with no task to end it, and a detached task's panic, are
-                // told to nobody; a failure of the VM is told
-                if (p.code == "LYS-ICE0001") {
-                    return out;
-                }
-            }
-            _ => { }
-        }
+        end = schedule(shared);
     }
 }
 
@@ -3291,6 +3381,12 @@ fn schedule(shared: RunShared): Outcome {
     shared.runs += 1;
     let out = turns(shared);
     count(shared);
+    closeRun(shared, out);
+    return out;
+}
+
+// what the terminal does at the end `out` of a run
+fn closeRun(shared: RunShared, out: Outcome): void {
     match (out) {
         .Switch => { }
         .Suspended => {
@@ -3306,7 +3402,6 @@ fn schedule(shared: RunShared): Outcome {
             }
         }
     }
-    return out;
 }
 
 fn turns(shared: RunShared): Outcome {
@@ -3376,59 +3471,9 @@ fn turns(shared: RunShared): Outcome {
                 return out;
             }
             _ => {
-                let h = t.handle;
-                if (h == null) {
-                    // the run's first task: its end, after its `join`, is the run's
-                    return out;
+                if (let end = taskEnded(shared, t, out)) {
+                    return end;
                 }
-                h.result = out;
-                // a task of a scope fails its scope: the first cancels the scope's others (§4
-                // rule 2, §5 rule 3)
-                let sc = h.scope;
-                if (sc != null) {
-                    if (sc.failed == null && failedWith(module, h, out)) {
-                        sc.failed = h;
-                        for (x in sc.tasks) {
-                            cancelTask(x, shared);
-                        }
-                    }
-                } else if (shared.failed == null && !h.detached) {
-                    // a task that ends with `Cancelled` is no failure (Lyric 5 10 §4 rule 2)
-                    var failed = false;
-                    match (out) {
-                        .Error(_) => {
-                            failed = !isCancelled(module, h.state.thrown);
-                        }
-                        .Panic(_) => {
-                            failed = true;
-                        }
-                        _ => { }
-                    }
-                    if (failed) {
-                        shared.failed = h;
-                        // the first failure cancels the scope's other tasks (§4 rule 2, §5 rule 3;
-                        // 07 End)
-                        for (x in shared.tasks) {
-                            if (!x.detached) {
-                                cancelTask(x, shared);
-                            }
-                        }
-                    }
-                }
-                // a detached task's panic ends the run: nobody could look at it (§5 rule 4)
-                if (h.detached) {
-                    match (out) {
-                        .Panic(_) => {
-                            return out;
-                        }
-                        _ => { }
-                    }
-                }
-                for (w in h.waiters) {
-                    w.waitingOn = null;
-                    shared.queue.push(w);
-                }
-                h.waiters.clear();
             }
         }
     }
@@ -3491,6 +3536,65 @@ fn turns(shared: RunShared): Outcome {
             omitted = stood.omitted,
         }
     );
+}
+
+// what the end `out` of the task `t` does to the run; the run's end where it is one
+fn taskEnded(shared: RunShared, t: TaskState, out: Outcome): ?Outcome {
+    let module = shared.module;
+    let h = t.handle;
+    if (h == null) {
+        // the run's first task: its end, after its `join`, is the run's
+        return out;
+    }
+    h.result = out;
+    // a task of a scope fails its scope: the first cancels the scope's others (§4
+    // rule 2, §5 rule 3)
+    let sc = h.scope;
+    if (sc != null) {
+        if (sc.failed == null && failedWith(module, h, out)) {
+            sc.failed = h;
+            for (x in sc.tasks) {
+                cancelTask(x, shared);
+            }
+        }
+    } else if (shared.failed == null && !h.detached) {
+        // a task that ends with `Cancelled` is no failure (Lyric 5 10 §4 rule 2)
+        var failed = false;
+        match (out) {
+            .Error(_) => {
+                failed = !isCancelled(module, h.state.thrown);
+            }
+            .Panic(_) => {
+                failed = true;
+            }
+            _ => { }
+        }
+        if (failed) {
+            shared.failed = h;
+            // the first failure cancels the scope's other tasks (§4 rule 2, §5 rule 3;
+            // 07 End)
+            for (x in shared.tasks) {
+                if (!x.detached) {
+                    cancelTask(x, shared);
+                }
+            }
+        }
+    }
+    // a detached task's panic ends the run: nobody could look at it (§5 rule 4)
+    if (h.detached) {
+        match (out) {
+            .Panic(_) => {
+                return out;
+            }
+            _ => { }
+        }
+    }
+    for (w in h.waiters) {
+        w.waitingOn = null;
+        shared.queue.push(w);
+    }
+    h.waiters.clear();
+    return null;
 }
 
 /// How many failed tasks a deadlock's report shows.
@@ -4111,6 +4215,9 @@ pub class Caller {
     shared: RunShared,
     var active: bool = true,
     var parked: ?HostWait = null,
+    // the function it called, and the callbacks lent to it
+    var decl: ?HostDecl = null,
+    var lent: ?List<int> = null,
 
     /// Has this call answered later: the script's task waits, as at any wait, until the host gives
     /// the answer with `Instance.answer` or `fail`. The function of the host returns `nothing()`.
@@ -4151,7 +4258,14 @@ pub class Caller {
             );
         }
         shared.callbackDepth += 1;
-        let out = onOwnTask(() => runCallback(t, shared));
+        // the callback may call functions of the host of its own: the mark of the one that
+        // called it is put back
+        let outer = shared.inHost;
+        let from = shared.hostTask;
+        shared.inHost = null;
+        let out = onOwnTask(() => runCallback(t, shared), shared);
+        shared.inHost = outer;
+        shared.hostTask = from;
         shared.callbackDepth -= 1;
         return resultOf(out, e.sig.result.value, shared);
     }
@@ -4383,16 +4497,19 @@ fn hostCall(s: uint64[], r: HeapRef[], x: int, y: int, shared: RunShared): ?Nati
             ri += 1;
         }
     }
-    let caller = Caller { shared = shared };
+    let caller = Caller { shared = shared, decl = h.decl, lent = lent };
     let shown = hostName(h.decl);
     // a function that declares errors learns at `s[x + 1]` whether it threw one (S8f3b)
     if (h.decl.throws.length() > 0) {
         s[x + 1] = 0;
     }
+    shared.inHost = caller;
     let v = try h.run(caller, args.toArray()) catch (e: HostFailure) {
+        shared.inHost = null;
         endCall(caller, lent);
         return failedBy(h.decl, e, s, r, x, ri, shared);
     };
+    shared.inHost = null;
     endCall(caller, lent);
     if (let wait = caller.parked) {
         if (v != Value.Void) {
@@ -4524,25 +4641,25 @@ fn callNative(
     match (which) {
         .Print => {
             if (let out = shared.output) {
-                return emit(out, OutputStream.Out, textOf(r[y]).bytes());
+                return emit(shared, out, OutputStream.Out, textOf(r[y]).bytes());
             }
             print(textOf(r[y]));
         }
         .Println => {
             if (let out = shared.output) {
-                return emit(out, OutputStream.Out, (textOf(r[y]) + "\n").bytes());
+                return emit(shared, out, OutputStream.Out, (textOf(r[y]) + "\n").bytes());
             }
             println(textOf(r[y]));
         }
         .ConsoleEprint => {
             if (let out = shared.output) {
-                return emit(out, OutputStream.Err, textOf(r[y]).bytes());
+                return emit(shared, out, OutputStream.Err, textOf(r[y]).bytes());
             }
             eprint(textOf(r[y]));
         }
         .ConsoleEprintln => {
             if (let out = shared.output) {
-                return emit(out, OutputStream.Err, (textOf(r[y]) + "\n").bytes());
+                return emit(shared, out, OutputStream.Err, (textOf(r[y]) + "\n").bytes());
             }
             eprintln(textOf(r[y]));
         }
@@ -4561,7 +4678,7 @@ fn callNative(
                 if (let out = shared.output) {
                     let stream = if (s[x] as int == 2) OutputStream.Err else OutputStream.Out;
                     s[x] = p.data.length() as uint64;
-                    return emit(out, stream, p.data.toArray());
+                    return emit(shared, out, stream, p.data.toArray());
                 }
                 s[x] = consolePut(s[x] as int, p.data) as uint64;
             }
@@ -7533,7 +7650,15 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                     pc += 1;
                     continue;
                 }
-                if (let fault = callNative(nativeOf(a), s, r, bs + b, br + c, shared)) {
+                let native = nativeOf(a);
+                if (native == NativeFn.Host || shared.output != null) {
+                    // where a function of the host's is called from, should it panic
+                    t.fi = fi;
+                    t.pc = pc;
+                    t.frames = frames;
+                    shared.hostTask = t;
+                }
+                if (let fault = callNative(native, s, r, bs + b, br + c, shared)) {
                     return panicOut(module, frames, fi, pc, fault.code, fault.message);
                 }
                 // a native the budget does not cover did nothing: this call again on `resume`,
@@ -7762,14 +7887,17 @@ fn errorOf(rep: Report): ScriptError {
 
 // what the script writes, handed to the host's function `out` (P80): a write of nothing is none,
 // and a failure of the function is the script's panic, as one of a function of the host's is
-fn emit(out: Output, stream: OutputStream, bytes: uint8[]): ?NativeFault {
+fn emit(shared: RunShared, out: Output, stream: OutputStream, bytes: uint8[]): ?NativeFault {
     if (bytes.length() > 0) {
+        shared.inOutput = true;
         try out(stream, bytes) catch (e: HostFailure) {
+            shared.inOutput = false;
             return NativeFault {
                 code = "LYS-RT0900",
                 message = f"the host's output failed: {e.message()}",
             };
         };
+        shared.inOutput = false;
     }
     return null;
 }

@@ -194,7 +194,8 @@ frames both keep the 50 innermost and the 50 outermost, and `omitted` says how m
 `lyrs_result_omitted` and `lyrs_instance_halted_frames`: a list whose frames are lists of function, file and line.
 
 A host's own function can fail in two ways. An error it declares in `throws` is thrown in the script, which can
-catch it. Anything else is a panic of the script.
+catch it. Anything else is a panic of the script. A function that panics itself, in Lyric 5, is a panic of the
+script too (`LYS-RT0902`), and the instance takes calls after it; so is a panic of the `output` function.
 
 ## Budgets and halts
 

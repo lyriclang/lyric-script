@@ -1,0 +1,231 @@
+// What a host learns when a call goes wrong (spec 06 rule 3, 13 rules 3, 5 and 13): the frames as
+// text and as values, a long trace cut to its two ends, and a panic in a function of the host's,
+// which is the script's and not the VM's.
+import std.test { assertEq, assertTrue };
+import lyric_script.embed { Vm, vmOf };
+import lyric_script.vm.interp {
+    Budget,
+    CallResult,
+    Instance,
+    InstancePhase,
+    OutputStream,
+    ScriptError,
+    ScriptPanic,
+};
+import lyric_script.vm.module { Frame };
+import lyric_script.vm.value { HostFailure, Value };
+
+fn ready(vm: Vm, source: string): Instance {
+    let inst = try! vm.load("t.lyrs", source);
+    try! inst.init(Budget { });
+    return inst;
+}
+
+fn ran(inst: Instance, name: string, args: Value[] = []): CallResult {
+    return try! inst.call(name, args, Budget { });
+}
+
+fn panicOf(r: CallResult): ScriptPanic {
+    return match (r) {
+        .Panic(p) => p,
+        _ => ScriptPanic { code = "", message = "no panic", trace = [] },
+    };
+}
+
+fn errorOf(r: CallResult): ScriptError {
+    return match (r) {
+        .Error(e) => e,
+        _ => ScriptError { typeName = "", message = "no error", causes = [], trace = [] },
+    };
+}
+
+fn told(frames: Frame[]): string {
+    var out = "";
+    for (f in frames) {
+        out = out + f"{f.function} {f.file}:{f.line};";
+    }
+    return out;
+}
+
+fn isInt(r: CallResult, n: int): bool {
+    return match (r) {
+        .Ok(v) => v == Value.Int(n),
+        _ => false,
+    };
+}
+
+@Test
+fn aFrameOfThePreludeNamesItsFile(): void {
+    let inst = ready(
+        vmOf(),
+        "pub fn walk() {\n    let m: Map<string, int> = Map.new()\n    m[\"a\"] = 1\n    for (k in m.keys()) {\n        m[\"b\"] = 2\n    }\n}\npub fn many(n: int): string = \"x\".repeat(n)\n"
+    );
+    let p = panicOf(ran(inst, "walk"));
+    assertEq(p.code, "LYS-RT0016");
+    assertTrue(
+        p.trace[0].startsWith("at Map.nextLive<string, int> (std/collections.lyrs:"),
+        p.trace[0]
+    );
+    assertEq(p.frames[0].file, "std/collections.lyrs");
+    assertEq(p.trace[p.trace.length() - 1], "at walk (line 4)");
+    let q = panicOf(ran(inst, "many", [Value.Int(-1)]));
+    assertTrue(q.trace[0].contains("(std/prelude.lyrs:"), q.trace[0]);
+    assertEq(q.frames[0].file, "std/prelude.lyrs");
+}
+
+@Test
+fn framesAndTraceAgree(): void {
+    let inst = ready(
+        vmOf(),
+        "fn inner(xs: int[]): int = xs[9]\npub fn outer(): int = inner([1])\npub fn throwing() {\n    throw Exception(\"x\")\n}\n"
+    );
+    let p = panicOf(ran(inst, "outer"));
+    assertEq(p.trace, ["at inner (line 1)", "at outer (line 2)"]);
+    assertEq(told(p.frames), "inner t.lyrs:1;outer t.lyrs:2;");
+    assertEq(p.omitted, 0);
+    let e = errorOf(ran(inst, "throwing"));
+    assertEq(e.trace, ["at throwing (line 4)"]);
+    assertEq(told(e.frames), "throwing t.lyrs:4;");
+}
+
+@Test
+fn aLongTraceKeepsItsTwoEnds(): void {
+    let inst = ready(
+        vmOf(),
+        "fn down(n: int): int {\n    if (n == 0) {\n        return [1][3]\n    }\n    return down(n - 1)\n}\nfn thrown(n: int): int {\n    if (n == 0) {\n        throw Exception(\"x\")\n    }\n    return thrown(n - 1)\n}\npub fn panics(n: int): int = down(n)\npub fn throwsAt(n: int): int = thrown(n)\nfn spin(n: int): int {\n    if (n == 0) {\n        while (true) { }\n    }\n    return spin(n - 1)\n}\npub fn halts(n: int): int = spin(n)\n"
+    );
+    // 100 frames are all kept
+    let all = panicOf(ran(inst, "panics", [Value.Int(98)]));
+    assertEq(all.trace.length(), 100);
+    assertEq(all.frames.length(), 100);
+    assertEq(all.omitted, 0);
+    let p = panicOf(ran(inst, "panics", [Value.Int(9998)]));
+    assertEq(p.trace.length(), 101);
+    assertEq(p.trace[0], "at down (line 3)");
+    assertEq(p.trace[49], "at down (line 5)");
+    assertEq(p.trace[50], "… 9900 more frames");
+    assertEq(p.trace[100], "at panics (line 13)");
+    assertEq(p.frames.length(), 100);
+    assertEq(p.frames[99].function, "panics");
+    assertEq(p.omitted, 9900);
+    let one = panicOf(ran(inst, "panics", [Value.Int(99)]));
+    assertEq(one.trace[50], "… 1 more frame");
+    let e = errorOf(ran(inst, "throwsAt", [Value.Int(198)]));
+    assertEq(e.trace.length(), 101);
+    assertEq(e.trace[50], "… 100 more frames");
+    assertEq(e.frames.length(), 100);
+    assertEq(e.omitted, 100);
+    assertEq(inst.haltedFrames().length(), 0);
+    let _ = try! inst.call("halts", [Value.Int(300)], Budget { fuel = 1000 });
+    assertEq(inst.haltedAt().length(), 101);
+    assertEq(inst.haltedAt()[50], "… 202 more frames");
+    assertEq(inst.haltedFrames().length(), 100);
+    assertEq(inst.haltedFrames()[99].function, "halts");
+    let _ = try! inst.abort();
+}
+
+fn intOf(v: Value): int {
+    return match (v) {
+        .Int(n) => n,
+        _ => -1,
+    };
+}
+
+// a VM whose `host.game.entity` panics for an index past three, and `host.game.each` calls its
+// callback and then does the same
+fn gameVm(): Vm {
+    let vm = vmOf();
+    try! vm.host(
+        "game",
+        "fn entity(i: int): int\nfn each(f: fn(int) -> int, i: int): int\nfn same(i: int): int\n"
+    );
+    try! vm.implement("game", "entity", (_, args) => {
+        let xs = [10, 11, 12];
+        match (args[0]) {
+            .Int(i) => Value.Int(xs[i]),
+            _ => Value.Int(0),
+        }
+    });
+    try! vm.implement("game", "each", (caller, args) => {
+        var got = 0;
+        match (args[0]) {
+            .Callback(cb) => {
+                got = match (try! caller.invoke(cb, [args[1]])) {
+                    .Ok(v) => intOf(v),
+                    .Panic(p) => if (p.code == "LYS-RT0902") -2 else -1,
+                    _ => -1,
+                };
+            }
+            _ => { }
+        }
+        let xs = [0, 1, 2];
+        match (args[1]) {
+            .Int(i) => {
+                if (got == -2) Value.Int(-2) else Value.Int(got + xs[i])
+            }
+            _ => Value.Int(0),
+        }
+    });
+    try! vm.implement("game", "same", (_, args) => args[0]);
+    return vm;
+}
+
+let gameScript: string = "import host.game { each, entity, same }\nvar seen = 0\nfn look(i: int): int = entity(i)\npub fn at(i: int): int = look(i)\npub fn count(): int = seen\npub fn walk(i: int): int = each((n: int) => same(n), i)\npub fn nested(): int = each((n: int) => entity(n + 7), 1)\npub fn spawned(i: int): int {\n    let t = spawn { look(i) }\n    seen += 1\n    return t.await()\n}\n";
+
+@Test
+fn aPanicInAFunctionOfTheHostsIsThePanicOfTheScript(): void {
+    let inst = ready(gameVm(), gameScript);
+    let p = panicOf(ran(inst, "at", [Value.Int(3)]));
+    assertEq(p.code, "LYS-RT0902");
+    assertTrue(
+        p.message.startsWith("the host's function 'game.entity' panicked: LYR-RT0"),
+        p.message
+    );
+    assertTrue(p.message.contains("index 3 out of bounds"), p.message);
+    assertEq(p.frames[p.frames.length() - 1].function, "at");
+    assertEq(p.frames[p.frames.length() - 2].function, "look");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+    assertTrue(isInt(ran(inst, "at", [Value.Int(1)]), 11));
+}
+
+@Test
+fn aHostPanicInASpawnedTaskEndsItAsAnyPanic(): void {
+    let inst = ready(gameVm(), gameScript);
+    let p = panicOf(ran(inst, "spawned", [Value.Int(5)]));
+    assertEq(p.code, "LYS-RT0902");
+    assertTrue(inst.phase() == InstancePhase.Ready);
+    assertTrue(isInt(ran(inst, "count"), 1));
+    assertTrue(isInt(ran(inst, "spawned", [Value.Int(0)]), 10));
+}
+
+@Test
+fn theMarkOfAFunctionOfTheHostsSurvivesItsCallback(): void {
+    let inst = ready(gameVm(), gameScript);
+    // the callback calls a function of the host's that returns, then the outer one panics
+    let p = panicOf(ran(inst, "walk", [Value.Int(4)]));
+    assertEq(p.code, "LYS-RT0902");
+    assertTrue(p.message.startsWith("the host's function 'game.each' panicked: "), p.message);
+    assertTrue(isInt(ran(inst, "walk", [Value.Int(1)]), 2));
+    // a panic of the host's inside the callback is the callback's end, which the host reads
+    assertTrue(isInt(ran(inst, "nested"), -2));
+    assertTrue(inst.phase() == InstancePhase.Ready);
+}
+
+@Test
+fn aPanicOfTheOutputIsThePanicOfTheScript(): void {
+    let vm = gameVm();
+    let inst = try! vm.load(
+        "t.lyrs",
+        "import host.game { same }\npub fn say(): int {\n    let n = same(1)\n    println(\"x\")\n    return n\n}\npub fn quiet(): int = same(2)\n",
+        output: (_: OutputStream, bytes: uint8[]) => {
+            let _ = bytes[9];
+        }
+    );
+    try! inst.init(Budget { });
+    let p = panicOf(ran(inst, "say"));
+    assertEq(p.code, "LYS-RT0902");
+    assertTrue(p.message.startsWith("the host's output panicked: "), p.message);
+    assertEq(p.trace, ["at say (line 4)"]);
+    assertTrue(inst.phase() == InstancePhase.Ready);
+    assertTrue(isInt(ran(inst, "quiet"), 2));
+}

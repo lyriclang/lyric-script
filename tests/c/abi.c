@@ -651,6 +651,15 @@ static void givingUp(void) {
     check(n >= 1, "a frame");
     ok(lyrs_value_item(halted, 0, &line), 0, "the innermost frame");
     check(strstr(text(line), "spin") != NULL, "it names the function");
+    int64_t frames = 0, frame = 0, part = 0;
+    ok(lyrs_instance_halted_frames(inst, &frames), 0, "halted frames");
+    ok(lyrs_value_item(frames, 0, &frame), 0, "the innermost frame as a value");
+    ok(lyrs_value_item(frame, 0, &part), 0, "its function");
+    check(strcmp(text(part), "spin") == 0, "spin");
+    ok(lyrs_value_item(frame, 1, &part), 0, "its file");
+    check(strcmp(text(part), "spin.lyrs") == 0, "the name it was loaded under");
+    ok(lyrs_value_item(frame, 2, &part), 0, "its line");
+    check(intOf(part) > 0, "a line");
 
     ok(lyrs_instance_cancel(inst, unlimited, &r), 0, "cancel");
     check(kindOf(r) == 0, "given up");
@@ -1018,6 +1027,12 @@ static void topLevel(void) {
     ok(lyrs_vm_load(vm, "half.lyrs", "let a = [1]\nlet b = a[3]\npub fn f(): int = 1\n", 0, &inst), 0, "load");
     ok(lyrs_instance_init(inst, unlimited, &r), 0, "init");
     check(kindOf(r) == 2 && phaseOf(inst) == 1, "a panic at the top level");
+    int64_t frames = 0, omitted = -1, n = 0;
+    ok(lyrs_result_frames(r, &frames), 0, "a panic's frames");
+    ok(lyrs_value_length(frames, &n), 0, "a list");
+    check(n == 1, "the top level's");
+    ok(lyrs_result_omitted(r, &omitted), 0, "omitted");
+    check(omitted == 0, "none left out");
     refused(lyrs_instance_call(inst, "f", NULL, 0, unlimited, &r),
             "a call on an instance whose top level did not run to its end", "no call");
     refused(lyrs_instance_start(inst, "f", NULL, 0, unlimited, &done),

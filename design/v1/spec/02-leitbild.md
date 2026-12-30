@@ -167,7 +167,7 @@ die VM kopiert nie.
 **Ein Feld eines Structs schreiben (T7).** `p.f = v`, `p.f += 1` und `p.f++` sind eine Schreibweise für
 `p = p with { f = v }`, wo sich `p` zuweisen lässt — auch über mehrere Stufen, `a[i].pos.x = 1`. Geschrieben
 wird der Ort, der den Wert hält; der Wert selbst ändert sich weiterhin nie, und jeder andere Name für ihn
-behält ihn. Wo `p` ein `let`, ein Parameter oder ein Zwischenergebnis ist, bleibt die Zuweisung abgelehnt.
+behält ihn. `=` liest `p` erst nach dem Wert, damit nicht verloren geht, was der Wert selbst an `p` ändert. Wo `p` ein `let`, ein Parameter oder ein Zwischenergebnis ist, bleibt die Zuweisung abgelehnt.
 
 **Was bleibt (T8, T9, G).** Nominale Interfaces, keine Vererbung und volle Generics halten die
 Familie und tragen die Standardbibliothek in Script (00 Z6). Einfach wird Script durch Inferenz,

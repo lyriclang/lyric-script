@@ -15952,7 +15952,7 @@ class Checker {
         let place = match (target) {
             .Name(_, _) => target,
             .Member(obj, field, false, memberAt) => {
-                let spot = this.spot(obj.value, held);
+                let spot = this.spot(obj.value, held, null);
                 if (spot == null) {
                     return TExpr.Unknown;
                 }
@@ -17035,8 +17035,10 @@ class Checker {
         var place = Place.Local(0);
         var t = Ty.Unknown;
         var current = TExpr.Unknown;
-        // what a struct on the way to a field is held by, evaluated before the value
+        // what a struct on the way to a field is held by, evaluated before the value; and the
+        // structs themselves, which `=` reads after it: what the value changed in them stays
         let held = List<TStmt>.new();
+        let late = List<TStmt>.new();
         match (target) {
             .Name(name, nameAt) => {
                 let local = this.lookupLocal(name);
@@ -17134,7 +17136,7 @@ class Checker {
                     }
                     _ => { }
                 }
-                let spot = this.spot(object.value, held);
+                let spot = this.spot(object.value, held, if (op == null) late else null);
                 if (spot == null) {
                     return TExpr.Unknown;
                 }
@@ -17159,8 +17161,28 @@ class Checker {
                 if (info.kind == .Struct) {
                     // a struct never changes: `p.f = v` is `p = p with { f = v }`
                     let refused = this.unwritable(spot, target, memberAt);
-                    let (inner, field) = this.openField(o, index, held, at);
                     let ft = info.fields[index].ty;
+                    if (op == null) {
+                        let v = this.coerce(this.expr(value, ft), ft, spanOf(value));
+                        if (refused || typeOf(v) == .Unknown) {
+                            return TExpr.Unknown;
+                        }
+                        let kept = this.hidden(ft, at);
+                        held.push(TStmt.SetLocal(kept, v, at.line));
+                        held.pushAll(late.toArray());
+                        let whole = this.hidden(typeOf(o), at);
+                        held.push(TStmt.SetLocal(whole, o, at.line));
+                        let put = Put.Rebuild(Box<Spot> { value = spot }, index, whole);
+                        let now = TExpr.Local(kept, ft);
+                        this.writeBack(
+                            Spot { read = o, ty = typeOf(o), put = put },
+                            now,
+                            held,
+                            memberAt
+                        );
+                        return TExpr.Block(held.toArray(), boxE(now), ft);
+                    }
+                    let (inner, field) = this.openField(o, index, held, at);
                     let now = TExpr.Local(field, ft);
                     let done = this.finishAssign(Place.Local(field), now, ft, op, value, at);
                     if (refused || typeOf(done) == .Unknown) {
@@ -17279,10 +17301,12 @@ class Checker {
 
     /// The value of `x`, the object a field is written in. Where it is a struct, or a part of
     /// `x` is one, the parts of the place are held in `held`, each evaluated once, and `put` says
-    /// how a new struct is stored back; `null` after a report.
-    mut fn spot(x: Expr, held: List<TStmt>): ?Spot {
+    /// how a new struct is stored back; `null` after a report. A struct on the way is held in
+    /// `late`, where one is given: it is read when it is built anew. What a later part of the
+    /// place is found by is held at once.
+    mut fn spot(x: Expr, held: List<TStmt>, late: ?List<TStmt>): ?Spot {
         match (x) {
-            .Name(name, _) => {
+            .Name(name, at) => {
                 let read = this.expr(x, null);
                 if (typeOf(read) == .Unknown) {
                     return null;
@@ -17302,6 +17326,12 @@ class Checker {
                     ty = this.globals[g].ty;
                     put = if (this.globals[g].isVar) Put.Store(Place.Global(g))
                         else Put.Bound(name);
+                }
+                if (late != null && ty != typeOf(read)) {
+                    // narrowed: the value may write the binding, so it is read before it
+                    let h = this.hidden(typeOf(read), at);
+                    held.push(TStmt.SetLocal(h, read, at.line));
+                    return Spot { read = TExpr.Local(h, typeOf(read)), ty = ty, put = put };
                 }
                 return Spot { read = read, ty = ty, put = put };
             }
@@ -17336,7 +17366,7 @@ class Checker {
                     }
                     _ => { }
                 }
-                let base = this.spot(object.value, held);
+                let base = this.spot(object.value, held, late);
                 if (base == null) {
                     return null;
                 }
@@ -17362,6 +17392,7 @@ class Checker {
                         _ => { }
                     }
                     let h = this.hidden(typeOf(base.read), memberAt);
+                    holdNow(held, late);
                     held.push(TStmt.SetLocal(h, base.read, memberAt.line));
                     let name = Box<Expr> { value = Expr.Name(this.ctx.localNames[h], memberAt) };
                     let read = this.expr(Expr.Member(name, field, false, memberAt), null);
@@ -17380,11 +17411,13 @@ class Checker {
                 let ft = info.fields[k].ty;
                 if (this.structOf(ft) < 0) {
                     // nothing is written into what is no struct
+                    holdNow(held, late);
                     let read = TExpr.Field(boxE(base.read), k, ft);
                     return Spot { read = read, ty = ft, put = Put.Value };
                 }
                 let h = this.hidden(typeOf(base.read), memberAt);
-                held.push(TStmt.SetLocal(h, base.read, memberAt.line));
+                let into = if (info.kind == .Struct) late ?? held else held;
+                into.push(TStmt.SetLocal(h, base.read, memberAt.line));
                 let holder = TExpr.Local(h, typeOf(base.read));
                 let put = if (info.kind == .Struct) Put.Rebuild(Box<Spot> { value = base }, k, h)
                     else if (info.fields[k].isVar) Put.Store(Place.Field(boxE(holder), k))
@@ -20473,7 +20506,7 @@ class Checker {
             },
             .Unknown => v,
             // a list of a type parameter: the loop where it stands, each copy its own (S7c4a)
-            .List(_) => if (hasParam(t)) this.listDebugInline(v, t, at)
+            .List(_) => if (this.anyParamIn(t)) this.listDebugInline(v, t, at)
                 else TExpr.Call(this.listDebugFnOf(t, at), [v], Ty.Str),
             // a `null` no place has typed, `[null]` (S7e4d: a clock to S7e, past)
             .NullLit => TExpr.Str("null"),
@@ -26789,6 +26822,14 @@ enum Put {
     NotIndexSet(Ty, Span),
     Tuple,
     Value,
+}
+
+/// Moves what is held `late` into `held`.
+fn holdNow(held: List<TStmt>, late: ?List<TStmt>): void {
+    if (late != null) {
+        held.pushAll(late.toArray());
+        late.clear();
+    }
 }
 
 /// The names of the members `target` goes through, `pos.x` of `p.pos.x`.

@@ -1,0 +1,125 @@
+// A field of a struct written: `p.f = v` is `p = p with { f = v }` where `p` can be assigned, its
+// parts evaluated once; checked and run in the VM.
+import std.test { assertEq };
+import lyric_script.compiler.checker { checkModule };
+import lyric_script.compiler.codegen { generate };
+import lyric_script.compiler.parser { parse };
+import lyric_script.vm.interp { run };
+import lyric_script.vm.module { Module, check };
+import std.collections { List };
+
+fn compiled(source: string): Module {
+    let parsed = parse(source);
+    for (e in parsed.errors) {
+        assertEq(e.message, "", "the source parses");
+    }
+    let checked = checkModule(parsed.module);
+    for (e in checked.errors) {
+        assertEq(e.message, "", "the source checks");
+    }
+    let module = generate(checked.program, "test");
+    for (fault in check(module)) {
+        assertEq(fault.message, "", "the module is sound");
+    }
+    return module;
+}
+
+fn value(source: string, entry: string): int {
+    return match (run(compiled(source), entry, [], -1)) {
+        .Scalar(bits) => bits as int,
+        _ => -999,
+    };
+}
+
+fn errs(source: string): string[] {
+    let parsed = parse(source);
+    let out = List<string>.new();
+    for (e in parsed.errors) {
+        out.push(e.code);
+    }
+    for (e in checkModule(parsed.module).errors) {
+        out.push(e.code);
+    }
+    return out.toArray();
+}
+
+let types = "struct V {\n    x: int\n    y: int\n}\nstruct P {\n    pos: V\n    hp: int\n    tag: ?int = null\n}\nclass C {\n    var p: P = P { pos = V { x = 0, y = 0 }, hp = 0 }\n}\nclass Log {\n    var n: int = 0\n}\nfn step(log: Log, d: int): int {\n    log.n = log.n * 10 + d\n    return d\n}\nfn start(): P = P { pos = V { x = 1, y = 2 }, hp = 3 }\nfn one(): C[] = [C {}]\n";
+
+@Test
+fn aVarIsWrittenAndAnotherNameKeepsTheOldValue(): void {
+    let e = "fn e(): int {\n    var p = start()\n    let q = p\n    p.pos.x += 3\n    p.hp++\n    ++p.hp\n    p.hp--\n    p.pos.y = 7\n    return p.pos.x * 100000 + p.pos.y * 10000 + p.hp * 1000 + q.pos.x * 100 + q.pos.y * 10 + q.hp\n}";
+    assertEq(value(types + e, "e"), 474123);
+}
+
+@Test
+fn aStepAndAnAssignmentGiveWhatTheyGiveOfAVariable(): void {
+    let e = "fn e(): int {\n    var p = start()\n    let old = p.hp++\n    let new = ++p.hp\n    let set = p.hp = 8\n    return old * 100 + new * 10 + set\n}";
+    assertEq(value(types + e, "e"), 358);
+}
+
+@Test
+fn aCoalescingAssignmentWritesWhereNothingIs(): void {
+    let e = "fn e(): int {\n    let log = Log {}\n    var p = start()\n    p.tag ??= step(log, 4)\n    p.tag ??= step(log, 5)\n    return log.n * 10 + (p.tag ?? 0)\n}";
+    assertEq(value(types + e, "e"), 44);
+}
+
+@Test
+fn fieldsOfObjectsAndElementsOfListsAreWrittenThrough(): void {
+    let e = "fn e(): int {\n    let c = C {}\n    c.p.pos.x = 2\n    c.p.hp += 3\n    let a = [start()]\n    a[0].pos.y += 5\n    a[^1].hp *= 2\n    let deep = [[start()]]\n    deep[0][0].pos.x = 9\n    return c.p.pos.x * 10000 + c.p.hp * 1000 + a[0].pos.y * 100 + a[0].hp * 10 + deep[0][0].pos.x\n}";
+    assertEq(value(types + e, "e"), 23769);
+}
+
+@Test
+fn thePartsOfThePlaceAreEvaluatedOnceAndBeforeTheValue(): void {
+    // the digits are the order: the list, the index, the value
+    let e = "fn list(log: Log, a: P[]): P[] {\n    step(log, 1)\n    return a\n}\nfn e(): int {\n    let log = Log {}\n    let a = [start()]\n    list(log, a)[step(log, 2) - 2].pos.x += step(log, 3)\n    list(log, a)[step(log, 2) - 2].hp++\n    return log.n * 100 + a[0].pos.x * 10 + a[0].hp\n}";
+    assertEq(value(types + e, "e"), 1231244);
+}
+
+@Test
+fn whatTheValueWritesInTheSameStructStays(): void {
+    // `=` reads the struct after the value, every struct on the way; `op=` reads it before
+    let e = "fn e(): int {\n    var p = start()\n    let hurt = (n: int): int => {\n        p.hp = n\n        p.pos.y = n\n        return 9\n    }\n    p.pos.x = hurt(5)\n    let c = [C {}]\n    let far = (n: int): int => {\n        c[0].p.hp = n\n        c[0].p.pos.y = n\n        return 8\n    }\n    c[0].p.pos.x = far(6)\n    return p.pos.x * 100000 + p.pos.y * 10000 + p.hp * 1000 + c[0].p.pos.x * 100 + c[0].p.pos.y * 10 + c[0].p.hp\n}";
+    assertEq(value(types + e, "e"), 955866);
+    let gone = "fn e(): int {\n    var p: ?P = start()\n    if (p != null) {\n        p.hp = if (one().length() == 1) {\n            p = null\n            7\n        } else 8\n    }\n    return p?.hp ?? 0\n}";
+    assertEq(value(types + gone, "e"), 7);
+}
+
+@Test
+fn aTypeWithAnIndexOfItsOwnIsWrittenThroughItsSetter(): void {
+    let e = "struct Cells :: IndexSet<int> {\n    type Output = V\n    items: V[]\n    log: Log\n    fn index(i: int): V {\n        step(this.log, 1)\n        return this.items[i]\n    }\n    fn setIndex(i: int, v: V): void {\n        step(this.log, 2)\n        this.items[i] = v\n    }\n}\nfn e(): int {\n    let log = Log {}\n    let cells = Cells { items = [V { x = 1, y = 0 }], log = log }\n    cells[step(log, 3) - 3].x += step(log, 4)\n    return log.n * 100 + cells.items[0].x\n}";
+    assertEq(value(types + e, "e"), 314205);
+}
+
+@Test
+fn aNarrowedAndACapturedVarAreWritten(): void {
+    let e = "fn narrowed(): int {\n    var p: ?P = start()\n    if (p != null) {\n        p.hp = 4\n        p.hp += 1\n        return p.hp\n    }\n    return 0\n}\nfn e(): int {\n    var c = start()\n    let bump = (): int => {\n        c.hp += 1\n        return c.hp\n    }\n    let r = bump()\n    return narrowed() * 1000 + r * 100 + c.hp * 10\n}";
+    assertEq(value(types + e, "e"), 5440);
+}
+
+@Test
+fn aFieldOfAGenericStructIsWrittenInACopySharedByItsTypes(): void {
+    let e = "struct Box<T> {\n    v: T\n    n: int\n}\nfn put<T>(b: Box<T>, v: T): Box<T> {\n    var c = b\n    c.v = v\n    c.n += 1\n    return c\n}\nfn e(): int {\n    let a = put(Box { v = 1, n = 0 }, 2)\n    let s = put(Box { v = \"a\", n = 0 }, \"zz\")\n    return a.v * 100 + s.v.length() * 10 + a.n + s.n\n}";
+    assertEq(value(types + e, "e"), 222);
+}
+
+@Test
+fn whatHoldsNoStructThatCanBeStoredIsRefused(): void {
+    let p = types + "let p = start()\n";
+    assertEq(errs(p + "p.hp = 1"), ["LYS-SEM0019"]);
+    assertEq(errs(p + "p.pos.x += 1"), ["LYS-SEM0019"]);
+    assertEq(errs(p + "p.hp++"), ["LYS-SEM0019"]);
+    assertEq(errs(types + "fn f(q: P): void {\n    q.hp = 1\n}"), ["LYS-SEM0019"]);
+    assertEq(errs(types + "for (q in [start()]) {\n    q.hp = 1\n}"), ["LYS-SEM0019"]);
+    assertEq(errs(types + "let f: fn(P) -> void = (q) => {\n    q.hp = 1\n}"), ["LYS-SEM0019"]);
+    assertEq(errs(types + "start().hp = 1"), ["LYS-SEM0019"]);
+    assertEq(errs(types + "class K {\n    p: P = start()\n}\nK {}.p.hp = 1"), ["LYS-SEM0019"]);
+    assertEq(errs(types + "var t = (start(), 1)\nt.0.hp = 1"), ["LYS-SEM0019"]);
+    assertEq(
+        errs(types + "struct S {\n    n: int\n    fn f(): void {\n        this.n = 1\n    }\n}"),
+        ["LYS-SEM0019"]
+    );
+    assertEq(errs(types + "var p = start()\np.pos.z = 1"), ["LYS-SEM0012"]);
+    assertEq(errs(types + "var p = start()\np.pos.x = \"a\""), ["LYS-SEM0001"]);
+    assertEq(errs(types + "fn f(): void {\n    var p: P\n    p.hp = 1\n}"), ["LYS-SEM0018"]);
+}

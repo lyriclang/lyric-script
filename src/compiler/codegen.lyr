@@ -78,8 +78,31 @@ import lyric_script.vm.op { Instr, Op };
 /// The name of the function that runs a script's top-level code (07 Top).
 let scriptEntry: string = "<script>";
 
-/// Generates the module of a checked program without errors.
+/// How many instructions, constants or registers an instruction can name: its operands have 16
+/// bits.
+let numbered: int = 65536;
+
+/// Where a function outgrew its instructions, whose numbers have 16 bits: a jump, a constant or
+/// a register past the 65536th. Its module does not run.
+struct Outgrown {
+    file: string,
+    line: int,
+}
+
+/// A program's module, and where it outgrew the instructions, if it did.
+struct Generated {
+    module: Module,
+    outgrown: ?Outgrown,
+}
+
+/// The module of a checked program that has no errors and outgrows no function.
 fn generate(p: Program, name: string): Module {
+    return generated(p, name).module;
+}
+
+/// Generates the module of a checked program without errors.
+fn generated(p: Program, name: string): Generated {
+    var outgrown: ?Outgrown = null;
     let layout = Placement.of(p);
     let functions = List<Function>.new();
     // the functions of the host's modules, numbered in their order (S8f2)
@@ -121,6 +144,11 @@ fn generate(p: Program, name: string): Module {
             );
         }
         functions.push(g.generate());
+        if (g.outgrown >= 0 && outgrown == null) {
+            // the top level's code is every module's, each its part
+            let file = if (k == p.main) g.outgrownFile else f.file;
+            outgrown = Outgrown { file = file, line = g.outgrown };
+        }
         k += 1;
     }
     // S10d d2: what `std.reflect` reads, on the descriptors — making some more
@@ -150,7 +178,7 @@ fn generate(p: Program, name: string): Module {
     if (let t = tables) {
         info = debugInfo(p, layout, t);
     }
-    return Module {
+    let module = Module {
         debug = info,
         name = name,
         functions = functions.toArray(),
@@ -170,6 +198,11 @@ fn generate(p: Program, name: string): Module {
         shapes = shapesOf(p, layout),
         migrates = migratesOf(p),
     };
+    // a call and `new` name their function and type by such a number too
+    if (outgrown == null && (functions.length() > numbered || all.length() > numbered)) {
+        outgrown = Outgrown { file = "", line = 1 };
+    }
+    return Generated { module = module, outgrown = outgrown };
 }
 
 /// S12a: the debug section: the types of the state table, the fields of every object a type of the
@@ -1524,6 +1557,12 @@ class FnGen {
     parts: List<FilePart> = List<FilePart>.new(),
     constants: List<uint64>,
     strings: List<string>,
+    // the line where the function outgrew its instructions, -1 while it has not
+    var outgrown: int = -1,
+    var outgrownFile: string = "",
+    // where each is in its pool: a long literal has one of each element
+    constantAt: Map<uint64, int>,
+    stringAt: Map<string, int>,
     localLoc: List<Loc>,
     loops: List<LoopGen>,
     // the regions whose errors the function handles, innermost first (S4a)
@@ -1557,6 +1596,8 @@ class FnGen {
             lines = List<int>.new(),
             constants = List<uint64>.new(),
             strings = List<string>.new(),
+            constantAt = Map<uint64, int>.new(),
+            stringAt = Map<string, int>.new(),
             localLoc = List<Loc>.new(),
             loops = List<LoopGen>.new(),
             handlers = List<Handler>.new(),
@@ -1793,9 +1834,22 @@ class FnGen {
     // --- instructions and registers --------------------------------------------------------------
 
     mut fn emit(op: Op, a: int, b: int, c: int): int {
+        if (a >= numbered || b >= numbered || c >= numbered) {
+            this.outgrow();
+        }
         this.code.push(Instr { op = op, a = a as uint16, b = b as uint16, c = c as uint16 });
         this.lines.push(this.line);
         return this.code.length() - 1;
+    }
+
+    /// Notes that an instruction here cannot name what it needs.
+    mut fn outgrow(): void {
+        if (this.outgrown < 0) {
+            this.outgrown = this.line;
+            if (this.parts.length() > 0) {
+                this.outgrownFile = this.parts[this.parts.length() - 1].file;
+            }
+        }
     }
 
     mut fn here(): int {
@@ -1849,6 +1903,9 @@ class FnGen {
     /// `jump.lt.i`.
     mut fn patch(at: int, target: int): void {
         let old = this.code[at];
+        if (target >= numbered) {
+            this.outgrow();
+        }
         let t = target as uint16;
         this.code[at] = match (old.op) {
             .Jump => Instr { op = old.op, a = t, b = old.b, c = old.c },
@@ -1934,25 +1991,19 @@ class FnGen {
     }
 
     mut fn constant(bits: uint64): int {
-        var k = 0;
-        while (k < this.constants.length()) {
-            if (this.constants[k] == bits) {
-                return k;
-            }
-            k += 1;
+        if (let k = this.constantAt.get(bits)) {
+            return k;
         }
+        this.constantAt.insert(bits, this.constants.length());
         this.constants.push(bits);
         return this.constants.length() - 1;
     }
 
     mut fn stringConst(text: string): int {
-        var k = 0;
-        while (k < this.strings.length()) {
-            if (this.strings[k] == text) {
-                return k;
-            }
-            k += 1;
+        if (let k = this.stringAt.get(text)) {
+            return k;
         }
+        this.stringAt.insert(text, this.strings.length());
         this.strings.push(text);
         return this.strings.length() - 1;
     }

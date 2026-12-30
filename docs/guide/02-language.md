@@ -191,8 +191,7 @@ Ada is 36
 
 ## Structs
 
-A `struct` is a value that never changes: its fields are not assigned, and `with` makes a copy with other
-values. It compares field by field.
+A `struct` is a value that never changes: `with` makes a copy with other values. It compares field by field.
 
 ```lyrs
 struct Point {
@@ -213,6 +212,38 @@ Point { x = 1, y = 2 }
 29
 true
 ```
+
+A field of a struct is written where the struct itself can be assigned — a `var`, a `var` field of an object, an
+element of a list —: `p.x = 3` is short for `p = p with { x = 3 }`, and `+=`, `??=`, `++` and longer paths work
+the same way. What holds the old value keeps it.
+
+```lyrs
+struct Point {
+    x: int
+    y: int
+}
+struct Player {
+    pos: Point
+}
+
+var p = Player { pos = Point { x = 1, y = 2 } }
+let before = p
+p.pos.x += 10
+println(p.pos)
+println(before.pos)
+
+let all = [p]
+all[0].pos.y++
+println(all[0].pos)
+```
+
+```output
+Point { x = 11, y = 2 }
+Point { x = 1, y = 2 }
+Point { x = 11, y = 3 }
+```
+
+A `let`, a parameter and the binding of a `for` cannot be assigned, so their fields are not written.
 
 ## Classes
 
@@ -237,6 +268,26 @@ println(same)
 10
 Account { balance = 10 }
 ```
+
+Every value prints, an object with its fields. One that reaches itself is written once: further in it is
+`Node { … }`, and a list or a map that holds itself is `[…]` or `{…}`.
+
+```lyrs
+class Node {
+    var next: ?Node = null
+}
+
+let node = Node { }
+node.next = node
+println(node)
+```
+
+```output
+Node { next = Node { … } }
+```
+
+An iterator of the standard library prints as `SplitIter { … }`, with nothing of where it is: `toList()` gives
+what it walks.
 
 ## Enums
 
@@ -331,7 +382,7 @@ Lyric-Script is written in Lyric 5 and reads much like it. The differences, each
 | A line end ends a statement; `;` is allowed | [1](https://github.com/lyriclang/lyric-spec/blob/script/spec/01-lexical.md) |
 | A module holds statements; an entry script runs them. `main`, if there is one, runs after them and its parameters are the command line | [4](https://github.com/lyriclang/lyric-spec/blob/script/spec/04-modules.md), [14](https://github.com/lyriclang/lyric-spec/blob/script/spec/14-cli.md) |
 | One integer type, `int`, and one float type, `float`; no width types | [3](https://github.com/lyriclang/lyric-spec/blob/script/spec/03-types.md) |
-| A struct's fields are never written; a class is the mutable reference, and its methods need no `mut fn` | [3](https://github.com/lyriclang/lyric-spec/blob/script/spec/03-types.md) |
+| A struct is a value: a field written through a `var` stores a changed copy, and there is no `var` field or `mut fn`; a class is the mutable reference, and its methods need no `mut fn` | [3](https://github.com/lyriclang/lyric-spec/blob/script/spec/03-types.md) |
 | `T[]` is the one sequence type and grows; `List<T>` names it too | [3](https://github.com/lyriclang/lyric-spec/blob/script/spec/03-types.md) |
 | `var x = null` takes its type from the first use that gives one | [3](https://github.com/lyriclang/lyric-spec/blob/script/spec/03-types.md) |
 | Every value prints, and structs, enums, tuples and lists compare part by part without a conformance | [5](https://github.com/lyriclang/lyric-spec/blob/script/spec/05-interfaces.md) |

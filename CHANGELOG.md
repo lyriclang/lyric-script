@@ -16,6 +16,14 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - Statements run from top to bottom; `fn main`, where there is one, runs after them. A statement ends at the
   end of its line.
 - `int` and `float`, `bool`, `char`, `string`; lists, maps, sets, deques, heaps, tuples, `Bytes` and `BigInt`.
+- A field of a struct is written where the struct can be assigned: `p.pos.x += 1.0` is short for
+  `p = p with { pos.x = p.pos.x + 1.0 }`, through a `var`, a `var` field of an object or an element of a list;
+  the struct itself still never changes.
+- An object, list, map or set that reaches itself prints: where it is being written further out it is
+  `N { … }`, `[…]` or `{…}`, instead of a stack overflow.
+- A literal of many elements — a list, a map, numbers or strings — compiles in time proportional to its length; a
+  function too long for its instructions, some 20000 elements beside a loop, is refused (`LYS-SEM0943`).
+- An iterator of the standard library prints its name alone, `SplitIter { … }`, not its state.
 - Structs (values), classes (references), enums with values, interfaces with defaults, `extend`, generics,
   optionals, patterns in `match` and `let`, ranges, lambdas and trailing blocks, type aliases.
 - Errors are values that are thrown; what a function throws is inferred, and `try`, `catch`, `defer` and

@@ -188,10 +188,12 @@ println(shown(try! inst.call("verify", [Value.Object(endless)], Budget { })));
 ```
 
 A panic and an error carry their frames twice: `trace`, the lines of a report, and `frames`, each a function, a
-file and a line, the innermost first. The entry's file is the name the script was loaded under. Of more than 100
+file and a line, the innermost first. The entry's file is the name the script was loaded under; a file
+of the standard library begins with `std/`, and no module of a script's or a package's does. Of more than 100
 frames both keep the 50 innermost and the 50 outermost, and `omitted` says how many are left out.
 `Instance.haltedFrames()` gives the frames of a halted call. In C they are `lyrs_result_frames`,
-`lyrs_result_omitted` and `lyrs_instance_halted_frames`: a list whose frames are lists of function, file and line.
+`lyrs_result_omitted` and `lyrs_instance_halted_frames`: a list whose frames are lists of function, file and line;
+a later version may add parts after these three.
 
 A host's own function can fail in two ways. An error it declares in `throws` is thrown in the script, which can
 catch it. Anything else is a panic of the script. A function that panics itself, in Lyric 5, is a panic of the

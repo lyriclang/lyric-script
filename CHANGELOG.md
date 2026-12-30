@@ -22,6 +22,7 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - An object, list, map or set that reaches itself prints: where it is being written further out it is
   `N { … }`, `[…]` or `{…}`, instead of a stack overflow.
 - A literal of many elements — a list, a map, numbers or strings — compiles in time proportional to its length.
+- An iterator of the standard library prints its name alone, `SplitIter { … }`, not its state.
 - Structs (values), classes (references), enums with values, interfaces with defaults, `extend`, generics,
   optionals, patterns in `match` and `let`, ranges, lambdas and trailing blocks, type aliases.
 - Errors are values that are thrown; what a function throws is inferred, and `try`, `catch`, `defer` and

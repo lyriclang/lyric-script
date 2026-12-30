@@ -286,6 +286,9 @@ println(node)
 Node { next = Node { … } }
 ```
 
+An iterator of the standard library prints as `SplitIter { … }`, with nothing of where it is: `toList()` gives
+what it walks.
+
 ## Enums
 
 An `enum` lists the variants a value can be; a variant may hold values. Where the type is expected, `.Red`

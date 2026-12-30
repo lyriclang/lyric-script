@@ -127,7 +127,8 @@ VM.
 ## Load, `init`, call
 
 `load` compiles the source and checks its rights. A script with an error, or one that asks for more than the
-host gives, makes no instance; the host gets the diagnostics. A host gives rights with `allow` or `all`, in C
+host gives, makes no instance; the host gets the diagnostics. The VM keeps
+the last 16 modules it compiled, so that loading a source again costs no compile. A host gives rights with `allow` or `all`, in C
 with `lyrs_options_allow` ([chapter 4](04-rights.md#an-editor-or-a-host)). Then `init` runs the top level, and `call` runs a
 public function by name:
 

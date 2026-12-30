@@ -80,7 +80,8 @@ pub struct HostMisuse :: [Error] {
 }
 
 /// The VM of a host (11 Emb a): the code it compiled is shared by the instances it gives; its
-/// cache directory is the host's to name, `null` for none.
+/// cache directory is the host's to name, `null` for none. It keeps the last 16 modules it compiled
+/// or decoded for loads to come, the one used longest ago going first.
 ///
 /// Its first `load`, `loadTrusted` or `compile` seals it (S8g3): it takes no module and no
 /// implementation after, and threads load from it at the same time. What a host registers, it
@@ -89,8 +90,8 @@ pub class Vm {
     cacheDir: ?string,
     // whether a load sealed it
     sealed: Atomic<bool>,
-    // the modules it compiled or decoded, by their key: its instances share them, since code does
-    // not change (11 Thr; Messpunkt 4) — under a lock, for threads load at once (S8g3)
+    // the last modules it compiled or decoded, by their key: its instances share them, since code
+    // does not change (11 Thr; Messpunkt 4) — under a lock, for threads load at once (S8g3)
     modules: Mutex<ModuleTable>,
     // the modules the host registered, each name after `host.` beside its source, and the
     // implementations it gave (S8f2)
@@ -273,14 +274,14 @@ pub class Vm {
         return try granted(m, m.name, allow, all, this.impls.toArray(), seed, terminal, output);
     }
 
-    // the module of a source: from the cache where it is there, else compiled — and kept where it
-    // had no warning, so that they are found again
+    // the module of a source: from the table or the cache where it is there, else compiled — and kept
+    // where it had no warning, so that they are found again
     fn compiled(name: string, source: string, debug: bool = false): Module throws LoadError {
         let l = loadProgram(name, source, LoadOptions { hosts = this.hostPairs() });
         let key = if (debug) f"{l.cacheText()}\u{0}debug" else l.cacheText();
         if (l.errors.length() == 0) {
             if (let shared = this.known(key)) {
-                return shared;
+                return shared.module;
             }
         }
         let root = this.cacheDir;
@@ -305,50 +306,94 @@ pub class Vm {
     }
 
     // the module kept under `key`, where there is one
-    fn known(key: string): ?Module {
+    fn known(key: string): ?Kept {
         try {
-            return this.modules.lock { &t => t.table[key] };
+            return this.modules.lock { &t => t.find(key) };
         } catch (_: Error) {
             return null;
         }
     }
 
+    // how many modules the table keeps now
+    internal fn keptModules(): int {
+        return try! this.modules.lock { &t => t.table.length() };
+    }
+
     // the module of the bytecode `bytes` kept under `key`, where the same bytes were decoded
     fn knownBytes(key: string, bytes: uint8[]): ?Module {
-        try {
-            return this.modules.lock { &t =>
-                let same = (t.bytes[key] ?? []) == bytes;
-                if (same) t.table[key] else null
-            };
-        } catch (_: Error) {
-            return null;
+        if (let kept = this.known(key)) {
+            if (kept.bytes == bytes) {
+                return kept.module;
+            }
         }
+        return null;
     }
 
     // keeps the module of the bytecode `bytes` under `key`, as `keep` does
     fn keepBytes(key: string, module: Module, bytes: uint8[]): void {
         numberTypes(module);
-        try? this.modules.lock { &t =>
-            t.table[key] = module;
-            t.bytes[key] = bytes;
-        };
+        try? this.modules.lock { &t => t.add(key, Kept { module = module, bytes = bytes }); };
     }
 
     // keeps `module` under `key` for the instances to come, its types numbered first: an instance
     // reads the numbers and writes none (Interning.of)
     fn keep(key: string, module: Module): void {
         numberTypes(module);
-        try? this.modules.lock { &t => t.table[key] = module; };
+        try? this.modules.lock { &t => t.add(key, Kept { module = module }); };
     }
 }
 
 // the modules a VM keeps, by their key (a class around the map: `Mutex<Map<…>>` as a field of a class
 // stops Lyric 5's lowering, lyric#747)
 class ModuleTable {
-    table: Map<string, Module>,
-    // the bytes of the bytecode each module of `loadTrusted` was decoded from
-    bytes: Map<string, uint8[]>,
+    table: Map<string, Kept>,
+    // counts the uses, so that the module used longest ago is the one to go
+    var clock: int = 0,
+
+    // the module kept under `key`, used now
+    mut fn find(key: string): ?Kept {
+        if (let kept = this.table[key]) {
+            this.use(kept);
+            return kept;
+        }
+        return null;
+    }
+
+    // keeps `kept` under `key`; a table that is full drops the module used longest ago, which the
+    // instances of it hold on their own
+    mut fn add(key: string, kept: Kept): void {
+        if (!this.table.containsKey(key) && this.table.length() >= keptAtMost) {
+            var oldest = "";
+            var at = this.clock + 1;
+            for ((k, other) in this.table) {
+                if (other.used < at) {
+                    at = other.used;
+                    oldest = k;
+                }
+            }
+            this.table.remove(oldest);
+        }
+        this.use(kept);
+        this.table[key] = kept;
+    }
+
+    mut fn use(kept: Kept): void {
+        this.clock += 1;
+        var k = kept;
+        k.used = this.clock;
+    }
 }
+
+// a module the table keeps: the bytes of bytecode it was decoded from, and when it was used last
+class Kept {
+    module: Module,
+    bytes: uint8[] = [],
+    var used: int = 0,
+}
+
+// how many modules a VM keeps: a compiled module holds some megabytes of the heap, and a host that
+// reloads all day would keep every version
+let keptAtMost: int = 16;
 
 /// A host's VM; `cacheDir` where compiled scripts are kept, `null` for none.
 pub fn vmOf(cacheDir: ?string = null): Vm {
@@ -358,9 +403,7 @@ pub fn vmOf(cacheDir: ?string = null): Vm {
         hostSources = List<string>.new(),
         impls = List<HostCall>.new(),
         sealed = Atomic<bool>.new(false),
-        modules = Mutex<ModuleTable>.new(
-            ModuleTable { table = Map<string, Module>.new(), bytes = Map<string, uint8[]>.new() }
-        ),
+        modules = Mutex<ModuleTable>.new(ModuleTable { table = Map<string, Kept>.new() }),
     };
 }
 

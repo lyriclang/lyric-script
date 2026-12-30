@@ -15946,18 +15946,37 @@ class Checker {
     /// value after it, the new before it; the step is checked as `+` and `-` are.
     mut fn step(target: Expr, up: bool, prefix: bool, at: Span): TExpr {
         let held = List<TStmt>.new();
+        // a struct's field is stepped in a local, the struct stored back after
+        var back: ?Spot = null;
+        var stepped = -1;
         let place = match (target) {
             .Name(_, _) => target,
             .Member(obj, field, false, memberAt) => {
-                let o = this.expr(obj.value, null);
-                let h = this.hidden(typeOf(o), at);
-                held.push(TStmt.SetLocal(h, o, at.line));
-                Expr.Member(
-                    Box<Expr> { value = Expr.Name(this.ctx.localNames[h], at) },
-                    field,
-                    false,
-                    memberAt
-                )
+                let spot = this.spot(obj.value, held);
+                if (spot == null) {
+                    return TExpr.Unknown;
+                }
+                let o = spot.read;
+                if (this.structOf(typeOf(o)) >= 0) {
+                    let found = this.fieldOf(o, field, memberAt);
+                    if (found == null || this.unwritable(spot, target, memberAt)) {
+                        return TExpr.Unknown;
+                    }
+                    let (inner, local) = this.openField(o, found.1, held, at);
+                    let put = Put.Rebuild(Box<Spot> { value = spot }, found.1, inner);
+                    back = Spot { read = o, ty = typeOf(o), put = put };
+                    stepped = local;
+                    Expr.Name(this.ctx.localNames[local], at)
+                } else {
+                    let h = this.hidden(typeOf(o), at);
+                    held.push(TStmt.SetLocal(h, o, at.line));
+                    Expr.Member(
+                        Box<Expr> { value = Expr.Name(this.ctx.localNames[h], at) },
+                        field,
+                        false,
+                        memberAt
+                    )
+                }
             }
             .Index(x, i, indexAt) => {
                 let xv = this.expr(x.value, null);
@@ -16012,6 +16031,9 @@ class Checker {
         held.push(TStmt.SetLocal(h, old, at.line));
         let op = if (up) BinaryOp.Add else BinaryOp.Sub;
         held.push(TStmt.Expr(this.assign(place, op, Expr.Int(1, at), at), at.line));
+        if (let spot = back) {
+            this.writeBack(spot, TExpr.Local(stepped, t), held, at);
+        }
         let value = if (prefix) TExpr.Binary(boxE(TExpr.Local(h, t)), op, boxE(TExpr.Int(1)), t)
             else TExpr.Local(h, t);
         return TExpr.Block(held.toArray(), boxE(value), t);
@@ -17013,6 +17035,8 @@ class Checker {
         var place = Place.Local(0);
         var t = Ty.Unknown;
         var current = TExpr.Unknown;
+        // what a struct on the way to a field is held by, evaluated before the value
+        let held = List<TStmt>.new();
         match (target) {
             .Name(name, nameAt) => {
                 let local = this.lookupLocal(name);
@@ -17110,7 +17134,11 @@ class Checker {
                     }
                     _ => { }
                 }
-                let o = this.expr(object.value, null);
+                let spot = this.spot(object.value, held);
+                if (spot == null) {
+                    return TExpr.Unknown;
+                }
+                let o = spot.read;
                 match (typeOf(o)) {
                     .Tuple(_) => {
                         this.error(
@@ -17129,12 +17157,26 @@ class Checker {
                 let (owner, index) = found;
                 let info = this.types[owner];
                 if (info.kind == .Struct) {
-                    this.error(
-                        "LYS-SEM0019",
-                        f"a struct's fields are never written: build a new {info.name}",
+                    // a struct never changes: `p.f = v` is `p = p with { f = v }`
+                    let refused = this.unwritable(spot, target, memberAt);
+                    let (inner, field) = this.openField(o, index, held, at);
+                    let ft = info.fields[index].ty;
+                    let now = TExpr.Local(field, ft);
+                    let done = this.finishAssign(Place.Local(field), now, ft, op, value, at);
+                    if (refused || typeOf(done) == .Unknown) {
+                        return TExpr.Unknown;
+                    }
+                    held.push(TStmt.Expr(done, at.line));
+                    let put = Put.Rebuild(Box<Spot> { value = spot }, index, inner);
+                    this.writeBack(
+                        Spot { read = o, ty = typeOf(o), put = put },
+                        now,
+                        held,
                         memberAt
                     );
-                } else if (!info.fields[index].isVar) {
+                    return TExpr.Block(held.toArray(), boxE(now), ft);
+                }
+                if (!info.fields[index].isVar) {
                     this.error(
                         "LYS-SEM0019",
                         f"'{field}' is no var field of {info.name}",
@@ -17182,6 +17224,22 @@ class Checker {
                 return TExpr.Unknown;
             }
         }
+        let done = this.finishAssign(place, current, t, op, value, at);
+        if (held.length() == 0 || typeOf(done) == .Unknown) {
+            return done;
+        }
+        return TExpr.Block(held.toArray(), boxE(done), typeOf(done));
+    }
+
+    /// The assignment to `place`, which holds a `t` and reads as `current`.
+    mut fn finishAssign(
+        place: Place,
+        current: TExpr,
+        t: Ty,
+        op: ?BinaryOp,
+        value: Expr,
+        at: Span
+    ): TExpr {
         if (op == BinaryOp.Coalesce) {
             // `x ??= v`: v, as an optional of x's type, only where x is absent
             match (t) {
@@ -17217,6 +17275,314 @@ class Checker {
         let v = this.coerce(this.expr(value, t), t, spanOf(value));
         this.fixFrom(current, typeOf(v));
         return TExpr.Assign(place, null, boxE(v), t);
+    }
+
+    /// The value of `x`, the object a field is written in. Where it is a struct, or a part of
+    /// `x` is one, the parts of the place are held in `held`, each evaluated once, and `put` says
+    /// how a new struct is stored back; `null` after a report.
+    mut fn spot(x: Expr, held: List<TStmt>): ?Spot {
+        match (x) {
+            .Name(name, _) => {
+                let read = this.expr(x, null);
+                if (typeOf(read) == .Unknown) {
+                    return null;
+                }
+                var ty = typeOf(read);
+                var put = Put.Value;
+                if (let local = this.lookupLocal(name)) {
+                    ty = this.ctx.locals[local];
+                    put = if (this.ctx.localIsVar[local]) Put.Store(Place.Local(local))
+                        else Put.Bound(name);
+                } else if (this.ctx.isLambda && this.ctx.captureIndex.get(name) != null) {
+                    let k = this.ctx.captureIndex.get(name) ?? 0;
+                    let c = this.ctx.captures[k];
+                    ty = c.ty;
+                    put = if (c.isCell) Put.Store(Place.CapturedCell(k)) else Put.Bound(name);
+                } else if (let g = this.globalIndex.get(this.q(name))) {
+                    ty = this.globals[g].ty;
+                    put = if (this.globals[g].isVar) Put.Store(Place.Global(g))
+                        else Put.Bound(name);
+                }
+                return Spot { read = read, ty = ty, put = put };
+            }
+            .This(_) => {
+                let read = this.expr(x, null);
+                if (typeOf(read) == .Unknown) {
+                    return null;
+                }
+                return Spot { read = read, ty = typeOf(read), put = Put.Bound("this") };
+            }
+            .Member(object, field, optional, memberAt) => {
+                if (optional) {
+                    this.error(
+                        "LYS-SEM0019",
+                        "nothing is assigned through '?.': narrow first",
+                        memberAt
+                    );
+                    return null;
+                }
+                // a member of a type's or a module's name is read as it stands
+                match (object.value) {
+                    .Name(n, _) => {
+                        if (!this.nameVisible(this.ctx, n)) {
+                            let read = this.expr(x, null);
+                            if (typeOf(read) == .Unknown) {
+                                return null;
+                            }
+                            let put = if (this.moduleNamed(n) != null) Put.Module(n, field)
+                                else Put.Value;
+                            return Spot { read = read, ty = typeOf(read), put = put };
+                        }
+                    }
+                    _ => { }
+                }
+                let base = this.spot(object.value, held);
+                if (base == null) {
+                    return null;
+                }
+                var owner = -1;
+                match (typeOf(base.read)) {
+                    .Unknown => {
+                        return null;
+                    }
+                    .Named(i) => {
+                        if (this.types[i].kind == .Struct || this.types[i].kind == .Class) {
+                            owner = i;
+                        }
+                    }
+                    _ => { }
+                }
+                if (owner < 0) {
+                    // what else has members: read as reading them is, a tuple's element among them
+                    var isTuple = false;
+                    match (typeOf(base.read)) {
+                        .Tuple(_) => {
+                            isTuple = true;
+                        }
+                        _ => { }
+                    }
+                    let h = this.hidden(typeOf(base.read), memberAt);
+                    held.push(TStmt.SetLocal(h, base.read, memberAt.line));
+                    let name = Box<Expr> { value = Expr.Name(this.ctx.localNames[h], memberAt) };
+                    let read = this.expr(Expr.Member(name, field, false, memberAt), null);
+                    if (typeOf(read) == .Unknown) {
+                        return null;
+                    }
+                    let put = if (isTuple) Put.Tuple else Put.Value;
+                    return Spot { read = read, ty = typeOf(read), put = put };
+                }
+                let found = this.fieldOf(base.read, field, memberAt);
+                if (found == null) {
+                    return null;
+                }
+                let k = found.1;
+                let info = this.types[owner];
+                let ft = info.fields[k].ty;
+                if (this.structOf(ft) < 0) {
+                    // nothing is written into what is no struct
+                    let read = TExpr.Field(boxE(base.read), k, ft);
+                    return Spot { read = read, ty = ft, put = Put.Value };
+                }
+                let h = this.hidden(typeOf(base.read), memberAt);
+                held.push(TStmt.SetLocal(h, base.read, memberAt.line));
+                let holder = TExpr.Local(h, typeOf(base.read));
+                let put = if (info.kind == .Struct) Put.Rebuild(Box<Spot> { value = base }, k, h)
+                    else if (info.fields[k].isVar) Put.Store(Place.Field(boxE(holder), k))
+                        else Put.NoVar(field, info.name);
+                return Spot { read = TExpr.Field(boxE(holder), k, ft), ty = ft, put = put };
+            }
+            .Index(object, i, indexAt) => {
+                let lv = this.expr(object.value, null);
+                let t = typeOf(lv);
+                match (t) {
+                    .Unknown => {
+                        return null;
+                    }
+                    .List(e) => {
+                        if (this.structOf(e.value) >= 0 && !isRange(i.value)) {
+                            let hl = this.hidden(t, indexAt);
+                            held.push(TStmt.SetLocal(hl, lv, indexAt.line));
+                            let list = TExpr.Local(hl, t);
+                            let iv = this.indexOf(i.value, t, hl);
+                            let hi = this.hidden(Ty.Int, indexAt);
+                            held.push(TStmt.SetLocal(hi, iv, indexAt.line));
+                            let index = TExpr.Local(hi, Ty.Int);
+                            let read = TExpr.ListOp(ListOp.Get, [list, index], e.value);
+                            let put = Put.Store(Place.Item(boxE(list), boxE(index)));
+                            return Spot { read = read, ty = e.value, put = put };
+                        }
+                    }
+                    _ => {
+                        let get = this.typeIndex.get("Index") ?? -1;
+                        let set = this.typeIndex.get("IndexSet") ?? -1;
+                        if (get >= 0
+                            && set >= 0
+                            && this.conformsTo(t, get)
+                            && this.conformsTo(t, set)
+                            && !isRange(i.value)) {
+                            return this.indexedSpot(lv, i.value, held, indexAt);
+                        }
+                    }
+                }
+                let read = this.indexReadOf(lv, i.value, indexAt);
+                if (typeOf(read) == .Unknown) {
+                    return null;
+                }
+                let put = match (t) {
+                    .List(_) | .Str => Put.Value,
+                    _ => Put.NotIndexSet(t, indexAt),
+                };
+                return Spot { read = read, ty = typeOf(read), put = put };
+            }
+            _ => {
+                let read = this.expr(x, null);
+                if (typeOf(read) == .Unknown) {
+                    return null;
+                }
+                return Spot { read = read, ty = typeOf(read), put = Put.Value };
+            }
+        }
+    }
+
+    /// `x[k]` of an `Index` and `IndexSet` of its own, `x` and `k` held once.
+    mut fn indexedSpot(lv: TExpr, k: Expr, held: List<TStmt>, at: Span): ?Spot {
+        let t = typeOf(lv);
+        if (countsFromEnd(k) && !isFromEnd(k)) {
+            this.error("LYS-SEM0007", "'^' counts from the end of a list alone", at);
+            return null;
+        }
+        let hx = this.hidden(t, at);
+        held.push(TStmt.SetLocal(hx, lv, at.line));
+        var kv = TExpr.Unknown;
+        if (isFromEnd(k)) {
+            if (let end = this.endIndex(t, hx, k, at)) {
+                kv = end;
+            } else {
+                return null;
+            }
+        } else {
+            kv = this.expr(k, null);
+        }
+        let hk = this.hidden(typeOf(kv), at);
+        held.push(TStmt.SetLocal(hk, kv, at.line));
+        let key = Expr.Name(this.ctx.localNames[hk], at);
+        let read = this.methodCall(
+            TExpr.Local(hx, t),
+            "index",
+            [Arg { name = null, value = key }],
+            at,
+            at
+        );
+        if (typeOf(read) == .Unknown) {
+            return null;
+        }
+        return Spot { read = read, ty = typeOf(read), put = Put.Indexed(hx, hk) };
+    }
+
+    /// Whether a struct held by `spot` cannot be stored back, said of the field `target` writes.
+    mut fn unwritable(spot: Spot, target: Expr, at: Span): bool {
+        let path = fieldPath(target);
+        match (spot.put) {
+            .Store(_) | .Indexed(_, _) => {
+                return false;
+            }
+            .Rebuild(base, _, _) => {
+                return this.unwritable(base.value, target, at);
+            }
+            .Bound(name) => {
+                this.errorHelp(
+                    "LYS-SEM0019",
+                    f"'{name}' is a let, so its field '{path}' is never written",
+                    f"hold it in a 'var', or build a new value: '{name} with {{ {path} = … }}'",
+                    at
+                );
+            }
+            .NoVar(field, owner) => {
+                this.errorHelp(
+                    "LYS-SEM0019",
+                    f"'{field}' is no var field of {owner}",
+                    f"declare the field with 'var'",
+                    at
+                );
+            }
+            .Module(m, field) => {
+                this.error(
+                    "LYS-SEM0019",
+                    f"'{m}.{field}' is not written through its module's name: import '{field}' to write it",
+                    at
+                );
+            }
+            .NotIndexSet(t, indexAt) => {
+                this.indexable(t, "IndexSet", indexAt);
+            }
+            .Tuple => {
+                this.error(
+                    "LYS-SEM0019",
+                    "a tuple's elements are never written: build a new tuple",
+                    at
+                );
+            }
+            .Value => {
+                this.errorHelp(
+                    "LYS-SEM0019",
+                    f"this struct is held nowhere, so its field '{path}' is never written",
+                    "hold it in a 'var' first, or build a new value with 'with'",
+                    at
+                );
+            }
+        }
+        return true;
+    }
+
+    /// Holds the struct `o` and, in a local to be written, its field `k`: the two locals.
+    mut fn openField(o: TExpr, k: int, held: List<TStmt>, at: Span): (int, int) {
+        let t = typeOf(o);
+        let inner = this.hidden(t, at);
+        held.push(TStmt.SetLocal(inner, o, at.line));
+        let ft = this.types[this.structOf(t)].fields[k].ty;
+        let field = this.declareLocal(f"${this.ctx.locals.length()}", ft, true, at);
+        held.push(TStmt.SetLocal(field, TExpr.Field(boxE(TExpr.Local(inner, t)), k, ft), at.line));
+        return (inner, field);
+    }
+
+    /// Stores `v` at `spot`: a struct on the way there is built anew with the field replaced
+    /// and stored in turn.
+    mut fn writeBack(spot: Spot, v: TExpr, held: List<TStmt>, at: Span): void {
+        match (spot.put) {
+            .Store(place) => {
+                let kept = boxE(this.coerce(v, spot.ty, at));
+                held.push(TStmt.Expr(TExpr.Assign(place, null, kept, spot.ty), at.line));
+            }
+            .Indexed(hx, hk) => {
+                let hv = this.hidden(typeOf(v), at);
+                held.push(TStmt.SetLocal(hv, v, at.line));
+                let call = this.methodCall(
+                    TExpr.Local(hx, this.ctx.locals[hx]),
+                    "setIndex",
+                    [
+                        Arg { name = null, value = Expr.Name(this.ctx.localNames[hk], at) },
+                        Arg { name = null, value = Expr.Name(this.ctx.localNames[hv], at) },
+                    ],
+                    at,
+                    at
+                );
+                held.push(TStmt.Expr(call, at.line));
+            }
+            .Rebuild(base, k, h) => {
+                let t = this.ctx.locals[h];
+                let owner = this.structOf(t);
+                this.mayBuild(owner, at);
+                let values = List<TExpr>.new();
+                var j = 0;
+                for (f in this.types[owner].fields) {
+                    values.push(if (j == k) v else TExpr.Field(boxE(TExpr.Local(h, t)), j, f.ty));
+                    j += 1;
+                }
+                this.writeBack(base.value, TExpr.New(owner, values.toArray()), held, at);
+            }
+            // refused and reported before
+            _ => { }
+        }
     }
 
     /// The right side of `x op= v` as the operation gives it: only its value's type is kept, the
@@ -17926,7 +18292,12 @@ class Checker {
     /// `xs[i]` (S7b1; 03 Index): the element at an `int` index; outside the list a panic
     /// (`LYS-RT0003`).
     mut fn indexRead(x: Expr, i: Expr, at: Span): TExpr {
-        var lv = this.expr(x, null);
+        return this.indexReadOf(this.expr(x, null), i, at);
+    }
+
+    /// `indexRead` of a value checked already.
+    mut fn indexReadOf(value: TExpr, i: Expr, at: Span): TExpr {
+        var lv = value;
         let t = typeOf(lv);
         match (t) {
             .List(e) => {
@@ -26273,6 +26644,43 @@ fn expectedFn(expected: ?Ty): ?FnTy {
     return match (t) {
         .Fn(ft) => ft,
         _ => null,
+    };
+}
+
+/// An object a field is written in: its value, the type of what holds it, and how a new value
+/// is stored there.
+struct Spot {
+    read: TExpr,
+    ty: Ty,
+    put: Put,
+}
+
+/// How a struct at a `Spot` is stored back, or why it cannot be.
+enum Put {
+    Store(Place),
+    /// `x.setIndex(k, v)`, `x` and `k` in these locals.
+    Indexed(int, int),
+    /// A field of the struct at another spot, by index; that struct is held in the local.
+    Rebuild(Box<Spot>, int, int),
+    /// A binding that is no `var`.
+    Bound(string),
+    /// A field of an object that is no `var`, and the class.
+    NoVar(string, string),
+    /// A binding read through its module's name.
+    Module(string, string),
+    NotIndexSet(Ty, Span),
+    Tuple,
+    Value,
+}
+
+/// The names of the members `target` goes through, `pos.x` of `p.pos.x`.
+fn fieldPath(target: Expr): string {
+    return match (target) {
+        .Member(object, field, _, _) => match (object.value) {
+            .Member(_, _, _, _) => f"{fieldPath(object.value)}.{field}",
+            _ => field,
+        },
+        _ => "",
     };
 }
 

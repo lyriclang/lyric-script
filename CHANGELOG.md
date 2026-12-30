@@ -16,6 +16,9 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - Statements run from top to bottom; `fn main`, where there is one, runs after them. A statement ends at the
   end of its line.
 - `int` and `float`, `bool`, `char`, `string`; lists, maps, sets, deques, heaps, tuples, `Bytes` and `BigInt`.
+- A field of a struct is written where the struct can be assigned: `p.pos.x += 1.0` is short for
+  `p = p with { pos.x = p.pos.x + 1.0 }`, through a `var`, a `var` field of an object or an element of a list;
+  the struct itself still never changes.
 - Structs (values), classes (references), enums with values, interfaces with defaults, `extend`, generics,
   optionals, patterns in `match` and `let`, ranges, lambdas and trailing blocks, type aliases.
 - Errors are values that are thrown; what a function throws is inferred, and `try`, `catch`, `defer` and

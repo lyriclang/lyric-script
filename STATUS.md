@@ -618,7 +618,11 @@ VM's call path, S7k measurement point 3.
   **S14c begun** 2026-12-30, what a first host and its scripts found — the frames of a panic, an error and a halted call as values (`Frame`); of more than 100
   frames the 50 innermost and the 50 outermost; the standard library's frames name their files; a panic in a function of the host's, its `output` too, is the
   script's (`LYS-RT0902`) and no longer the end of the instance; `InstancePhase` is `@NonExhaustive`. Handles are equal and hash by class and number, a type
-  with an `equals` of its own is a key only with its `hash`; a block ends at the statement that never comes out; a name nothing declares says which was meant.
+  with an `equals` of its own is a key only with its `hash`; a block ends at the statement that never comes out; a name nothing declares says which was meant. A VM keeps
+  16 modules, the one used longest ago goes first: 300 reloads hold 50 MB where they held 1.27 GB. A load and a reload tell their warnings, and a source with
+  warnings is not compiled again (13 ms, was 133); an answer of another type is refused where it is given; a reload names what it lost, and an `int` that becomes a
+  `float` keeps its number. Not built: keeping the old version where a reload's top level fails, since that top level writes into the objects carried over and
+  calls the host; a bound of modules the host sets, and `compile` telling its warnings, only add and are for 1.x.
 
 ## Working mode
 

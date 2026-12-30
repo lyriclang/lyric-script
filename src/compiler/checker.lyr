@@ -12048,39 +12048,58 @@ class Checker {
         }
     }
 
+    /// The statement at `at` stands after one that never comes out, the first of its block to do
+    /// so.
+    mut fn unreachable(at: Span): void {
+        this.warn("LYS-SEM0073", "unreachable statement", at);
+    }
+
     /// The statements of a block in order: what one of them lets the rest know is narrowed for the
-    /// rest (an `if` whose one branch never comes out).
-    mut fn stmtList(stmts: Stmt[]): TStmt[] {
+    /// rest (an `if` whose one branch never comes out). `dead` where the first already stands
+    /// after a statement that never comes out: such statements are checked, not run.
+    mut fn stmtList(stmts: Stmt[], dead: bool = false): TStmt[] {
         let out = List<TStmt>.new();
         // an empty block is a scope all the same: what a desugaring binds in it ends with it
         if (this.debug && stmts.length() == 0) {
             out.push(TStmt.Step(0, "", [], false, []));
         }
         var k = 0;
+        var gone = dead;
+        var warned = dead;
         while (k < stmts.length()) {
             // the script's code: each statement of it its module's
             if (this.atTop()) {
                 this.mod = fileModule(stmtSpan(stmts[k]).file);
                 this.partOf(this.mod, out);
             }
+            if (gone && !warned) {
+                this.unreachable(stmtSpan(stmts[k]));
+                warned = true;
+            }
             // a `defer` or a `using`: the rest of the scope is its region (06 §5 rule 2, §7)
             match (stmts[k]) {
                 .Defer(body, at) => {
                     let d = this.deferBody(body);
-                    out.push(this.deferred(d, stmts, k + 1, at));
+                    out.push(this.deferred(d, stmts, k + 1, at, gone));
                     return out.toArray();
                 }
                 .Using(name, written, value, at) => {
                     let unbound = this.unbound();
                     let (bind, close) = this.usingLet(name, written, value, at);
                     out.push(this.marked(at, unbound, false, bind));
-                    out.push(this.deferred(close, stmts, k + 1, at));
+                    out.push(this.deferred(close, stmts, k + 1, at, gone));
                     return out.toArray();
                 }
                 _ => { }
             }
             this.postFacts = List<Fact>.new();
-            out.push(this.stmt(stmts[k]));
+            let checked = this.stmt(stmts[k]);
+            out.push(checked);
+            // after a statement that never comes out nothing is read: nothing is unassigned
+            gone = gone || leaves(checked);
+            if (gone) {
+                this.ctx.unassigned = Set<int>.new();
+            }
             if (this.postFacts.length() > 0) {
                 let facts = this.postFacts;
                 this.postFacts = List<Fact>.new();
@@ -12116,14 +12135,14 @@ class Checker {
 
     /// The rest of a scope, from `from` on, as the region of a defer: the defer runs on every way
     /// out of it, the last registered first — the rest's own defers are inside it (06 §5).
-    mut fn deferred(d: TStmt[], stmts: Stmt[], from: int, at: Span): TStmt {
+    mut fn deferred(d: TStmt[], stmts: Stmt[], from: int, at: Span, dead: bool): TStmt {
         let rest = List<Stmt>.new();
         var k = from;
         while (k < stmts.length()) {
             rest.push(stmts[k]);
             k += 1;
         }
-        let body = this.stmtList(rest.toArray());
+        let body = this.stmtList(rest.toArray(), dead);
         let err = this.errorTy();
         let anyTy = Ty.Named(this.anyIndex);
         return TStmt.Finally(
@@ -19601,7 +19620,7 @@ class Checker {
 
     /// A block where a value stands: its last statement gives the value when it is an
     /// expression, or an `if` with an `else` (09 NL rule 6).
-    mut fn valueBlock(b: Block, expected: ?Ty): TExpr {
+    mut fn valueBlock(b: Block, expected: ?Ty, dead: bool = false): TExpr {
         // a value block is a scope: a defer in it makes the rest, the value too, its region
         // (Lyric 5 07 §2 rule 4)
         var split = -1;
@@ -19614,7 +19633,7 @@ class Checker {
             j += 1;
         }
         if (split >= 0) {
-            return this.valueBlockDeferred(b, split, expected);
+            return this.valueBlockDeferred(b, split, expected, dead);
         }
         this.pushScope();
         let out = List<TStmt>.new();
@@ -19622,9 +19641,15 @@ class Checker {
         var valueAt: ?Span = null;
         var unboundAt: int[] = [];
         var k = 0;
+        var gone = dead;
+        var warned = dead;
         for (s in b.stmts) {
             let last = k == b.stmts.length() - 1;
             k += 1;
+            if (gone && !warned) {
+                this.unreachable(stmtSpan(s));
+                warned = true;
+            }
             if (last) {
                 match (s) {
                     .Expr(e, at) => {
@@ -19645,7 +19670,12 @@ class Checker {
                     _ => { }
                 }
             }
-            out.push(this.stmt(s));
+            let checked = this.stmt(s);
+            out.push(checked);
+            gone = gone || leaves(checked);
+            if (gone) {
+                this.ctx.unassigned = Set<int>.new();
+            }
         }
         this.popScope();
         if (let at = valueAt) {
@@ -19665,7 +19695,7 @@ class Checker {
 
     /// A value block whose statement `split` is a defer or a using: what stands before it, then
     /// the rest and the value in its region.
-    mut fn valueBlockDeferred(b: Block, split: int, expected: ?Ty): TExpr {
+    mut fn valueBlockDeferred(b: Block, split: int, expected: ?Ty, dead: bool): TExpr {
         this.pushScope();
         let out = List<TStmt>.new();
         let before = List<Stmt>.new();
@@ -19679,7 +19709,12 @@ class Checker {
             }
             k += 1;
         }
-        out.pushAll(this.stmtList(before.toArray()));
+        let first = this.stmtList(before.toArray(), dead);
+        let gone = dead || leavesAll(first);
+        out.pushAll(first);
+        if (gone) {
+            this.ctx.unassigned = Set<int>.new();
+        }
         var d: TStmt[] = [];
         var at = b.span;
         match (b.stmts[split]) {
@@ -19695,7 +19730,11 @@ class Checker {
             }
             _ => { }
         }
-        let v = this.valueBlock(Block { stmts = after.toArray(), span = b.span }, expected);
+        // the defer itself stands after what never comes out: warned here, not again in its region
+        if (gone && !dead && !leavesEarly(first)) {
+            this.unreachable(stmtSpan(b.stmts[split]));
+        }
+        let v = this.valueBlock(Block { stmts = after.toArray(), span = b.span }, expected, gone);
         let rt = typeOf(v);
         let valued = rt != .Void && rt != .Never && rt != .Unknown;
         let tmp = if (valued) this.hidden(rt, at) else -1;
@@ -25183,10 +25222,15 @@ fn isConstantArg(x: Expr): bool {
     };
 }
 
-/// Whether every path through the statements ends: in a `return`, or a `loop` without a break.
+/// Whether every path through the statements ends: one of them returns, or never comes out, and
+/// what stands after it is never run.
 fn endsAll(stmts: TStmt[]): bool {
-    let k = lastStmt(stmts);
-    return k >= 0 && ends(stmts[k]);
+    for (s in stmts) {
+        if (ends(s)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// The place of the last statement of `stmts`, past the marks a debugger's program holds; -1
@@ -25210,11 +25254,27 @@ fn lastStmt(stmts: TStmt[]): int {
     return -1;
 }
 
-/// Whether control never comes out of the end of `stmts` to what follows them: they return,
-/// break, continue or give `never` (Lyric 5 §3.2 rule 3, §7.1 rule 5).
+/// Whether a statement of `stmts` stands after one that never comes out.
+fn leavesEarly(stmts: TStmt[]): bool {
+    var k = 0;
+    while (k + 1 < stmts.length()) {
+        if (leaves(stmts[k])) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// Whether control never comes out of the end of `stmts` to what follows them: one of them
+/// returns, breaks, continues or gives `never` (Lyric 5 §3.2 rule 3, §7.1 rule 5).
 fn leavesAll(stmts: TStmt[]): bool {
-    let k = lastStmt(stmts);
-    return k >= 0 && leaves(stmts[k]);
+    for (s in stmts) {
+        if (leaves(s)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn leaves(s: TStmt): bool {

@@ -230,7 +230,8 @@ carried: count
 
 `run --watch script.lyrs` keeps running and reloads whenever a file of the program changes. A version that does
 not compile is shown and leaves the running one as it is. A change while the top level is still running restarts
-the program instead. A `var` whose type changes needs a `@Migrate` hook to carry it over. The
+the program instead. A `var` whose type changes needs a `@Migrate` hook to carry it over, but for
+an `int` that becomes a `float`, which keeps its number. The report says what was lost, and why. The
 [rules of reload](https://github.com/lyriclang/lyric-spec/blob/script/spec/17-host.md) are the same for a host
 (see [embedding](06-embedding.md#reload)).
 

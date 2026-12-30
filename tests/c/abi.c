@@ -289,6 +289,21 @@ static void host(void) {
 
 /* a reload (S9f1): the instance goes on with a new version of its script */
 
+static int64_t loadRun(int64_t vm, const char *name, const char *script);
+
+/* the warnings of the new version of a reload, and of the version an instance runs */
+static const char *warningsOf(int64_t reload, int64_t inst) {
+    static char buf[512];
+    int64_t n = 0;
+    LyrStatus s = reload != 0 ? lyrs_reload_warnings(reload, (uint8_t *)buf, sizeof buf - 1, &n)
+                              : lyrs_instance_warnings(inst, (uint8_t *)buf, sizeof buf - 1, &n);
+    if (s != LYR_OK) {
+        return taken();
+    }
+    buf[n < (int64_t)sizeof buf - 1 ? n : (int64_t)sizeof buf - 1] = 0;
+    return buf;
+}
+
 static const char *reportOf(int64_t reload) {
     static char buf[256];
     int64_t n = 0;
@@ -385,6 +400,13 @@ static void reloading(void) {
     r = callFor(inst, "name");
     lyrs_result_value(r, &v);
     check(strcmp(text(v), "two") == 0, "the let is v2's");
+
+    /* a load and a reload tell the warnings of their version */
+    check(strcmp(warningsOf(reload, 0), "") == 0, "v2 has no warning");
+    int64_t warned = loadRun(vm, "warned.lyrs", "import std.math { sqrt }\n");
+    check(strstr(warningsOf(0, warned), "warned.lyrs:1:") != NULL, "a load's warning names its place");
+    check(strstr(warningsOf(0, warned), ": warning[LYS-") != NULL, "and says what it is");
+    lyrs_release(warned);
 
     /* the callback kept before the reload is stale after it */
     ok(lyrs_instance_invoke(inst, keptCallback, NULL, 0, none, &r), 0, "invoke after the reload");
@@ -785,6 +807,9 @@ static void later(void) {
     refused(lyrs_instance_answer(inst, twenty, twenty, &waited), "is no wait", "a value as a wait");
     refused(lyrs_instance_answer(inst, first, vm, &waited), "is no value", "a VM as an answer");
     refused(lyrs_value_int(first, &code), "is no value", "a wait as a value");
+    int64_t word = strValue("twenty");
+    refused(lyrs_instance_answer(inst, first, word, &waited), "gave a value of another type", "a wrong answer");
+    ok(lyrs_release(word), 0, "the refused answer is the host's");
     ok(lyrs_instance_answer(inst, first, twenty, &waited), 0, "answer");
     check(waited, "somebody waited");
     refused(lyrs_instance_answer(inst, first, twenty, &waited), "answered already", "answered twice");
@@ -806,6 +831,7 @@ static void later(void) {
     ok(lyrs_instance_start(inst, "loads", NULL, 0, unlimited, &done), 0, "start loads");
     code = intValue(7);
     ok(lyrs_struct("later.Bad", &code, 1, &error), 0, "an error");
+    refused(lyrs_instance_throw(inst, waitNumber, code, &waited), "does not declare", "an int thrown");
     ok(lyrs_instance_throw(inst, waitNumber, error, &waited), 0, "throw");
     ok(lyrs_instance_step(inst, false, unlimited, &done), 0, "step");
     check(kindOf(done) == 0 && resultInt(done) == 7, "the script caught it");

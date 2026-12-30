@@ -127,7 +127,9 @@ VM.
 ## Load, `init`, call
 
 `load` compiles the source and checks its rights. A script with an error, or one that asks for more than the
-host gives, makes no instance; the host gets the diagnostics. A host gives rights with `allow` or `all`, in C
+host gives, makes no instance; the host gets the diagnostics. One that loads tells what it is warned of,
+`inst.warnings()` (in C `lyrs_instance_warnings`); a reload's report has those of the new version. The VM keeps
+the last 16 modules it compiled, so that loading a source again costs no compile. A host gives rights with `allow` or `all`, in C
 with `lyrs_options_allow` ([chapter 4](04-rights.md#an-editor-or-a-host)). Then `init` runs the top level, and `call` runs a
 public function by name:
 
@@ -312,6 +314,11 @@ lyrs_release(v);
 lyrs_release(done);
 ```
 
+An answer is checked where it is given. A value of another type than the function declares, or an error it
+does not declare, is the host's mistake: `answer` and `fail` throw `InstanceMisuse` (`LYR_ERROR` in C), and
+the call keeps waiting for another answer. A function that *returns* such a value at once is a panic of the
+script.
+
 A callback is a script function a host function was given. The host calls it while it runs, or keeps it and
 calls it later.
 
@@ -390,6 +397,11 @@ static void reloadMod(int64_t inst, const char *what, const char *source) {
 
 The instance must be at rest. `@Migrate` on a function carries a `var` whose type changes; the
 [rules](https://github.com/lyriclang/lyric-spec/blob/script/spec/17-host.md) say what is carried.
+
+The report names what did not carry over: `report.lost` has each `var`, and each field as `Type.field`, with
+the reason — `its type changed from 'int' to 'string'`, `it is gone` —, and the text has a line
+`lost: name: reason` for each. One change of type keeps the value: an `int` that is a `float` now is converted,
+for a `var` and for a field, and named in `report.converted`.
 
 ## Held objects
 

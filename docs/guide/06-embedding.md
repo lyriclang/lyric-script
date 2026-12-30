@@ -120,7 +120,8 @@ lyrs_vm_implement(vm, "events", "ask", ask, NULL);
 ```
 
 A module of the host may also declare handles (classes without fields, which stand for a number of the host's),
-structs, errors and callbacks. Register all modules and implementations before the first load: a load seals the
+structs, errors and callbacks. Two handles are equal where their class and number are, in `==` and as a
+`Map`'s key alike. Register all modules and implementations before the first load: a load seals the
 VM.
 
 ## Load, `init`, call

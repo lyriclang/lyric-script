@@ -68,6 +68,8 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - `lyric-script explain CODE` says what a diagnostic means.
 - `lyric-script dap` debugs a script from an editor that speaks the Debug Adapter Protocol.
 - `--json` writes diagnostics and test results as JSON lines.
+- A name nothing declares and a member a type does not have come with the name meant; a member asked of an
+  optional says how to reach it. A statement after a `return` is a warning (`LYS-SEM0073`).
 - There are no lints yet: a manifest with `[lints]` is refused.
 
 ### Reload
@@ -84,6 +86,7 @@ design is in [`design/v1/spec/`](design/v1/spec/).
   aborted. What a call used and where it halted can be read.
 - Modules of the host with functions, handles, structs, errors, maps and callbacks, with `@Requires`;
   `@ScriptApi` makes one from a Lyric 5 struct.
+- Two handles are equal, and one key of a `Map`, where their class and the host's number are.
 - Started calls and `step` for a host that must not block; a host function may answer later.
 - A host makes and holds objects of a script's classes, across reloads, and takes what a script prints.
 - A panic and an error come with their frames as text and as values (function, file, line), a halted call too; of

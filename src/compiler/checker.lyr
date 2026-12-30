@@ -82,6 +82,7 @@ import lyric_script.compiler.ast {
 };
 import lyric_script.compiler.diagnostic { Diagnostic, lyric5FormCode };
 import lyric_script.compiler.mainform { MainParam, commandLineEntry, kebab, readDoc };
+import lyric_script.compiler.nearest { Nearest };
 import lyric_script.compiler.parser { Parsed, parse };
 import lyric_script.compiler.throws { ThrowSets, Thrown };
 import lyric_script.stdsrc {
@@ -3098,7 +3099,8 @@ class Checker {
         } else {
             let i = this.typeNamed(head);
             if (i < 0) {
-                this.error("LYS-SEM0011", f"unknown type '{head}'", at);
+                let help = if (this.ctx.fixing) null else this.typeHint(head);
+                this.errorHelp("LYS-SEM0011", f"unknown type '{head}'", help, at);
                 return Ty.Unknown;
             }
             base = this.selfTy(i);
@@ -5156,9 +5158,29 @@ class Checker {
         return null;
     }
 
+    /// Whether type `i` is a handle, a class of a module of the host: two are equal, and hash
+    /// alike, where their class and the host's number are (13 rule 6).
+    mut fn isHandle(i: int): bool {
+        return this.types[i].host != "" && this.types[i].kind == .Class;
+    }
+
+    /// The help where a constraint asks a `Hashable` that `t` is not: why it is none.
+    mut fn whyNoKey(t: Ty, ii: int): ?string {
+        if (ii < 0 || ii != this.synth.hashableIx) {
+            return null;
+        }
+        let why = this.notHashable(t, List<int>.new());
+        let plain = f"{this.tyName(t)} is no Hashable";
+        if (why == null || why == plain) {
+            return null;
+        }
+        return if (why.startsWith(plain + ": ")) why.replace(plain + ": ", "") else why;
+    }
+
     /// What keeps a value of `t` from hashing, `null` where nothing does (S7d1; 03 Eq, 05 Fl): a
     /// float, a list, a map, a function, an interface value; a class that is no `Identity` and
-    /// does not list `Hashable`; a part of a struct, an enum or a tuple that does not hash.
+    /// does not list `Hashable`; a type with an `equals` of its own that neither writes `hash` nor
+    /// lists `Hashable`; a part of a struct, an enum or a tuple that does not hash.
     mut fn notHashable(t: Ty, seen: List<int>): ?string {
         return match (t) {
             .Int | .Char | .Bool | .Str | .Unknown | .NullLit => null,
@@ -5176,6 +5198,14 @@ class Checker {
             .Named(i) => {
                 let info = this.types[i];
                 if (this.methodOf(i, "hash") != null) {
+                    return null;
+                }
+                // hashed by its parts, two values its own `equals` takes for one were two keys
+                if (this.methodOf(i, "equals") != null
+                    && !this.saysItself(i, this.synth.hashableIx)) {
+                    return f"{this.tyName(t)} is no Hashable: it writes its own 'equals' and no 'hash' to go with it";
+                }
+                if (this.isHandle(i)) {
                     return null;
                 }
                 if (info.kind == .Class || info.vmHeld) {
@@ -5319,7 +5349,20 @@ class Checker {
         match (t) {
             .Named(i) => {
                 let info = this.types[i];
-                if ((info.kind == .Class || info.vmHeld)
+                if (this.isHandle(i)) {
+                    if (let n = nativeNamed("object.number")) {
+                        let number = TExpr.Native(Native.Std(nativeNumber(n)), [x], Ty.Int);
+                        body.push(this.hasherCall("writeInt", h, number));
+                    }
+                    if (let n = nativeNamed("hash.mixStr")) {
+                        let name = TExpr.Native(
+                            Native.Std(nativeNumber(n)),
+                            [TExpr.Int(0), TExpr.Str(f"{info.host}.{info.name}")],
+                            Ty.Int
+                        );
+                        body.push(this.hasherCall("writeInt", h, name));
+                    }
+                } else if ((info.kind == .Class || info.vmHeld)
                     && this.saysItself(i, this.identityIndex)) {
                     if (let n = nativeNamed("object.number")) {
                         let number = TExpr.Native(Native.Std(nativeNumber(n)), [x], Ty.Int);
@@ -6454,6 +6497,15 @@ class Checker {
                 writtenIfaces.push(ii);
             }
             written += 1;
+            if (this.isHandle(index) && this.ancestry(ii).contains(this.identityIndex)) {
+                this.errorHelp(
+                    "LYS-SEM0942",
+                    f"'{info.name}' is a handle of the host and has no identity of its own to be an 'Identity' by",
+                    "handles compare by what they stand for: '==' is true where their class and the host's number are equal",
+                    c.span
+                );
+                continue;
+            }
             let by = c.by;
             if (by != null) {
                 var field = -1;
@@ -7381,9 +7433,14 @@ class Checker {
         if (!this.inHost(t.span)) {
             return;
         }
+        // an `Identity` alone is refused where conformances are read, with what handles compare by
+        var conforming = false;
+        for (c in t.conforms) {
+            conforming = conforming || c.name != "Identity";
+        }
         let what = if (t.fields.length() > 0) "fields"
             else if (t.typeParams.length() > 0) "type parameters"
-                else if (t.conforms.length() > 0) "conformances"
+                else if (conforming) "conformances"
                     else if (t.statics.length() > 0 || t.answers.length() > 0) "constants" else "";
         if (what != "") {
             this.error(
@@ -8625,7 +8682,9 @@ class Checker {
     mut fn unnamed(code: string, name: string, plain: string, at: Span): void {
         let known = lyric5Name(name);
         if (known == null) {
-            this.error(code, plain, at);
+            let help = if (this.ctx.fixing) null
+                else if (code == "LYS-SEM0011") this.typeHint(name) else this.nameHint(name);
+            this.errorHelp(code, plain, help, at);
             return;
         }
         let (message, help) = known;
@@ -8735,9 +8794,10 @@ class Checker {
                 return;
             }
             this.said.insert(key, true);
-            this.error(
+            this.errorHelp(
                 "LYS-SEM0028",
                 f"{this.tyName(ask.arg)} is no {this.types[ask.iface].name}, which '{ask.param}' of '{ask.owner}' asks",
+                this.whyNoKey(ask.arg, ask.iface),
                 ask.at
             );
         }
@@ -12015,39 +12075,58 @@ class Checker {
         }
     }
 
+    /// The statement at `at` stands after one that never comes out, the first of its block to do
+    /// so.
+    mut fn unreachable(at: Span): void {
+        this.warn("LYS-SEM0073", "unreachable statement", at);
+    }
+
     /// The statements of a block in order: what one of them lets the rest know is narrowed for the
-    /// rest (an `if` whose one branch never comes out).
-    mut fn stmtList(stmts: Stmt[]): TStmt[] {
+    /// rest (an `if` whose one branch never comes out). `dead` where the first already stands
+    /// after a statement that never comes out: such statements are checked, not run.
+    mut fn stmtList(stmts: Stmt[], dead: bool = false): TStmt[] {
         let out = List<TStmt>.new();
         // an empty block is a scope all the same: what a desugaring binds in it ends with it
         if (this.debug && stmts.length() == 0) {
             out.push(TStmt.Step(0, "", [], false, []));
         }
         var k = 0;
+        var gone = dead;
+        var warned = dead;
         while (k < stmts.length()) {
             // the script's code: each statement of it its module's
             if (this.atTop()) {
                 this.mod = fileModule(stmtSpan(stmts[k]).file);
                 this.partOf(this.mod, out);
             }
+            if (gone && !warned) {
+                this.unreachable(stmtSpan(stmts[k]));
+                warned = true;
+            }
             // a `defer` or a `using`: the rest of the scope is its region (06 §5 rule 2, §7)
             match (stmts[k]) {
                 .Defer(body, at) => {
                     let d = this.deferBody(body);
-                    out.push(this.deferred(d, stmts, k + 1, at));
+                    out.push(this.deferred(d, stmts, k + 1, at, gone));
                     return out.toArray();
                 }
                 .Using(name, written, value, at) => {
                     let unbound = this.unbound();
                     let (bind, close) = this.usingLet(name, written, value, at);
                     out.push(this.marked(at, unbound, false, bind));
-                    out.push(this.deferred(close, stmts, k + 1, at));
+                    out.push(this.deferred(close, stmts, k + 1, at, gone));
                     return out.toArray();
                 }
                 _ => { }
             }
             this.postFacts = List<Fact>.new();
-            out.push(this.stmt(stmts[k]));
+            let checked = this.stmt(stmts[k]);
+            out.push(checked);
+            // after a statement that never comes out nothing is read: nothing is unassigned
+            gone = gone || leaves(checked);
+            if (gone) {
+                this.ctx.unassigned = Set<int>.new();
+            }
             if (this.postFacts.length() > 0) {
                 let facts = this.postFacts;
                 this.postFacts = List<Fact>.new();
@@ -12083,14 +12162,14 @@ class Checker {
 
     /// The rest of a scope, from `from` on, as the region of a defer: the defer runs on every way
     /// out of it, the last registered first — the rest's own defers are inside it (06 §5).
-    mut fn deferred(d: TStmt[], stmts: Stmt[], from: int, at: Span): TStmt {
+    mut fn deferred(d: TStmt[], stmts: Stmt[], from: int, at: Span, dead: bool): TStmt {
         let rest = List<Stmt>.new();
         var k = from;
         while (k < stmts.length()) {
             rest.push(stmts[k]);
             k += 1;
         }
-        let body = this.stmtList(rest.toArray());
+        let body = this.stmtList(rest.toArray(), dead);
         let err = this.errorTy();
         let anyTy = Ty.Named(this.anyIndex);
         return TStmt.Finally(
@@ -14198,7 +14277,8 @@ class Checker {
         if ((enumName != null && enumName != info.name) || k < 0) {
             let what = if (k < 0) f"'{info.name}' has no variant '{name}'"
                 else f"the pattern names {enumName ?? ""}; the value is {info.name}";
-            this.error("LYS-SEM0029", what, at);
+            let help = if (k < 0) this.listHint(name, info.variants) else null;
+            this.errorHelp("LYS-SEM0029", what, help, at);
             this.bindUnknown(subs.toArray(), out, seen);
             return null;
         }
@@ -14251,7 +14331,12 @@ class Checker {
                     j += 1;
                 }
                 if (found < 0) {
-                    this.error("LYS-SEM0015", f"'{name}' has no field '{f.name}'", f.span);
+                    this.errorHelp(
+                        "LYS-SEM0015",
+                        f"'{name}' has no field '{f.name}'",
+                        this.listHint(f.name, fieldNames(info.fields)),
+                        f.span
+                    );
                     this.bindUnknown([f.pattern], out, seen);
                     continue;
                 }
@@ -14310,7 +14395,12 @@ class Checker {
                 j += 1;
             }
             if (found < 0) {
-                this.error("LYS-SEM0015", f"'{typeName}' has no field '{f.name}'", f.span);
+                this.errorHelp(
+                    "LYS-SEM0015",
+                    f"'{typeName}' has no field '{f.name}'",
+                    this.listHint(f.name, fieldNames(this.types[i].fields)),
+                    f.span
+                );
                 this.bindUnknown([f.pattern], out, seen);
                 continue;
             }
@@ -16423,6 +16513,9 @@ class Checker {
             }
             .Named(i) => {
                 let info = this.types[i];
+                if (this.isHandle(i)) {
+                    return null;
+                }
                 for (x in seen) {
                     if (x == i) {
                         return null;
@@ -16509,7 +16602,8 @@ class Checker {
                     }
                     return TExpr.Call(own, [a, b], Ty.Bool);
                 }
-                if (this.types[i].kind == .Class && !this.saysEquatable(i)) {
+                // a class as its reference, a handle too: the VM compares what it stands for
+                if (this.types[i].kind == .Class && (this.isHandle(i) || !this.saysEquatable(i))) {
                     return TExpr.SameRef(boxE(a), boxE(b));
                 }
                 return TExpr.Call(this.eqFnOf(i, at), [a, b], Ty.Bool);
@@ -16837,7 +16931,12 @@ class Checker {
         }
         let k = this.variantIndex(i, name);
         if (k < 0) {
-            this.error("LYS-SEM0012", f"'{this.types[i].name}' has no variant '{name}'", at);
+            this.errorHelp(
+                "LYS-SEM0012",
+                f"'{this.types[i].name}' has no variant '{name}'",
+                this.listHint(name, this.types[i].variants),
+                at
+            );
             return TExpr.Unknown;
         }
         return this.unitVariant(i, k, at);
@@ -16873,7 +16972,12 @@ class Checker {
         let info = this.types[i];
         let k = this.variantIndex(i, name);
         if (k < 0) {
-            this.error("LYS-SEM0012", f"'{info.name}' has no variant '{name}'", at);
+            this.errorHelp(
+                "LYS-SEM0012",
+                f"'{info.name}' has no variant '{name}'",
+                this.listHint(name, info.variants),
+                at
+            );
             return TExpr.Unknown;
         }
         if (!info.variantNamed[k]) {
@@ -17247,22 +17351,42 @@ class Checker {
                     }
                     k += 1;
                 }
-                this.error("LYS-SEM0012", f"'{this.types[i].name}' has no field '{field}'", at);
+                this.errorHelp(
+                    "LYS-SEM0012",
+                    f"'{this.types[i].name}' has no field '{field}'",
+                    this.memberHint(t, field, o),
+                    at
+                );
                 return null;
             }
             // a list has methods and no fields
             .List(_) => {
-                this.error("LYS-SEM0012", f"'{this.tyName(t)}' has no field '{field}'", at);
+                this.errorHelp(
+                    "LYS-SEM0012",
+                    f"'{this.tyName(t)}' has no field '{field}'",
+                    this.memberHint(t, field, o),
+                    at
+                );
                 return null;
             }
             // a string has methods and no fields (S7e1)
             .Str => {
-                this.error("LYS-SEM0012", f"'{this.tyName(t)}' has no field '{field}'", at);
+                this.errorHelp(
+                    "LYS-SEM0012",
+                    f"'{this.tyName(t)}' has no field '{field}'",
+                    this.memberHint(t, field, o),
+                    at
+                );
                 return null;
             }
             _ => { }
         }
-        this.error("LYS-SEM0012", f"{this.tyName(t)} has no field '{field}'", at);
+        this.errorHelp(
+            "LYS-SEM0012",
+            f"{this.tyName(t)} has no field '{field}'",
+            this.memberHint(t, field, o),
+            at
+        );
         return null;
     }
 
@@ -19025,7 +19149,12 @@ class Checker {
             );
             return TExpr.Unknown;
         }
-        this.error("LYS-SEM0012", f"'{typeName}' has no member '{name}'", at);
+        this.errorHelp(
+            "LYS-SEM0012",
+            f"'{typeName}' has no member '{name}'",
+            this.staticHint(index, name),
+            at
+        );
         return TExpr.Unknown;
     }
 
@@ -19261,7 +19390,12 @@ class Checker {
                 k += 1;
             }
             if (found < 0) {
-                this.error("LYS-SEM0015", f"'{name}' declares no field '{f.name}'", f.span);
+                this.errorHelp(
+                    "LYS-SEM0015",
+                    f"'{name}' declares no field '{f.name}'",
+                    this.listHint(f.name, fieldNames(decls)),
+                    f.span
+                );
                 continue;
             }
             if (values[found] != null) {
@@ -19390,7 +19524,12 @@ class Checker {
                 j += 1;
             }
             if (found < 0) {
-                this.error("LYS-SEM0015", f"'{info.name}' declares no field '{name}'", at);
+                this.errorHelp(
+                    "LYS-SEM0015",
+                    f"'{info.name}' declares no field '{name}'",
+                    this.listHint(name, fieldNames(info.fields)),
+                    at
+                );
                 return null;
             }
             holder = info.fields[found].ty;
@@ -19564,7 +19703,7 @@ class Checker {
 
     /// A block where a value stands: its last statement gives the value when it is an
     /// expression, or an `if` with an `else` (09 NL rule 6).
-    mut fn valueBlock(b: Block, expected: ?Ty): TExpr {
+    mut fn valueBlock(b: Block, expected: ?Ty, dead: bool = false): TExpr {
         // a value block is a scope: a defer in it makes the rest, the value too, its region
         // (Lyric 5 07 §2 rule 4)
         var split = -1;
@@ -19577,7 +19716,7 @@ class Checker {
             j += 1;
         }
         if (split >= 0) {
-            return this.valueBlockDeferred(b, split, expected);
+            return this.valueBlockDeferred(b, split, expected, dead);
         }
         this.pushScope();
         let out = List<TStmt>.new();
@@ -19585,9 +19724,15 @@ class Checker {
         var valueAt: ?Span = null;
         var unboundAt: int[] = [];
         var k = 0;
+        var gone = dead;
+        var warned = dead;
         for (s in b.stmts) {
             let last = k == b.stmts.length() - 1;
             k += 1;
+            if (gone && !warned) {
+                this.unreachable(stmtSpan(s));
+                warned = true;
+            }
             if (last) {
                 match (s) {
                     .Expr(e, at) => {
@@ -19608,7 +19753,12 @@ class Checker {
                     _ => { }
                 }
             }
-            out.push(this.stmt(s));
+            let checked = this.stmt(s);
+            out.push(checked);
+            gone = gone || leaves(checked);
+            if (gone) {
+                this.ctx.unassigned = Set<int>.new();
+            }
         }
         this.popScope();
         if (let at = valueAt) {
@@ -19628,7 +19778,7 @@ class Checker {
 
     /// A value block whose statement `split` is a defer or a using: what stands before it, then
     /// the rest and the value in its region.
-    mut fn valueBlockDeferred(b: Block, split: int, expected: ?Ty): TExpr {
+    mut fn valueBlockDeferred(b: Block, split: int, expected: ?Ty, dead: bool): TExpr {
         this.pushScope();
         let out = List<TStmt>.new();
         let before = List<Stmt>.new();
@@ -19642,7 +19792,12 @@ class Checker {
             }
             k += 1;
         }
-        out.pushAll(this.stmtList(before.toArray()));
+        let first = this.stmtList(before.toArray(), dead);
+        let gone = dead || leavesAll(first);
+        out.pushAll(first);
+        if (gone) {
+            this.ctx.unassigned = Set<int>.new();
+        }
         var d: TStmt[] = [];
         var at = b.span;
         match (b.stmts[split]) {
@@ -19658,7 +19813,11 @@ class Checker {
             }
             _ => { }
         }
-        let v = this.valueBlock(Block { stmts = after.toArray(), span = b.span }, expected);
+        // the defer itself stands after what never comes out: warned here, not again in its region
+        if (gone && !dead && !leavesEarly(first)) {
+            this.unreachable(stmtSpan(b.stmts[split]));
+        }
+        let v = this.valueBlock(Block { stmts = after.toArray(), span = b.span }, expected, gone);
         let rt = typeOf(v);
         let valued = rt != .Void && rt != .Never && rt != .Unknown;
         let tmp = if (valued) this.hidden(rt, at) else -1;
@@ -21552,9 +21711,10 @@ class Checker {
                 }
                 let k = this.variantIndex(i, name);
                 if (k < 0) {
-                    this.error(
+                    this.errorHelp(
                         "LYS-SEM0012",
                         f"'{this.types[i].name}' has no variant '{name}'",
+                        this.listHint(name, this.types[i].variants),
                         nameAt
                     );
                     return TExpr.Unknown;
@@ -22586,9 +22746,10 @@ class Checker {
             let b = targs[j];
             for (ii in tp.constraints) {
                 if (b != .Unknown && !this.conformsTo(b, ii)) {
-                    this.error(
+                    this.errorHelp(
                         "LYS-SEM0028",
                         f"{this.tyName(b)} is no {this.types[ii].name}, which '{tp.name}' of '{f.name}' asks",
+                        this.whyNoKey(b, ii),
                         at
                     );
                 }
@@ -22974,7 +23135,7 @@ class Checker {
                 this.errorHelp(
                     "LYS-SEM0027",
                     f"'{this.tyName(t)}' has no method '{method}': its bounds give none",
-                    this.renamedHint(t, this.tyName(t), method),
+                    this.methodHint(t, this.tyName(t), method),
                     memberAt
                 );
                 return TExpr.Unknown;
@@ -23045,7 +23206,7 @@ class Checker {
                 this.errorHelp(
                     "LYS-SEM0012",
                     f"'{this.tyName(t)}' has no method '{method}': its constraints give none",
-                    this.renamedHint(t, this.tyName(t), method),
+                    this.methodHint(t, this.tyName(t), method),
                     memberAt
                 );
                 return TExpr.Unknown;
@@ -23094,7 +23255,7 @@ class Checker {
                         this.errorHelp(
                             "LYS-SEM0012",
                             f"'{this.types[i].name}' has no method '{method}'",
-                            this.renamedHint(t, this.types[i].name, method),
+                            this.methodHint(t, this.types[i].name, method),
                             memberAt
                         );
                         return TExpr.Unknown;
@@ -23245,7 +23406,7 @@ class Checker {
                     this.errorHelp(
                         "LYS-SEM0012",
                         f"'{this.types[i].name}' has no method '{method}'",
-                        this.renamedHint(t, this.types[i].name, method),
+                        this.methodHint(t, this.types[i].name, method),
                         memberAt
                     );
                     return TExpr.Unknown;
@@ -23464,7 +23625,7 @@ class Checker {
                 if (let call = this.blanketCall(t, receiver, method, args, at, posTy, writtenTys)) {
                     return call;
                 }
-                this.noMethod(t, method, memberAt);
+                this.noMethod(t, method, memberAt, receiver);
                 return TExpr.Unknown;
             }
         }
@@ -23506,14 +23667,325 @@ class Checker {
         return renamedMember(typeName, method);
     }
 
+    /// The help for a method `method` the type `t`, `typeName` its name, does not have: where the
+    /// value may be null and its type has it; what the method is called now; else the member
+    /// meant.
+    mut fn methodHint(t: Ty, typeName: string, method: string, receiver: ?TExpr = null): ?string {
+        if (this.ctx.fixing) {
+            return null;
+        }
+        if (let held = this.mayBeNull(t, method, receiver)) {
+            return held;
+        }
+        return this.renamedHint(t, typeName, method) ?? this.meant(t, method);
+    }
+
+    /// The help for a field `field` the type `t` of `o` does not have.
+    mut fn memberHint(t: Ty, field: string, o: TExpr): ?string {
+        if (this.ctx.fixing) {
+            return null;
+        }
+        return this.mayBeNull(t, field, o) ?? this.meant(t, field);
+    }
+
+    /// The help for member `member` asked of an optional whose value type has it: how the value
+    /// that may be null is reached.
+    mut fn mayBeNull(t: Ty, member: string, receiver: ?TExpr): ?string {
+        let inner = match (t) {
+            .Optional(x) => x.value,
+            _ => {
+                return null;
+            }
+        };
+        if (!this.memberNamesOf(inner).contains(member)) {
+            return null;
+        }
+        var path: ?string = null;
+        var plain = false;
+        if (let r = receiver) {
+            path = this.pathText(r);
+            plain = match (r) {
+                .Local(_, _) | .Global(_, _) => true,
+                _ => false,
+            };
+        }
+        let written = path ?? "value";
+        if (plain) {
+            return f"'{written}' may be null here: write '{written}?.{member}', or 'if ({written} != null)'";
+        }
+        let dot = written.find('.');
+        var last = written;
+        if (dot != null) {
+            let parts = written.split('.').toArray();
+            last = parts[parts.length() - 1].toString();
+        }
+        return f"'{written}' may be null here: write '{written}?.{member}', or 'if (let {last} = {written})'";
+    }
+
+    /// What a receiver is written as, where it is a name or a path of fields.
+    mut fn pathText(e: TExpr): ?string {
+        return match (e) {
+            .Local(id, _) => {
+                let name = this.ctx.localNames[id];
+                if (name.startsWith("$")) null else name
+            }
+            .Global(g, _) => {
+                // a module's binding carries its module's key
+                let parts = this.globals[g].name.split("::").toArray();
+                parts[parts.length() - 1].toString()
+            }
+            .Narrow(x, _) => this.pathText(x.value),
+            .Field(x, k, _) => {
+                let head = this.pathText(x.value);
+                var found: ?string = null;
+                if (let h = head) {
+                    match (typeOf(x.value)) {
+                        .Named(i) => {
+                            found = f"{h}.{this.types[i].fields[k].name}";
+                        }
+                        _ => { }
+                    }
+                }
+                found
+            }
+            _ => null,
+        };
+    }
+
+    /// The names of the members of `t` a value of it reaches here: its fields, then its methods as
+    /// they are declared; a list's and a string's methods.
+    mut fn memberNamesOf(t: Ty): List<string> {
+        let out = List<string>.new();
+        var i = -1;
+        match (t) {
+            .Named(n) => {
+                i = n;
+                let info = this.types[n];
+                for (f in info.fields) {
+                    if (info.mod == this.mod || !info.hidden.contains(f.name)) {
+                        out.push(f.name);
+                    }
+                }
+            }
+            .List(_) => {
+                out.push("length");
+                out.push("push");
+                out.push("pop");
+                i = this.builtinOf(t);
+            }
+            .Str | .Int | .Float | .Bool | .Char => {
+                i = this.builtinOf(t);
+            }
+            _ => { }
+        }
+        if (i < 0) {
+            return out;
+        }
+        let info = this.types[i];
+        if (info.kind == .Interface) {
+            for (n in info.memberNames) {
+                out.push(n);
+            }
+        }
+        // by function, the order they are declared in: the map's changes from run to run
+        let byFn = List<(int, string)>.new();
+        for (n in info.methods.keys()) {
+            let f = info.methods.get(n) ?? -1;
+            if (f >= 0 && !this.functions[f].isStatic && !hiddenName(n) && this.canSee(f)) {
+                var at = byFn.length();
+                byFn.push((f, n));
+                while (at > 0 && declaredAfter(byFn[at - 1], f)) {
+                    byFn[at] = byFn[at - 1];
+                    at -= 1;
+                }
+                byFn[at] = (f, n);
+            }
+        }
+        for (m in byFn) {
+            let (_, n) = m;
+            out.push(n);
+        }
+        return out;
+    }
+
+    /// The help that names the member of `t` meant by `name`: a name another language has for a
+    /// member the type has, else the nearest.
+    mut fn meant(t: Ty, name: string): ?string {
+        let names = this.memberNamesOf(t);
+        if (names.contains(name)) {
+            return null;
+        }
+        if ((name == "append" || name == "add") && names.contains("push")) {
+            return "did you mean 'push'?";
+        }
+        if ((name == "size" || name == "count" || name == "len") && names.contains("length")) {
+            return "did you mean 'length()'?";
+        }
+        if (name == "indexOf" && names.contains("find")) {
+            return "did you mean 'find'?";
+        }
+        let near = Nearest.to(name);
+        var k = 0;
+        for (n in names) {
+            // what `x[i]` calls is not written by name
+            if (n != "index" && n != "setIndex") {
+                near.offer(n, 0, k);
+            }
+            k += 1;
+        }
+        return near.help();
+    }
+
+    /// The help that names the one of `names` nearest to `name`, listed as they are declared.
+    mut fn listHint(name: string, names: string[]): ?string {
+        if (this.ctx.fixing) {
+            return null;
+        }
+        let near = Nearest.to(name);
+        var k = 0;
+        for (n in names) {
+            near.offer(n, 0, k);
+            k += 1;
+        }
+        return near.help();
+    }
+
+    /// The help for a member `name` asked of type `i` itself: its variants, its constants and its
+    /// static methods.
+    mut fn staticHint(i: int, name: string): ?string {
+        if (this.ctx.fixing) {
+            return null;
+        }
+        let info = this.types[i];
+        let near = Nearest.to(name);
+        var k = 0;
+        for (v in info.variants) {
+            near.offer(v, 0, k);
+            k += 1;
+        }
+        for (n in info.staticLets.keys()) {
+            near.offer(n, 1, info.staticLets.get(n) ?? 0);
+        }
+        for (n in info.methods.keys()) {
+            let f = info.methods.get(n) ?? -1;
+            if (f >= 0 && this.functions[f].isStatic && !hiddenName(n) && this.canSee(f)) {
+                near.offer(n, 2, f);
+            }
+        }
+        return near.help();
+    }
+
+    /// The help for a name nothing in scope has: a member of the type one stands in, else the
+    /// nearest name in scope — a local, a binding, a function or a type.
+    mut fn nameHint(name: string): ?string {
+        var c = this.ctx;
+        while (c.isLambda) {
+            let up = c.outer;
+            if (up == null) {
+                break;
+            }
+            c = up;
+        }
+        if (c.fnIndex >= 0) {
+            let f = this.functions[c.fnIndex];
+            if (f.owner >= 0 && !f.isStatic && this.types[f.owner].kind != .Interface) {
+                let t = this.selfTy(f.owner);
+                if (this.memberNamesOf(t).contains(name)) {
+                    return f"write 'this.{name}'";
+                }
+            }
+        }
+        let near = Nearest.to(name);
+        var scoped: ?FnCtx = this.ctx;
+        while (scoped != null) {
+            let at: FnCtx = scoped;
+            for (scope in at.scopes) {
+                for (n in scope.names.keys()) {
+                    if (!hiddenName(n) && n != "this") {
+                        near.offer(n, 0, scope.names.get(n) ?? 0);
+                    }
+                }
+            }
+            scoped = if (at.isLambda) at.outer else null;
+        }
+        // what the module declares and imports, then the prelude's
+        if (let view = this.modScopes.get(this.mod)) {
+            for (n in view.names.keys()) {
+                let key = view.names.get(n) ?? n;
+                if (let g = this.globalIndex.get(key)) {
+                    near.offer(n, 1, g);
+                } else if (let fns = this.fnByName.get(key)) {
+                    near.offer(n, 2, fns[0]);
+                } else if (let i = this.typeIndex.get(key)) {
+                    near.offer(n, 3, i);
+                }
+            }
+        }
+        for (n in this.globalIndex.keys()) {
+            if (preludeName(n)) {
+                near.offer(n, 4, this.globalIndex.get(n) ?? 0);
+            }
+        }
+        for (n in this.fnByName.keys()) {
+            if (preludeName(n)) {
+                if (let fns = this.fnByName.get(n)) {
+                    near.offer(n, 5, fns[0]);
+                }
+            }
+        }
+        var k = 0;
+        for (n in preludeFns()) {
+            near.offer(n, 6, k);
+            k += 1;
+        }
+        for (n in this.typeIndex.keys()) {
+            // an interface is no value: nothing but a type's name stands as one
+            let i = this.typeIndex.get(n) ?? 0;
+            if (preludeName(n) && this.types[i].kind != .Interface) {
+                near.offer(n, 7, i);
+            }
+        }
+        return near.help();
+    }
+
+    /// The help that names the type in scope nearest to `name`.
+    mut fn typeHint(name: string): ?string {
+        if (this.ctx.fixing) {
+            return null;
+        }
+        let near = Nearest.to(name);
+        var k = 0;
+        for (n in ["int", "float", "bool", "char", "string", "void"]) {
+            near.offer(n, 0, k);
+            k += 1;
+        }
+        for (n in this.typeParams.keys()) {
+            near.offer(n, 1, this.typeParams.get(n) ?? 0);
+        }
+        if (let view = this.modScopes.get(this.mod)) {
+            for (n in view.names.keys()) {
+                let key = view.names.get(n) ?? n;
+                if (let i = this.typeIndex.get(key)) {
+                    near.offer(n, 2, i);
+                }
+            }
+        }
+        for (n in this.typeIndex.keys()) {
+            if (preludeName(n)) {
+                near.offer(n, 3, this.typeIndex.get(n) ?? 0);
+            }
+        }
+        return near.help();
+    }
+
     /// `'T' has no method 'm'`, with what the member is called now where the standard library
     /// renamed it for Lyric 5.0 (SC0b): the old names do not keep working.
-    mut fn noMethod(t: Ty, method: string, at: Span): void {
+    mut fn noMethod(t: Ty, method: string, at: Span, receiver: ?TExpr = null): void {
         let typeName = this.tyName(t);
         this.errorHelp(
             "LYS-SEM0012",
             f"'{typeName}' has no method '{method}'",
-            this.renamedHint(t, typeName, method),
+            this.methodHint(t, typeName, method, receiver),
             at
         );
     }
@@ -23866,7 +24338,7 @@ class Checker {
                 this.errorHelp(
                     "LYS-SEM0012",
                     f"'{info.name}' has no member '{method}'",
-                    this.unseenHint(info.name, method),
+                    this.unseenHint(info.name, method) ?? this.staticHint(typeIndex, method),
                     at
                 );
             }
@@ -24581,9 +25053,10 @@ class Checker {
                     j += 1;
                 }
                 if (k < 0) {
-                    this.error(
+                    this.errorHelp(
                         "LYS-SEM0119",
                         f"'{name}' has no parameter '{argName}'",
+                        this.listHint(argName, paramNames(params)),
                         spanOf(a.value)
                     );
                     continue;
@@ -24680,9 +25153,10 @@ class Checker {
                     for (c in tp.constraints) {
                         let ii = this.constraintAt(c, bindsNow);
                         if (b != .Unknown && !this.conformsTo(b, ii)) {
-                            this.error(
+                            this.errorHelp(
                                 "LYS-SEM0028",
                                 f"{this.tyName(b)} is no {this.types[ii].name}, which '{tp.name}' of '{name}' asks",
+                                this.whyNoKey(b, ii),
                                 at
                             );
                         }
@@ -25146,10 +25620,15 @@ fn isConstantArg(x: Expr): bool {
     };
 }
 
-/// Whether every path through the statements ends: in a `return`, or a `loop` without a break.
+/// Whether every path through the statements ends: one of them returns, or never comes out, and
+/// what stands after it is never run.
 fn endsAll(stmts: TStmt[]): bool {
-    let k = lastStmt(stmts);
-    return k >= 0 && ends(stmts[k]);
+    for (s in stmts) {
+        if (ends(s)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// The place of the last statement of `stmts`, past the marks a debugger's program holds; -1
@@ -25173,11 +25652,27 @@ fn lastStmt(stmts: TStmt[]): int {
     return -1;
 }
 
-/// Whether control never comes out of the end of `stmts` to what follows them: they return,
-/// break, continue or give `never` (Lyric 5 §3.2 rule 3, §7.1 rule 5).
+/// Whether a statement of `stmts` stands after one that never comes out.
+fn leavesEarly(stmts: TStmt[]): bool {
+    var k = 0;
+    while (k + 1 < stmts.length()) {
+        if (leaves(stmts[k])) {
+            return true;
+        }
+        k += 1;
+    }
+    return false;
+}
+
+/// Whether control never comes out of the end of `stmts` to what follows them: one of them
+/// returns, breaks, continues or gives `never` (Lyric 5 §3.2 rule 3, §7.1 rule 5).
 fn leavesAll(stmts: TStmt[]): bool {
-    let k = lastStmt(stmts);
-    return k >= 0 && leaves(stmts[k]);
+    for (s in stmts) {
+        if (leaves(s)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn leaves(s: TStmt): bool {
@@ -26459,6 +26954,44 @@ fn collectionsNames(): Set<string> {
     return out;
 }
 
+/// Whether `name` is one the compiler keeps to itself: no program writes it.
+fn hiddenName(name: string): bool {
+    return name.startsWith("__") || name.startsWith("$") || name.startsWith("#") || name == "_";
+}
+
+/// Whether the key `name` is a name the prelude gives every module: a module's own keys carry
+/// its path.
+fn preludeName(name: string): bool {
+    return !name.contains("::")
+        && !hiddenName(name)
+        && !name.contains("#")
+        && !name.contains("<")
+        && !name.contains(".")
+        && !name.contains(":")
+        && !name.contains(" ");
+}
+
+fn declaredAfter(held: (int, string), f: int): bool {
+    let (g, _) = held;
+    return g > f;
+}
+
+fn fieldNames(fields: FieldInfo[]): string[] {
+    let out = List<string>.new();
+    for (f in fields) {
+        out.push(f.name);
+    }
+    return out.toArray();
+}
+
+fn paramNames(params: ParamInfo[]): string[] {
+    let out = List<string>.new();
+    for (p in params) {
+        out.push(p.name);
+    }
+    return out.toArray();
+}
+
 fn keyIn(path: string, m: int, name: string): string {
     return if (m < 0) name else path + "::" + name;
 }
@@ -26474,10 +27007,23 @@ fn preludesOfStdIo(name: string): bool {
 
 /// The prelude's functions the compiler knows rather than declares.
 fn isPreludeFn(name: string): bool {
-    return match (name) {
-        "print" | "println" | "eprintln" | "panic" | "unreachable" | "todo" | "assert" | "spawn" | "yieldNow" | "sequence" | "spawnDetached" => true,
-        _ => false,
-    };
+    return preludeFns().contains(name);
+}
+
+fn preludeFns(): string[] {
+    return [
+        "println",
+        "print",
+        "eprintln",
+        "panic",
+        "unreachable",
+        "todo",
+        "assert",
+        "spawn",
+        "yieldNow",
+        "sequence",
+        "spawnDetached",
+    ];
 }
 
 /// Whether an expression was refused.

@@ -120,6 +120,7 @@ import lyric_script.vm.module {
     Callable,
     FieldDecl,
     FnBoundary,
+    Frame,
     Function,
     GlobalDecl,
     Handler,
@@ -256,11 +257,15 @@ pub enum Outcome {
     Switch,
 }
 
-/// A panic of the script: its code, its message and the script's frames, innermost first.
+/// A panic of the script: its code, its message and the script's frames, innermost first — as
+/// text and as values.
 pub struct ScriptPanic {
     pub code: string,
     pub message: string,
     pub trace: string[],
+    pub frames: Frame[] = [],
+    /// The frames left out between the two halves.
+    pub omitted: int = 0,
 }
 
 /// An error that left every frame: its type's name, its message, the messages of its causes in
@@ -272,6 +277,9 @@ pub struct ScriptError {
     pub trace: string[],
     /// The messages of the errors defers threw while it was in flight (S4e).
     pub suppressed: string[] = [],
+    /// The frames of `trace` as values, and how many it left out, as a panic has them.
+    pub frames: Frame[] = [],
+    pub omitted: int = 0,
 }
 
 /// The most causes a report follows: a cycle among them ends there (Lyric 5's bound).
@@ -282,7 +290,7 @@ pub let maxCauses: int = 64;
 /// theirs (2).
 class Report {
     typeName: string,
-    trace: string[],
+    trace: Trace,
     messages: List<string>,
     var at: HeapRef,
     var asking: int = 0,
@@ -948,16 +956,24 @@ pub class Instance {
     /// Where the halted call stands, as a panic's trace has it: the task that goes on first with a
     /// `resume`, its innermost frame first; empty where no call is halted.
     pub fn haltedAt(): string[] {
+        return this.halted().lines;
+    }
+
+    /// The frames of `haltedAt()` as values.
+    pub fn haltedFrames(): Frame[] {
+        return this.halted().frames;
+    }
+
+    fn halted(): Trace {
         let shared = this.shared;
-        if (this.at != InstancePhase.Suspended) {
-            return [];
+        if (this.at == InstancePhase.Suspended) {
+            let next = if (shared.head < shared.queue.length()) shared.queue[shared.head]
+                else shared.first;
+            if (let t = next) {
+                return traceOf(shared.module, t.frames, t.fi, t.pc);
+            }
         }
-        let next = if (shared.head < shared.queue.length()) shared.queue[shared.head]
-            else shared.first;
-        if (let t = next) {
-            return traceOf(shared.module, t.frames, t.fi, t.pc);
-        }
-        return [];
+        return Trace { lines = [], frames = [], omitted = 0 };
     }
 
     // S12a: the instance's debugger, made at the first call; a script not compiled for one has none
@@ -3458,14 +3474,22 @@ fn turns(shared: RunShared): Outcome {
         }
     }
     let trace = List<string>.new();
+    var stood = Trace { lines = [], frames = [], omitted = 0 };
     if (let w = waiting) {
-        for (frame in traceOf(module, w.frames, w.fi, w.pc)) {
-            trace.push(frame);
+        stood = traceOf(module, w.frames, w.fi, w.pc);
+        for (line in stood.lines) {
+            trace.push(line);
         }
     }
     reportUnheard(shared, trace);
     return Outcome.Panic(
-        ScriptPanic { code = "LYS-RT0018", message = message, trace = trace.toArray() }
+        ScriptPanic {
+            code = "LYS-RT0018",
+            message = message,
+            trace = trace.toArray(),
+            frames = stood.frames,
+            omitted = stood.omitted,
+        }
     );
 }
 
@@ -3481,7 +3505,7 @@ fn askedOf(shared: RunShared, t: TaskState): ScriptError {
         else "";
     let report = Report {
         typeName = typeName,
-        trace = recordLines(module, t.record),
+        trace = recordTrace(module, t.record),
         messages = List<string>.new(),
         at = value,
         suppressed = [],
@@ -4600,7 +4624,7 @@ fn callNative(
         }
         .TraceText => {
             let lines = List<string>.new();
-            for (line in recordLines(shared.module, r[y])) {
+            for (line in recordTrace(shared.module, r[y]).lines) {
                 lines.push(f"    {line}");
             }
             r[y] = ScriptString { text = lines.toArray().join("\n") };
@@ -6096,7 +6120,7 @@ fn runTask(t: TaskState, shared: RunShared): Outcome {
                         else "";
                     let started = Report {
                         typeName = typeName,
-                        trace = recordLines(module, record),
+                        trace = recordTrace(module, record),
                         messages = List<string>.new(),
                         at = value,
                         suppressed = record.suppressed.toArray(),
@@ -7575,17 +7599,12 @@ fn recordOf(frames: FrameStack, fi: int, pc: int): ErrorRecord {
     };
 }
 
-/// The frames of a record as a trace's lines; none for what holds no record.
-fn recordLines(module: Module, v: HeapRef): string[] {
-    let out = List<string>.new();
+/// The frames of a record as a trace; none for what holds no record.
+fn recordTrace(module: Module, v: HeapRef): Trace {
     if (v is ErrorRecord) {
-        var k = 0;
-        while (k < v.functions.length()) {
-            out.push(frameText(module.functions[v.functions[k]], v.pcs[k]));
-            k += 1;
-        }
+        return traced(module, v.functions, v.pcs);
     }
-    return out.toArray();
+    return Trace { lines = [], frames = [], omitted = 0 };
 }
 
 /// The first region of `f` that takes an error thrown at `pc`; `given`, the sentinel of a call
@@ -7734,8 +7753,10 @@ fn errorOf(rep: Report): ScriptError {
         typeName = rep.typeName,
         message = if (rep.messages.length() > 0) rep.messages[0] else rep.typeName,
         causes = causes.toArray(),
-        trace = rep.trace,
+        trace = rep.trace.lines,
         suppressed = rep.suppressedTexts.toArray(),
+        frames = rep.trace.frames,
+        omitted = rep.trace.omitted,
     };
 }
 
@@ -10486,31 +10507,55 @@ fn panicOut(
     code: string,
     message: string
 ): Outcome {
-    return Outcome.Panic(
-        ScriptPanic { code = code, message = message, trace = traceOf(module, frames, fi, pc) }
-    );
+    return Outcome.Panic(panicWith(code, message, traceOf(module, frames, fi, pc)));
+}
+
+fn panicWith(code: string, message: string, t: Trace): ScriptPanic {
+    return ScriptPanic {
+        code = code,
+        message = message,
+        trace = t.lines,
+        frames = t.frames,
+        omitted = t.omitted,
+    };
+}
+
+/// The frames of a call as a report tells them: the lines and the same frames as values.
+struct Trace {
+    lines: string[],
+    frames: Frame[],
+    omitted: int,
 }
 
 /// The script's frames: the current one first, then its callers; a report's call stands for
 /// none.
-fn traceOf(module: Module, frames: FrameStack, fi: int, pc: int): string[] {
-    let trace = List<string>.new();
-    trace.push(frameText(module.functions[fi], pc));
-    var i = frames.length() - 1;
-    while (i >= 0) {
-        let fr = frames.get(i);
-        if (fr.function >= 0) {
-            trace.push(frameText(module.functions[fr.function], fr.pc - 1));
-        }
-        i -= 1;
-    }
-    return trace.toArray();
+fn traceOf(module: Module, frames: FrameStack, fi: int, pc: int): Trace {
+    let v = recordOf(frames, fi, pc);
+    return traced(module, v.functions, v.pcs);
 }
 
-fn frameText(f: Function, pc: int): string {
+/// The trace of the frames `functions[k]` at `pcs[k]`, the innermost first.
+fn traced(module: Module, functions: int[], pcs: int[]): Trace {
+    let lines = List<string>.new();
+    let frames = List<Frame>.new();
+    var k = 0;
+    while (k < functions.length()) {
+        let frame = frameOf(module, module.functions[functions[k]], pcs[k]);
+        frames.push(frame);
+        // the entry's own frames name their line alone
+        lines.push(
+            if (frame.file == module.name) f"at {frame.function} (line {frame.line})"
+                else f"at {frame.function} ({frame.file}:{frame.line})"
+        );
+        k += 1;
+    }
+    return Trace { lines = lines.toArray(), frames = frames.toArray(), omitted = 0 };
+}
+
+fn frameOf(module: Module, f: Function, pc: int): Frame {
     let line = if (pc >= 0 && pc < f.lines.length()) f.lines[pc] else 0;
     // an imported module's frame names its file (S5a2), and so does the top level where its
     // statement is a module's
     let file = f.fileAt(pc);
-    return if (file == "") f"at {f.name} (line {line})" else f"at {f.name} ({file}:{line})";
+    return Frame { function = f.name, file = if (file == "") module.name else file, line = line };
 }

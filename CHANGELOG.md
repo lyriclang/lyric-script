@@ -86,6 +86,7 @@ design is in [`design/v1/spec/`](design/v1/spec/).
   `@ScriptApi` makes one from a Lyric 5 struct.
 - Started calls and `step` for a host that must not block; a host function may answer later.
 - A host makes and holds objects of a script's classes, across reloads, and takes what a script prints.
+- A panic and an error come with their frames as text and as values (function, file, line), a halted call too.
 - A seed fixes the hashes of an instance; instances run in parallel on several threads.
 - A debugger in the Lyric 5 API: breakpoints, steps, `pause`, frames and variables. The C API does not debug.
 - Example hosts in [`examples/hosts`](examples/hosts).

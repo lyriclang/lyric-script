@@ -187,6 +187,10 @@ message, the causes and the frames:
 println(shown(try! inst.call("verify", [Value.Object(endless)], Budget { })));
 ```
 
+A panic and an error carry their frames twice: `trace`, the lines of a report, and `frames`, each a function, a
+file and a line, the innermost first. The entry's file is the name the script was loaded under.
+`Instance.haltedFrames()` gives the frames of a halted call. In C they are `lyrs_result_frames` and `lyrs_instance_halted_frames`: a list whose frames are lists of function, file and line.
+
 A host's own function can fail in two ways. An error it declares in `throws` is thrown in the script, which can
 catch it. Anything else is a panic of the script.
 

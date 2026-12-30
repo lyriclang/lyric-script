@@ -7,6 +7,7 @@ import std.collections { Map };
 import std.sync { Atomic, Mutex };
 import lyric_script.toolchain { version };
 import lyric_script.cache { loadIn, sourceKey, storeIn };
+pub import lyric_script.finding { Finding };
 import lyric_script.compiler.checker { EntryForm, ProgramUnit, checkModule };
 import lyric_script.compiler.codegen { generate };
 import lyric_script.compiler.diagnostic { Diagnostic };
@@ -33,19 +34,6 @@ import lyric_script.vm.interp {
 import lyric_script.vm.descriptor { numberTypes };
 import lyric_script.vm.module { Boundary, CheckError, HostDecl, Module, RightUse, check };
 import lyric_script.vm.value { HostFailure, Value };
-
-/// A diagnostic of a load, as the host reads it: an error or a warning, its code from the catalog
-/// (`diagnostics.toml`), its message, the file and the line and column (from 1) it is about, and
-/// what to do about it where there is a short answer.
-pub struct Finding :: [Debug] {
-    pub error: bool,
-    pub code: string,
-    pub message: string,
-    pub path: string,
-    pub line: int,
-    pub column: int,
-    pub help: ?string,
-}
 
 /// A load that gave no instance: the source's errors (its warnings beside them), the rights its
 /// imports ask for that the host did not give (01 S1), or bytecode that is none of this
@@ -202,7 +190,7 @@ pub class Vm {
     /// an instruction there. With `output`, what the script writes by `print`, `println`,
     /// `eprint`, `eprintln` and the streams of `std.io` goes to it and not to the process's
     /// streams; it must not call the instance. Without `terminal`, the script is then told that
-    /// those are no terminal.
+    /// those are no terminal. What the source is warned of, `Instance.warnings` says.
     pub fn load(
         name: string,
         source: string,
@@ -214,8 +202,19 @@ pub class Vm {
         output: ?Output = null
     ): Instance throws LoadError {
         this.seal();
-        let module = try this.compiled(name, source, debug);
-        return try granted(module, name, allow, all, this.impls.toArray(), seed, terminal, output);
+        let (module, warnings) = try this.compiled(name, source, debug);
+        let inst = try granted(
+            module,
+            name,
+            allow,
+            all,
+            this.impls.toArray(),
+            seed,
+            terminal,
+            output
+        );
+        inst.warned = warnings;
+        return inst;
     }
 
     /// Replaces the script of `inst` with `source` (S9c; 01 S7), as `Instance.reload` does, within
@@ -235,16 +234,27 @@ pub class Vm {
         this.seal();
         // an instance compiled for debugging keeps to it (S12a)
         let debug = inst.shared.module.debug != null;
-        let module = try this.compiled(name, source, debug);
+        let (module, warnings) = try this.compiled(name, source, debug);
         let calls = try checked(module, inst.allowed, inst.allowedAll, this.impls.toArray());
-        return try inst.reload(module, calls, budget);
+        let done = try inst.reload(module, calls, budget);
+        var report = done.report;
+        report.warnings = warnings;
+        if (done.applied) {
+            inst.warned = warnings;
+        }
+        return Reloaded {
+            report = report,
+            abandoned = done.abandoned,
+            applied = done.applied,
+            result = done.result,
+        };
     }
 
     /// The bytecode of the script `source`, for `loadTrusted` (01 S10): an artefact of the
     /// host's own, as `pack` makes one.
     pub fn compile(name: string, source: string, debug: bool = false): uint8[] throws LoadError {
         this.seal();
-        let module = try this.compiled(name, source, debug);
+        let (module, _) = try this.compiled(name, source, debug);
         return encode(module, bytecodeFormat, version, sourceKey(source));
     }
 
@@ -274,21 +284,30 @@ pub class Vm {
         return try granted(m, m.name, allow, all, this.impls.toArray(), seed, terminal, output);
     }
 
-    // the module of a source: from the table or the cache where it is there, else compiled — and kept
-    // where it had no warning, so that they are found again
-    fn compiled(name: string, source: string, debug: bool = false): Module throws LoadError {
+    // the module of a source and its warnings: from the table or the cache where it is there, else
+    // compiled. A version with warnings is kept with them in the table, under its names and paths,
+    // which the findings name, and never on disk
+    fn compiled(
+        name: string,
+        source: string,
+        debug: bool = false
+    ): (Module, Finding[]) throws LoadError {
         let l = loadProgram(name, source, LoadOptions { hosts = this.hostPairs() });
         let key = if (debug) f"{l.cacheText()}\u{0}debug" else l.cacheText();
+        let warnedKey = f"{key}\u{0}warned\u{0}{l.paths.toArray().join("\u{0}")}";
         if (l.errors.length() == 0) {
             if (let shared = this.known(key)) {
-                return shared.module;
+                return (shared.module, shared.warnings);
+            }
+            if (let shared = this.known(warnedKey)) {
+                return (shared.module, shared.warnings);
             }
         }
         let root = this.cacheDir;
         if (root != null && l.errors.length() == 0) {
             if (let cached = loadIn(root, key)) {
                 this.keep(key, cached);
-                return cached;
+                return (cached, []);
             }
         }
         let c = compileLoaded(l, EntryForm { debug = debug });
@@ -296,13 +315,16 @@ pub class Vm {
         if (module == null) {
             throw LoadError { findings = findingsOf(l, c), reason = faultsOf(name, c.faults) };
         }
-        if (c.warnings == 0) {
-            this.keep(key, module);
-            if (root != null) {
-                storeIn(root, key, module);
-            }
+        if (c.warnings > 0) {
+            let warnings = findingsOf(l, c);
+            this.keep(warnedKey, module, warnings);
+            return (module, warnings);
         }
-        return module;
+        this.keep(key, module);
+        if (root != null) {
+            storeIn(root, key, module);
+        }
+        return (module, []);
     }
 
     // the module kept under `key`, where there is one
@@ -337,9 +359,9 @@ pub class Vm {
 
     // keeps `module` under `key` for the instances to come, its types numbered first: an instance
     // reads the numbers and writes none (Interning.of)
-    fn keep(key: string, module: Module): void {
+    fn keep(key: string, module: Module, warnings: Finding[] = []): void {
         numberTypes(module);
-        try? this.modules.lock { &t => t.add(key, Kept { module = module }); };
+        try? this.modules.lock { &t => t.add(key, Kept { module = module, warnings = warnings }); };
     }
 }
 
@@ -384,9 +406,11 @@ class ModuleTable {
     }
 }
 
-// a module the table keeps: the bytes of bytecode it was decoded from, and when it was used last
+// a module the table keeps: its warnings, the bytes of bytecode it was decoded from, and when it
+// was used last
 class Kept {
     module: Module,
+    warnings: Finding[] = [],
     bytes: uint8[] = [],
     var used: int = 0,
 }

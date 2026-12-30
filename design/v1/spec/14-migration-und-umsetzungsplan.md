@@ -3891,6 +3891,7 @@ Einbettung selbst ist seine Sache. Der Schnitt gilt vor den Zeilen S11 bis S15 o
 | **S13a Archive** (gebaut 2026-12-28; ✔ nach dem ersten Probelauf der CI auf allen vier Zielen) | je Tier-1-Ziel ein Archiv mit `lyric-script` und `lys`, den Lizenzhinweisen Dritter und einem festen Ziel (Grundausstattung der CPU, glibc 2.31, macOS 13), `SHA256SUMS`, gebaut von der CI am Tag | herunterladen, entpacken, `hello` läuft |
 | **S14a Durchsicht** ✔ 2026-12-29 | jeder offene Punkt in STATUS: Was nach 1.0 ein Bruch wäre, wird vorher entschieden; der Rest bekommt „1.x" | STATUS |
 | **S14b Guide, Spec** ✔ 2026-12-29 | ein kurzer Guide (Einstieg, Skripte, Einbetten), CHANGELOG, die Spec auf 1.0.0 | Beispiele des Guides laufen in der CI |
+| **S14c Funde der Abnahme** (begonnen 2026-12-30) | was ein erster fremder Host und seine Skripte fanden: erst was nach 1.0 ein Bruch wäre, dann Fehler, dann Komfort | je Fund ein Test, der vorher scheiterte |
 | **S15 Release** | Checkliste, Tag `v1.0.0` | ein fremdes Paket bindet den Tag als Git-Abhängigkeit ein und läuft |
 
 **In 1.x:** Sprachserver, REPL, Editor-Erweiterungen, `tree-sitter`, `doc`, `api`, Lints und `fix` über das Vorhandene hinaus, Doc-Tests, `pack`,

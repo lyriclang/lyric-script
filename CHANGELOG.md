@@ -19,6 +19,8 @@ design is in [`design/v1/spec/`](design/v1/spec/).
 - A field of a struct is written where the struct can be assigned: `p.pos.x += 1.0` is short for
   `p = p with { pos.x = p.pos.x + 1.0 }`, through a `var`, a `var` field of an object or an element of a list;
   the struct itself still never changes.
+- An object, list, map or set that reaches itself prints: where it is being written further out it is
+  `N { … }`, `[…]` or `{…}`, instead of a stack overflow.
 - Structs (values), classes (references), enums with values, interfaces with defaults, `extend`, generics,
   optionals, patterns in `match` and `let`, ranges, lambdas and trailing blocks, type aliases.
 - Errors are values that are thrown; what a function throws is inferred, and `try`, `catch`, `defer` and

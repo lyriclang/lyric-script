@@ -269,6 +269,23 @@ println(same)
 Account { balance = 10 }
 ```
 
+Every value prints, an object with its fields. One that reaches itself is written once: further in it is
+`Node { … }`, and a list or a map that holds itself is `[…]` or `{…}`.
+
+```lyrs
+class Node {
+    var next: ?Node = null
+}
+
+let node = Node { }
+node.next = node
+println(node)
+```
+
+```output
+Node { next = Node { … } }
+```
+
 ## Enums
 
 An `enum` lists the variants a value can be; a variant may hold values. Where the type is expected, `.Red`

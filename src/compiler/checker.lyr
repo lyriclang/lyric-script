@@ -19118,7 +19118,18 @@ class Checker {
         let dbg = this.functions[index];
         dbg.params = [ParamInfo { name = "x", ty = t, default = null }];
         dbg.returns = Ty.Str;
-        dbg.body = [
+        let body = List<TStmt>.new();
+        if (this.holdsItself(t)) {
+            body.push(
+                TStmt.If(
+                    this.stdNative("debug.writing", [x], Ty.Bool),
+                    [TStmt.Return(TExpr.Str("[…]"), at.line)],
+                    [],
+                    at.line
+                )
+            );
+        }
+        body.pushAll([
             TStmt.SetLocal(acc, TExpr.Str("["), at.line),
             TStmt.ForRange(
                 i,
@@ -19129,7 +19140,8 @@ class Checker {
                 at.line
             ),
             TStmt.Return(concatAll([text, TExpr.Str("]")]), at.line),
-        ];
+        ]);
+        dbg.body = body.toArray();
         dbg.locals = this.ctx.locals.toArray();
         dbg.boxed = this.ctx.boxed.toArray();
         this.ctx = saved;
@@ -19279,6 +19291,8 @@ class Checker {
             "__changedPanic" => TExpr.Panic(boxE(one), 16),
             // a value's Debug form, where a type writes its own (S7d2: a map's entries)
             "__debugOf" => this.debugText(one, typeOf(one), at),
+            // whether the value is being written further out, asked by a collection's own `debug()`
+            "__debugWriting" => this.stdNative("debug.writing", [one], Ty.Bool),
             "__listTruncate" | "__listCheck" => {
                 let two = args.length() == 2;
                 let xs = if (two) this.expr(args[0].value, null) else TExpr.Unknown;
@@ -21771,6 +21785,15 @@ class Checker {
                     at
                 )
             );
+            // an object that reaches itself is written once: further in, `Name { … }`
+            if (info.kind == .Class && this.holdsItself(t)) {
+                body = TExpr.If(
+                    boxE(this.stdNative("debug.writing", [x], Ty.Bool)),
+                    boxE(TExpr.Str(f"{name} {{ … }}")),
+                    boxE(body),
+                    Ty.Str
+                );
+            }
         } else {
             // the variant the tag names, its payload after it
             var rest = TExpr.Str(name);
@@ -21827,6 +21850,71 @@ class Checker {
         }
         this.ctx = saved;
         return index;
+    }
+
+    /// Whether a value of `t`, a class or a list, can hold itself: its parts lead back to it, or
+    /// to a value whose type does not say what it holds. A value of any other type is written
+    /// without a look at what surrounds it.
+    mut fn holdsItself(t: Ty): bool {
+        let start = tyKey(t);
+        let seen = Set<string>.new();
+        let pending = List<Ty>.new();
+        if (!this.partsOf(t, pending)) {
+            return true;
+        }
+        while (pending.length() > 0) {
+            let next = pending.pop()!;
+            let key = tyKey(next);
+            if (key == start) {
+                return true;
+            }
+            if (seen.contains(key)) {
+                continue;
+            }
+            seen.insert(key);
+            // a generic type may name ever larger instances of itself
+            if (seen.length() > 256 || !this.partsOf(next, pending)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Puts the types of what a value of `t` holds into `into`; false where `t` does not say.
+    mut fn partsOf(t: Ty, into: List<Ty>): bool {
+        match (t) {
+            .Optional(e) => into.push(e.value),
+            .List(e) => into.push(e.value),
+            .Tuple(tt) => {
+                for (e in tt.elements) {
+                    into.push(e);
+                }
+            }
+            .Param(_) | .Assoc(_, _, _) => {
+                return false;
+            }
+            .Named(i) => {
+                if (i == this.anyIndex || this.types[i].kind == .Interface) {
+                    return false;
+                }
+                if (!this.types[i].vmHeld) {
+                    if (this.types[i].template >= 0 && this.types[i].template != i) {
+                        this.fillInstance(i);
+                    }
+                    let info = this.types[i];
+                    for (f in info.fields) {
+                        into.push(f.ty);
+                    }
+                    for (payload in info.variantFields) {
+                        for (f in payload) {
+                            into.push(f.ty);
+                        }
+                    }
+                }
+            }
+            _ => { }
+        }
+        return true;
     }
 
     /// `Name { a = …, b = … }`: each field's Debug form after its name.
@@ -26596,7 +26684,7 @@ fn isIntrinsic(name: string): bool {
         "__chanReady" | "__chanWatch" | "__parkWatched" | "__sleep" => true,
         "__held" => true,
         "__timerAfter" | "__listTruncate" | "__listChanges" | "__listCheck" | "__boundsPanic" => true,
-        "__changedPanic" | "__debugOf" | "__argumentPanic" => true,
+        "__changedPanic" | "__debugOf" | "__debugWriting" | "__argumentPanic" => true,
         "__coNext" | "__coClose" | "__scopeClose" => true,
         _ => false,
     };
